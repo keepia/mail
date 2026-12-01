@@ -49,7 +49,7 @@ def main():
     journal = lab.command([sys.executable, str(ROOT / "test_attempt_journal.py")], timeout=30)
     assert "Ran 1 test" in journal.stderr and "OK" in journal.stderr, journal.stderr
     harness = lab.command([sys.executable, str(ROOT / "test_lab.py")], timeout=30)
-    assert "Ran 2 tests" in harness.stderr and "OK" in harness.stderr, harness.stderr
+    assert "Ran 3 tests" in harness.stderr and "OK" in harness.stderr, harness.stderr
     readiness = lab.command([sys.executable, str(ROOT / "test_gate_readiness.py")], timeout=30)
     assert "Ran 4 tests" in readiness.stderr and "OK" in readiness.stderr, readiness.stderr
     relay = lab.command([sys.executable, str(ROOT / "test_tls_gate.py")], timeout=30)
