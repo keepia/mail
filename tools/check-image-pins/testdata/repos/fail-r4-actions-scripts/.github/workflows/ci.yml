@@ -6,6 +6,7 @@ jobs:
   build:
     runs-on: ubuntu-24.04
     env:
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
       BAKE_TARGET: ${{ github.head_ref }}
       PLATFORM: linux/amd64
       BAKE_SET: |

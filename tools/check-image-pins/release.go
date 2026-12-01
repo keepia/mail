@@ -45,7 +45,8 @@ import (
 //   - P7: continue-on-error anywhere; a job container, services (except
 //     push-rehearsal's exact registry service, #75),
 //     concurrency, defaults or env (env only in the bake jobs, exactly
-//     BAKE_TARGET, PLATFORM, VERSION and BAKE_SET); workflow env, defaults
+//     BAKE_TARGET, PLATFORM, VERSION, DOCKER_BUILD_RECORD_UPLOAD and
+//     BAKE_SET); workflow env, defaults
 //     other than run.shell bash; and in release, attest and attest-assets
 //     any repository code (design-system's checkReleaseJob, ported).
 //   - P8: `on:` other than workflow_dispatch with the inputs dry_run
@@ -465,11 +466,14 @@ func releaseBakeSet(job string) []string {
 	}
 }
 
-// releaseBakeEnv is the exact job env of a bake job, BAKE_SET aside.
+// releaseBakeEnv is the exact job env of a bake job, BAKE_SET aside:
+// with DOCKER_BUILD_RECORD_UPLOAD "false", bake-action uploads no build
+// record (#15).
 var releaseBakeEnv = map[string]string{
-	"BAKE_TARGET": "${{ matrix.image }}",
-	"PLATFORM":    "linux/${{ matrix.arch }}",
-	"VERSION":     versionExpr,
+	"BAKE_TARGET":  "${{ matrix.image }}",
+	"PLATFORM":     "linux/${{ matrix.arch }}",
+	"VERSION":      versionExpr,
+	buildRecordEnv: buildRecordValue,
 }
 
 // releaseMatrix is the matrix of the bake jobs: every own image on both
@@ -797,19 +801,20 @@ func sortedCopy(s []string) []string {
 }
 
 // checkReleaseBakeEnv checks a bake job's env: exactly BAKE_TARGET,
-// PLATFORM, VERSION and BAKE_SET, with exactly the policy's lines.
+// PLATFORM, VERSION, DOCKER_BUILD_RECORD_UPLOAD and BAKE_SET, with
+// exactly the policy's values and lines.
 func checkReleaseBakeEnv(line int, name string, v any, add func(int, string, ...any)) {
 	env, ok := asMap(v)
 	if !ok {
-		add(line, "job %s: the job env is not a mapping (%v): it must be exactly BAKE_TARGET, PLATFORM, VERSION and BAKE_SET", name, v)
+		add(line, "job %s: the job env is not a mapping (%v): it must be exactly BAKE_TARGET, PLATFORM, VERSION, DOCKER_BUILD_RECORD_UPLOAD and BAKE_SET", name, v)
 		return
 	}
 	for _, k := range sortedKeys(env) {
 		if _, ok := releaseBakeEnv[k]; !ok && k != "BAKE_SET" {
-			add(line, "job %s: env %s is not in the release policy (BAKE_TARGET, PLATFORM, VERSION, BAKE_SET)", name, k)
+			add(line, "job %s: env %s is not in the release policy (BAKE_TARGET, PLATFORM, VERSION, DOCKER_BUILD_RECORD_UPLOAD, BAKE_SET)", name, k)
 		}
 	}
-	for _, k := range sortedBool(map[string]bool{"BAKE_TARGET": true, "PLATFORM": true, "VERSION": true}) {
+	for _, k := range slices.Sorted(maps.Keys(releaseBakeEnv)) {
 		if env[k] != releaseBakeEnv[k] {
 			add(line, "job %s: env %s must be exactly %s, got %v", name, k, releaseBakeEnv[k], env[k])
 		}

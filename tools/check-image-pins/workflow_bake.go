@@ -17,6 +17,7 @@ import (
 //	  BAKE_TARGET: <literal or ${{ matrix.* }}>
 //	  PLATFORM:    <literal or ${{ matrix.* }}>
 //	  BAKE_SET:    <cache-from/cache-to lines; matrix.*, github.event_name>
+//	  DOCKER_BUILD_RECORD_UPLOAD: "false"   # required, exactly (#15)
 //	steps:
 //	  - run: GOENV=off GOFLAGS=-mod=readonly GOWORK=off go run ./tools/check-image-pins -build "$BAKE_TARGET" -build-set "$BAKE_SET"
 //	  - id: build
@@ -105,6 +106,16 @@ type resolver func(text, workdir string, shell bool) ([]refText, []string)
 // (a bake variable that only sets platforms; build mode resolves with
 // it).
 var bakeEnvKeys = map[string]bool{"BAKE_TARGET": true, "BAKE_SET": true, "PLATFORM": true}
+
+// buildRecordEnv turns off docker/bake-action's upload of the build
+// record (*.dockerbuild) as a workflow artifact: the repository is
+// public, and no one needs the record (#15). Every job that builds with
+// bake sets it in its job env, exactly to the literal string "false"; no
+// other scope and no other value (not an expression, not the boolean).
+const (
+	buildRecordEnv   = "DOCKER_BUILD_RECORD_UPLOAD"
+	buildRecordValue = "false"
+)
 
 // bakeSetAttrs are the attributes a BAKE_SET line may set: the layer
 // cache, which build mode restricts to this job's own gha scope.
@@ -488,6 +499,12 @@ func checkJobBuilds(line int, job string, wfEnv, wfDefaults any, j map[string]an
 				}
 				continue
 			}
+			if scope.name == "job" && k == buildRecordEnv {
+				if env[k] != buildRecordValue {
+					add(line, "job %s: job env %s must be exactly the string %q (#15), got %v", job, buildRecordEnv, buildRecordValue, env[k])
+				}
+				continue
+			}
 			if !bakeEnvKeys[k] {
 				add(line, "job %s: %s env %s is not allowed in a job that builds with bake (allowed: %s)", job, scope.name, k, strings.Join(sortedBool(bakeEnvKeys), ", "))
 				continue
@@ -503,6 +520,12 @@ func checkJobBuilds(line int, job string, wfEnv, wfDefaults any, j map[string]an
 		}
 		if scope.name == "job" {
 			checkBakeSetEnv(line, job, env["BAKE_SET"], release, add)
+		}
+	}
+	// An env that is not a mapping is reported above.
+	if env, ok := asMap(j["env"]); j["env"] == nil || ok {
+		if _, has := env[buildRecordEnv]; !has {
+			add(line, "job %s: a job that builds with bake sets %s: %q in its job env, so docker/bake-action uploads no build record (#15)", job, buildRecordEnv, buildRecordValue)
 		}
 	}
 	return runs

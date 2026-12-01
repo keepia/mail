@@ -253,6 +253,9 @@ jobs:
       BAKE_TARGET: ${{ matrix.image }}
       PLATFORM: linux/${{ matrix.arch }}
       VERSION: ${{ needs.version.outputs.version }}
+      # bake-action uploads no build record (*.dockerbuild): it would be a
+      # public artifact and is not a release output (#15).
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
       BAKE_SET: |
         ${{ matrix.image }}.cache-to=type=gha,mode=${{ (matrix.image == 'sogo' || matrix.image == 'dovecot') && 'min' || 'max' }},scope=release-${{ matrix.image }}-${{ matrix.arch }}
     steps:
@@ -373,6 +376,9 @@ jobs:
       BAKE_TARGET: ${{ matrix.image }}
       PLATFORM: linux/${{ matrix.arch }}
       VERSION: ${{ needs.version.outputs.version }}
+      # bake-action uploads no build record (*.dockerbuild): it would be a
+      # public artifact and is not a release output (#15).
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
       BAKE_SET: |
         ${{ matrix.image }}.cache-from=type=gha,scope=release-${{ matrix.image }}-${{ matrix.arch }}
         ${{ matrix.image }}.tags=localhost:5000/keepia/${{ matrix.image == 'keepia' && 'mail' || format('mail-{0}', matrix.image) }}
@@ -451,6 +457,9 @@ jobs:
       BAKE_TARGET: ${{ matrix.image }}
       PLATFORM: linux/${{ matrix.arch }}
       VERSION: ${{ needs.version.outputs.version }}
+      # bake-action uploads no build record (*.dockerbuild): it would be a
+      # public artifact and is not a release output (#15).
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
       BAKE_SET: |
         ${{ matrix.image }}.cache-from=type=gha,scope=release-${{ matrix.image }}-${{ matrix.arch }}
         ${{ matrix.image }}.tags=ghcr.io/keepia/${{ matrix.image == 'keepia' && 'mail' || format('mail-{0}', matrix.image) }}
@@ -517,6 +526,9 @@ jobs:
       BAKE_TARGET: ${{ matrix.image }}
       PLATFORM: linux/${{ matrix.arch }}
       VERSION: ${{ needs.version.outputs.version }}
+      # bake-action uploads no build record (*.dockerbuild): it would be a
+      # public artifact and is not a release output (#15).
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
       BAKE_SET: |
         ${{ matrix.image }}.cache-from=type=gha,scope=release-${{ matrix.image }}-${{ matrix.arch }}
         ${{ matrix.image }}.tags=ghcr.io/keepia/${{ matrix.image == 'keepia' && 'mail' || format('mail-{0}', matrix.image) }}
