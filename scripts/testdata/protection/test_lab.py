@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import tempfile
+from pathlib import Path
 import unittest
 from unittest.mock import patch
 
@@ -85,6 +86,27 @@ class Cleanup(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "fixture-failed: removal failed"):
                         lab.close()
                 self.assertEqual(removals, ["fixture-failed", "fixture-last"])
+
+
+class Bounds(unittest.TestCase):
+    def test_file_removed_between_listing_and_stat_is_skipped(self):
+        with tempfile.TemporaryDirectory(
+                prefix="bounds-proof-", dir=os.environ["PROTECTION_SCRATCH"]) as scratch:
+            lab = Lab(scratch, {})
+            baseline = lab.check_bounds()
+            (lab.scratch / "kept.bin").write_bytes(b"x" * 1000)
+            real_walk = os.walk
+
+            def walk(root, *args, **kwargs):
+                for directory, dirs, files in real_walk(root, *args, **kwargs):
+                    if Path(directory) == lab.scratch:
+                        # Listed, then gone before stat(), like an AOF rewrite.
+                        files = [*files, "appendonly.aof.1.incr.aof"]
+                    yield directory, dirs, files
+
+            with patch("lab.os.walk", walk):
+                size = lab.check_bounds()
+            self.assertEqual(size, baseline + 1000)
 
 
 if __name__ == "__main__":
