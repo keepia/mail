@@ -1100,7 +1100,7 @@ lives, also under a skipped path.
          their values become attestations that build mode never resolves,
          such as an unpinned SBOM generator image), and `id: build`;
        - no step env, and job and workflow env only `BAKE_TARGET`,
-         `BAKE_SET` and `PLATFORM`, whose expressions may read only
+         `BAKE_SET` and `PLATFORM` (besides the switch below), whose expressions may read only
          `matrix.*` and `github.event_name`;
        - the job env sets `DOCKER_BUILD_RECORD_UPLOAD` to exactly the
          literal string `"false"` (required; not in the workflow env or on
