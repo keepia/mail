@@ -365,8 +365,8 @@ var releaseCases = []releaseCase{
 	{"fail-27-4b-docker-uses", inJob("bundle", "      - uses: actions/upload-artifact", "      - uses: docker://anchore/syft:latest\n      - uses: actions/upload-artifact"),
 		nil, []string{"job bundle: step 10 uses docker://anchore/syft:latest: a step of release.yml runs no image"}},
 	// #71 delta reviews A N3, B D1: action names without case; no cache.
-	{"fail-27-4b-setup-go-case", inJob("build", "uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0\n        with:\n          go-version-file: go.mod\n          cache: false\n",
-		"uses: Actions/Setup-Go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0\n        with:\n          go-version-file: go.mod\n"),
+	{"fail-27-4b-setup-go-case", inJob("build", "uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0\n        with:\n          go-version-file: go.mod\n          cache: false\n",
+		"uses: Actions/Setup-Go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0\n        with:\n          go-version-file: go.mod\n"),
 		nil, []string{"job build: step 2 uses actions/setup-go without cache: false"}},
 	{"fail-27-4b-actions-cache", inJob("build", "      - name: Commit time\n", "      - uses: actions/cache@"+sha40+"\n        with:\n          path: ~/go/pkg/mod\n          key: go\n      - name: Commit time\n"),
 		nil, []string{"job build: step 5 uses actions/cache@" + sha40 + ": release.yml restores and saves no cache"}},
