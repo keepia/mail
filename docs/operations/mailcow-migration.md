@@ -6,7 +6,9 @@ today, and each milestone fills its sections. It is complete and tested for
 1.0.0. The migration issue is keepia/mail#10. It continues
 keepia/mail-legacy#13 in the earlier private repository, which holds the
 plan (Revision 2), its plan review and the comments this runbook cites by
-ID; "the migration issue" below means that earlier issue.
+ID. Below, "the migration issue" means keepia/mail#10 for pull requests
+and the work still to come; the plan, its review, MQ1 and the comments cited
+by ID are on keepia/mail-legacy#13.
 
 ## 0. About this runbook
 
