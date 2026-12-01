@@ -426,7 +426,7 @@ services:
   filter-clamd:
     <<: *service
     profiles: [filter]
-    image: clamav/clamav-debian:1.4.6@sha256:aedee9daad6b069b26adad61af7ec50a41efe33fd8eff7f985c1f31e3a6ae9de
+    image: clamav/clamav-debian:1.4.6@sha256:806639a6e3a45ae1d6f3932722c3e016e5b93452f93d444538f697c39d6af16b
     user: "1000:1000"
     # clamd itself, not the image's root /init (#5 plan, C3); the
     # signatures are in the image, freshclam comes with 0.3.0.
