@@ -111,11 +111,12 @@ const (
 
 	// buildkitImage is the BuildKit image of every builder that
 	// docker/setup-buildx-action starts (#71 review B, N6): the push
-	// bake step hands it the GHCR credentials. It is the release of
-	// moby/buildkit:buildx-stable-1 the runners used in #27 part 4a
-	// (BuildKit v0.34.2), pinned by its index digest; bumped by hand, in
+	// bake step hands it the GHCR credentials. It is the release that
+	// moby/buildkit:buildx-stable-1 named when it was last bumped
+	// (BuildKit v0.35.1; v0.34.2 in #27 part 4a), pinned by its index
+	// digest; bumped by hand, in
 	// ci.yml, release.yml, the parser module in go.mod/go.sum and here together.
-	buildkitImage = "moby/buildkit:v0.34.2@sha256:c5f8862f52499773af85bc07695b2379ef08e8002352b0df2c4864c91d78dabe"
+	buildkitImage = "moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c"
 
 	// registryImage is the throwaway registry push-rehearsal pushes to
 	// (#75): CNCF distribution, Docker's official image, from mirror.gcr.io
