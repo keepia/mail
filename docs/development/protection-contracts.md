@@ -64,7 +64,7 @@ The recorded local image executions report:
 | --- | --- |
 | rspamd | `4.2.3-git.50bde752a`; upstream source `50bde752aa6da5cd987fefb7291a1e94e0c77ba8` |
 | Valkey | `9.1.3`, jemalloc 5.3.0 |
-| ClamAV and freshclam | `1.4.6` |
+| ClamAV and freshclam | `1.4.7` |
 | Postfix | `3.10.13` |
 | Unbound | `1.26.2`, validator module compiled in |
 | olefy / oletools | olefy `9c01c571f11da1a41dda33b75e46d45d303270e4`; oletools `0.60.2` |

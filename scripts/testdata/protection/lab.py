@@ -15,7 +15,7 @@ FREE = 5 * 1024 * 1024 * 1024
 PINS = {
     "rspamd": "rspamd/rspamd:4.2.3@sha256:47e00f62105f8a60009a30a590ebcf3bfd0b992d45468222d34afa5ca2103690",
     "valkey": "valkey/valkey:9.1.3-trixie@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7",
-    "clamav": "clamav/clamav-debian:1.4.6@sha256:806639a6e3a45ae1d6f3932722c3e016e5b93452f93d444538f697c39d6af16b",
+    "clamav": "clamav/clamav-debian:1.4.7@sha256:72cf8d43f4479f38c30bc76010e6d2659ef627df23e578948169f3498f60ef29",
 }
 BUDGET = {"rspamd": 512, "proxy": 128, "gate": 32, "valkey": 256,
           "clamav": 2944, "clamav-missing": 2944, "freshclam": 128, "olefy": 256, "postfix": 128, "unbound": 128}
