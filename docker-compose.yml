@@ -379,7 +379,7 @@ services:
   filter-rspamd:
     <<: *service
     profiles: [filter]
-    image: rspamd/rspamd:4.2.3@sha256:47e00f62105f8a60009a30a590ebcf3bfd0b992d45468222d34afa5ca2103690
+    image: rspamd/rspamd:4.3.0@sha256:0d89891908f93ab1ce53c17fa90430130b48ad720216192ec44e646997c0a8e1
     user: "11333:11333"
     read_only: true
     mem_limit: 512m
