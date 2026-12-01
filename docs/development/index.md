@@ -1722,9 +1722,11 @@ and nothing is released until the check is reworked.
 
 ## Security checks
 
-The required checks are `secret-scan`, `links` and `workflows`. Each runs on
-every pull request and every push to `main`; no workflow with a required job
-has a `paths` filter.
+The required checks are `secret-scan`, `links`, `workflows`, `lint`,
+`vulncheck`, `test`, `docker`, `compose` and `compose (arm64)` (ruleset
+`main`). Each runs on every pull request and every push to `main`; no workflow
+with a required job has a `paths` filter. This section covers the security
+checks among them.
 
 ```sh
 make secrets-test secrets     # secret scan: self-test, then the full history
