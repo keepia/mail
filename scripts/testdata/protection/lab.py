@@ -13,7 +13,7 @@ ROOT = Path(__file__).resolve().parent
 LIMIT = 200 * 1024 * 1024
 FREE = 5 * 1024 * 1024 * 1024
 PINS = {
-    "rspamd": "rspamd/rspamd:4.2.3@sha256:47e00f62105f8a60009a30a590ebcf3bfd0b992d45468222d34afa5ca2103690",
+    "rspamd": "rspamd/rspamd:4.3.0@sha256:0d89891908f93ab1ce53c17fa90430130b48ad720216192ec44e646997c0a8e1",
     "valkey": "valkey/valkey:9.1.3-trixie@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7",
     "clamav": "clamav/clamav-debian:1.4.6@sha256:aedee9daad6b069b26adad61af7ec50a41efe33fd8eff7f985c1f31e3a6ae9de",
 }
