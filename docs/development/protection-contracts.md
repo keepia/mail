@@ -62,7 +62,7 @@ The recorded local image executions report:
 
 | Component | Actual executable/source |
 | --- | --- |
-| rspamd | `4.2.3-git.50bde752a`; upstream source `50bde752aa6da5cd987fefb7291a1e94e0c77ba8` |
+| rspamd | `4.3.0-git.25c9ecc95`; upstream source `25c9ecc959b328834557a8a48013d39dbeced464` |
 | Valkey | `9.1.3`, jemalloc 5.3.0 |
 | ClamAV and freshclam | `1.4.6` |
 | Postfix | `3.10.13` |
