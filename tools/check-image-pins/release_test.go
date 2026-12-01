@@ -170,6 +170,9 @@ func runStepBefore(job, run string) mutation {
 	return inJob(job, pushedStep, "      - run: "+run+"\n"+pushedStep)
 }
 
+// recordUploadLine is a bake job's build record switch (#15).
+const recordUploadLine = "      DOCKER_BUILD_RECORD_UPLOAD: \"false\"\n"
+
 // releaseCase is one red fixture: a change to pass-27-release (its
 // release.yml and other files of the tree) with the findings it must
 // give: every fragment in want, and exactly that many findings.
@@ -310,6 +313,21 @@ var releaseCases = []releaseCase{
 		nil, []string{"job release: step 2: env is not a mapping", "job release: step 2 must be exactly run: sha256sum -c SHA256SUMS"}},
 	{"fail-27-bake-env-expression", inJob("build", "    env:\n      BAKE_TARGET: ${{ matrix.image }}\n      PLATFORM: linux/${{ matrix.arch }}\n      VERSION: ${{ needs.version.outputs.version }}\n", "    env: ${{ fromJSON('{}') }}\n    x-env:\n      BAKE_TARGET: ${{ matrix.image }}\n      PLATFORM: linux/${{ matrix.arch }}\n      VERSION: ${{ needs.version.outputs.version }}\n"),
 		nil, []string{"job build: the job env is not a mapping (${{ fromJSON('{}') }})", "job build: the job env is not a mapping\n", "job build: key x-env is not in the release policy"}},
+	// #15: every bake job sets DOCKER_BUILD_RECORD_UPLOAD to exactly the
+	// literal string "false" in its job env (rule 7 and rule 5 both).
+	{"fail-15-record-upload-missing", inJob("build", recordUploadLine, ""),
+		nil, []string{"job build: env DOCKER_BUILD_RECORD_UPLOAD must be exactly false, got <nil>", "job build: a job that builds with bake sets DOCKER_BUILD_RECORD_UPLOAD"}},
+	{"fail-15-record-upload-true", inJob("push", recordUploadLine, "      DOCKER_BUILD_RECORD_UPLOAD: \"true\"\n"),
+		nil, []string{"job push: env DOCKER_BUILD_RECORD_UPLOAD must be exactly false, got true", "job push: job env DOCKER_BUILD_RECORD_UPLOAD must be exactly the string \"false\" (#15), got true"}},
+	{"fail-15-record-upload-expression", inJob("push-rehearsal", recordUploadLine, "      DOCKER_BUILD_RECORD_UPLOAD: ${{ 'false' }}\n"),
+		nil, []string{"job push-rehearsal: env DOCKER_BUILD_RECORD_UPLOAD must be exactly false, got ${{ 'false' }}", "job push-rehearsal: job env DOCKER_BUILD_RECORD_UPLOAD must be exactly the string \"false\" (#15), got ${{ 'false' }}"}},
+	{"fail-15-record-upload-bool", inJob("push-arm64", recordUploadLine, "      DOCKER_BUILD_RECORD_UPLOAD: false\n"),
+		nil, []string{"job push-arm64: env DOCKER_BUILD_RECORD_UPLOAD must be exactly false, got false", "job push-arm64: job env DOCKER_BUILD_RECORD_UPLOAD must be exactly the string \"false\" (#15), got false"}},
+	{"fail-15-record-upload-step-env", func(t *testing.T, wf string) string {
+		wf = inJob("push", recordUploadLine, "")(t, wf)
+		return inJob("push", "          set: ${{ env.BAKE_SET }}\n", "          set: ${{ env.BAKE_SET }}\n        env:\n          DOCKER_BUILD_RECORD_UPLOAD: \"false\"\n")(t, wf)
+	}, nil, []string{"job push: env DOCKER_BUILD_RECORD_UPLOAD must be exactly false, got <nil>", "job push: a job that builds with bake sets DOCKER_BUILD_RECORD_UPLOAD",
+		"job push: step 8 must be exactly uses docker/bake-action", "job push: the docker/bake-action step has its own env"}},
 	// Review A, B2: the syft rule matches a command that runs syft.
 	{"fail-27-syft-version", inJob("build", "syft@v1.57.1 scan", "syft@latest scan"), nil, []string{"job build: step 14 runs syft other than as"}},
 	{"fail-27-syft-binary", inJob("build", "        run: go run github.com/anchore/syft/cmd/syft@v1.57.1 scan", "        run: syft scan"), nil, []string{"job build: step 14 runs syft other than as"}},

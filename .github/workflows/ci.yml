@@ -100,7 +100,7 @@ jobs:
         with:
           go-version-file: go.mod
       # The Go toolchain check that the Dockerfile runs, with its own tests
-      # (scripts/check-go-toolchain.sh, byte-identical with mail-archive).
+      # (scripts/check-go-toolchain.sh, byte-identical with keepia/archive).
       - run: sh scripts/check-go-toolchain-test.sh
       # The shell scripts that are tested without Docker: check-source with
       # source-listing.sh, the SOGo stop wrapper keepia-sogod (#55), the
@@ -150,9 +150,10 @@ jobs:
       matrix:
         image: [keepia, postfix, unbound, olefy, sogo, dovecot]
         arch: [amd64, arm64]
-    # The build's bake inputs, defined once for the check step and the Build
-    # step (tools/check-image-pins rule 5 allows no other env here and
-    # requires both steps to read these):
+    # The job env (tools/check-image-pins rule 5 allows nothing else here):
+    # the build's bake inputs, defined once for the check step and the Build
+    # step (the rule requires both steps to read these), and the build
+    # record switch:
     # - BAKE_TARGET: the target;
     # - PLATFORM: the bake variable for the platform (it only sets
     #   platforms);
@@ -161,10 +162,14 @@ jobs:
     #   stage; mode=min for sogo and dovecot, whose build stages hold the
     #   compiler and complete native source builds), so pull requests cannot
     #   crowd main's entries out of the 10 GB cache; on a pull request
-    #   cache-to is empty, which exports nothing.
+    #   cache-to is empty, which exports nothing;
+    # - DOCKER_BUILD_RECORD_UPLOAD: "false": bake-action uploads no build
+    #   record (*.dockerbuild); in a public repository it would be a public
+    #   artifact, and no one needs it (#15). The check requires it.
     env:
       BAKE_TARGET: ${{ matrix.image }}
       PLATFORM: linux/${{ matrix.arch }}
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
       BAKE_SET: |
         ${{ matrix.image }}.cache-from=type=gha,scope=${{ matrix.image }}-${{ matrix.arch }}
         ${{ matrix.image }}.cache-to=${{ github.event_name == 'push' && format('type=gha,mode={2},scope={0}-{1}', matrix.image, matrix.arch, (matrix.image == 'sogo' || matrix.image == 'dovecot') && 'min' || 'max') || '' }}

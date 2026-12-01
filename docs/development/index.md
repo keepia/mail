@@ -567,6 +567,15 @@ Architecture and resource budget: [architecture.md](architecture.md).
 
 ## Images
 
+Every own image carries the repository's `LICENSE` and `NOTICE` in
+`/usr/share/doc/keepia-mail/` (#16): root-owned, the directory `0755`, the
+files `0644`. Keepia's context is the repository root; the other five build
+from `images/`, which cannot reach it, so `images/common/LICENSE` and
+`NOTICE` are copies that `scripts/notice-copies-test.sh` keeps equal to the
+originals. Write `COPY --chmod=u=rwX,go=rX` for them: `--chmod=0644` would
+also make the directory the COPY creates `0644`, and the image's own user
+could not read the files.
+
 The own images are defined once in
 [`docker-bake.hcl`](../../docker-bake.hcl), for CI, `make images` and the
 release (#5):
@@ -654,7 +663,7 @@ below.
 make images                       # every image into the local Docker store, tag $(VERSION)
 make image-test IMAGE=postfix     # smoke, health and reload tests of one built image
 make image-pins-test image-pins   # the pin check: tests, then the repository
-make image-scripts-test           # check-source, source-listing.sh, keepia-sogod, edge guard, km failure cause (no Docker, no network)
+make image-scripts-test           # check-source, source-listing.sh, keepia-sogod, edge guard, km failure cause, LICENSE/NOTICE copies in images/common (no Docker, no network)
 ```
 
 - **Pins.** Base images and the `# syntax=` frontend are pinned by tag and
@@ -710,7 +719,10 @@ make image-scripts-test           # check-source, source-listing.sh, keepia-sogo
   success, a config broken from the start still reloaded, a stop during the
   set-up, no event pipe in the service, a watch that cannot be set up;
   killing `inotifywait` stops the container with status 1, also during a
-  pending retry); and a clean `docker stop`. Every wait reads a Docker
+  pending retry); the licence files (#16: `/usr/share/doc/keepia-mail/` and
+  its parent root-owned `drwxr-xr-x`, `LICENSE` and `NOTICE` exactly
+  `-rw-r--r--`, equal to the repository's, read by the image's own user
+  where the image has a shell); and a clean `docker stop`. Every wait reads a Docker
   event or a log line, bounded by a timeout. For a local run,
   `IMAGE_TEST_CASES` limits the cases (`make image-test IMAGE=postfix
   IMAGE_TEST_CASES="t1 t2"`; the names are in the script's header).
@@ -847,7 +859,9 @@ ruleset requires `docker`, `compose` and `compose (arm64)`.
   QEMU). It points dockerd and BuildKit at `mirror.gcr.io` with Docker Hub
   as the fallback (`scripts/ci-docker-mirror.sh`). The build's bake inputs
   are defined once, in the job's env (`BAKE_TARGET`, `PLATFORM`,
-  `BAKE_SET`). The step right before the build, `GOENV=off
+  `BAKE_SET`); the job env also sets `DOCKER_BUILD_RECORD_UPLOAD: "false"`,
+  so `docker/bake-action` uploads no build record (`*.dockerbuild`) as a
+  public artifact (#15). The step right before the build, `GOENV=off
   GOFLAGS=-mod=readonly GOWORK=off go run ./tools/check-image-pins -build
   "$BAKE_TARGET" -build-set "$BAKE_SET"`, resolves exactly those inputs in the build's
   environment and checks them (rule 5, build mode). The job then builds
@@ -901,8 +915,9 @@ The `lint` job also runs `scripts/check-go-toolchain-test.sh`; the
 Dockerfile runs `scripts/check-go-toolchain.sh`, so the golang tag cannot
 drift from `go.mod`'s `toolchain`. It then runs `make image-scripts-test`,
 the tests of `images/common/check-source`, `scripts/source-listing.sh`,
-`images/sogo/keepia-sogod`, the edge address guard and
-`scripts/km-failure-cause.sh` (test 7's counter-case), without Docker or
+`images/sogo/keepia-sogod`, the edge address guard,
+`scripts/notice-copies-test.sh` (the `images/common` copies of `LICENSE` and
+`NOTICE`) and `scripts/km-failure-cause.sh` (test 7's counter-case), without Docker or
 network.
 
 `scripts/ci-docker-mirror.sh` and `scripts/check-go-toolchain.sh` (with its
@@ -1097,8 +1112,12 @@ lives, also under a skipped path.
          their values become attestations that build mode never resolves,
          such as an unpinned SBOM generator image), and `id: build`;
        - no step env, and job and workflow env only `BAKE_TARGET`,
-         `BAKE_SET` and `PLATFORM`, whose expressions may read only
+         `BAKE_SET` and `PLATFORM` (besides the switch below), whose expressions may read only
          `matrix.*` and `github.event_name`;
+       - the job env sets `DOCKER_BUILD_RECORD_UPLOAD` to exactly the
+         literal string `"false"` (required; not in the workflow env or on
+         the step, no expression), so the action uploads no build record
+         (#15);
        - `BAKE_SET` lines may set only `cache-from` and `cache-to`, and a
          literal cache value must be `type=gha`;
        - the step right before is exactly `run: GOENV=off
@@ -1386,7 +1405,8 @@ lives, also under a skipped path.
      `127.0.0.1:5000` with no env, options, credentials, volumes or other
      port; the maintainer's OK 6850628924), `concurrency`, `defaults` or
      `env` (the bake jobs' `BAKE_TARGET`,
-     `PLATFORM`, `VERSION` and `BAKE_SET` aside), no workflow `env`, and
+     `PLATFORM`, `VERSION`, `DOCKER_BUILD_RECORD_UPLOAD: "false"` (#15) and
+     `BAKE_SET` aside, each exactly the policy's), no workflow `env`, and
      `release`, `attest` and `attest-assets` run no repository code (no
      checkout, local action, `shell:`, code path or runtime; step env only
      `GH_TOKEN`, `TAG`, `VERSION`, `BASE`, `INDEX_DIGESTS`; design-system's

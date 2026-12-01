@@ -51,7 +51,11 @@ RUN --network=none --mount=type=bind,from=wheels,source=/wheels,target=/tmp/whee
  && python3 -m pip check
 
 COPY --from=source --chmod=0644 /src/olefy/olefy.py /usr/local/bin/olefy.py
-COPY --from=source --chmod=0644 /src/olefy/LICENSE /usr/share/doc/olefy/LICENSE
+COPY --from=source --chmod=u=rwX,go=rX /src/olefy/LICENSE /usr/share/doc/olefy/LICENSE
+# Keepia's own licence and the notices of what it contains (#16). The build
+# context is images/, so images/common/ holds the copies of the repository's
+# LICENSE and NOTICE (scripts/notice-copies-test.sh keeps them equal).
+COPY --chmod=u=rwX,go=rX common/LICENSE common/NOTICE /usr/share/doc/keepia-mail/
 COPY --chmod=0755 olefy/keepia-health /usr/local/bin/keepia-health
 
 # olefy reads its settings from the environment. It listens on loopback

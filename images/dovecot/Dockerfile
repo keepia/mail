@@ -27,6 +27,10 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 RUN --mount=type=bind,source=common/keepia-apt-install,target=/tmp/keepia-apt-install --mount=type=secret,id=ca,required=false,mode=0444 \
     sh /tmp/keepia-apt-install ca-certificates tini netcat-traditional libssl3t64 libsodium23 liblua5.4-0 zlib1g liblz4-1 libzstd1 libcap2 libcrypt1 libicu76 libpcre2-32-0 libgcc-s1 libstdc++6 tzdata
 COPY --from=build /out/ /
+# Keepia's own licence and the notices of what it contains (#16). The build
+# context is images/, so images/common/ holds the copies of the repository's
+# LICENSE and NOTICE (scripts/notice-copies-test.sh keeps them equal).
+COPY --chmod=u=rwX,go=rX common/LICENSE common/NOTICE /usr/share/doc/keepia-mail/
 COPY --chmod=0755 dovecot/keepia-health /usr/local/bin/keepia-health
 COPY --chmod=0644 dovecot/loader.conf /etc/ld.so.conf.d/keepia-dovecot.conf
 RUN --network=none groupadd --system --gid 1000 vmail \
