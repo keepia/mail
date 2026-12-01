@@ -13,6 +13,7 @@ jobs:
         image: [root, a]
         arch: [amd64, arm64]
     env:
+      DOCKER_BUILD_RECORD_UPLOAD: "false"
       BAKE_TARGET: ${{ matrix.image }}
       PLATFORM: linux/${{ matrix.arch }}
       BAKE_SET: |

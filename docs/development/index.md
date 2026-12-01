@@ -860,7 +860,9 @@ them.
   QEMU). It points dockerd and BuildKit at `mirror.gcr.io` with Docker Hub
   as the fallback (`scripts/ci-docker-mirror.sh`). The build's bake inputs
   are defined once, in the job's env (`BAKE_TARGET`, `PLATFORM`,
-  `BAKE_SET`). The step right before the build, `GOENV=off
+  `BAKE_SET`); the job env also sets `DOCKER_BUILD_RECORD_UPLOAD: "false"`,
+  so `docker/bake-action` uploads no build record (`*.dockerbuild`) as a
+  public artifact (#15). The step right before the build, `GOENV=off
   GOFLAGS=-mod=readonly GOWORK=off go run ./tools/check-image-pins -build
   "$BAKE_TARGET" -build-set "$BAKE_SET"`, resolves exactly those inputs in the build's
   environment and checks them (rule 5, build mode). The job then builds
@@ -1111,8 +1113,12 @@ lives, also under a skipped path.
          their values become attestations that build mode never resolves,
          such as an unpinned SBOM generator image), and `id: build`;
        - no step env, and job and workflow env only `BAKE_TARGET`,
-         `BAKE_SET` and `PLATFORM`, whose expressions may read only
+         `BAKE_SET` and `PLATFORM` (besides the switch below), whose expressions may read only
          `matrix.*` and `github.event_name`;
+       - the job env sets `DOCKER_BUILD_RECORD_UPLOAD` to exactly the
+         literal string `"false"` (required; not in the workflow env or on
+         the step, no expression), so the action uploads no build record
+         (#15);
        - `BAKE_SET` lines may set only `cache-from` and `cache-to`, and a
          literal cache value must be `type=gha`;
        - the step right before is exactly `run: GOENV=off
@@ -1400,7 +1406,8 @@ lives, also under a skipped path.
      `127.0.0.1:5000` with no env, options, credentials, volumes or other
      port; the maintainer's OK 6850628924), `concurrency`, `defaults` or
      `env` (the bake jobs' `BAKE_TARGET`,
-     `PLATFORM`, `VERSION` and `BAKE_SET` aside), no workflow `env`, and
+     `PLATFORM`, `VERSION`, `DOCKER_BUILD_RECORD_UPLOAD: "false"` (#15) and
+     `BAKE_SET` aside, each exactly the policy's), no workflow `env`, and
      `release`, `attest` and `attest-assets` run no repository code (no
      checkout, local action, `shell:`, code path or runtime; step env only
      `GH_TOKEN`, `TAG`, `VERSION`, `BASE`, `INDEX_DIGESTS`; design-system's
