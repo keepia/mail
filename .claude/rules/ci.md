@@ -8,7 +8,7 @@ paths:
   - "go.mod"
 ---
 # CI
-- `secret-scan`, `links` and `workflows` are the required checks. A workflow with a required job has no `paths` filter, so the check runs on every pull request.
+- The required checks (ruleset `main`) are `secret-scan`, `links`, `workflows`, `lint`, `vulncheck`, `test`, `docker`, `compose` and `compose (arm64)`. A workflow with a required job has no `paths` filter, so the check runs on every pull request.
 - Until the ruleset lists a new `ci.yml` job, it counts as required for merges.
 - Every `uses:` is pinned to a full commit SHA with a `# vX.Y.Z` comment, in block style (`tools/check-action-pins`, a YAML parser; `make workflows`). A new action or registry is a new external service and needs the maintainer's OK.
 - `permissions: contents: read` and `persist-credentials: false` on checkout, unless a job needs more.
