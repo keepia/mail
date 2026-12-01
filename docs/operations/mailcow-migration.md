@@ -3,8 +3,8 @@
 This runbook moves the reference installation from mailcow-dockerized to
 Keepia Mail. It is a skeleton: it holds the outline and the facts known
 today, and each milestone fills its sections. It is complete and tested for
-1.0.0. Plan: the plan comment on the migration issue
-(Revision 2), approved in its plan review.
+1.0.0. The migration issue is #10. Its plan (Revision 2) and plan review
+were written in the earlier private repository, before the move to this one.
 
 ## 0. About this runbook
 

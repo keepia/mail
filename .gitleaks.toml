@@ -16,7 +16,7 @@ minVersion = "v8.30.1"
 useDefault = true
 
 # Public join-token format marker, not a credential. Approved for this exact
-# rule, path and value: keepia/mail#119, maintainer OK 6877682172.
+# rule, path and value: keepia/mail-legacy#119, maintainer OK 6877682172.
 [[allowlists]]
 description = "Join-token format marker"
 targetRules = ["generic-api-key"]

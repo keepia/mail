@@ -840,8 +840,7 @@ addresses on loopback.
 ### The docker check
 
 `ci.yml` has three jobs for the images. All run on every pull request; the
-`docker` and `compose` jobs count as required until the ruleset lists
-them.
+ruleset requires `docker`, `compose` and `compose (arm64)`.
 
 - **`docker-build (<image>, <arch>)`**: one row per image and platform,
   amd64 on `ubuntu-24.04` and arm64 on `ubuntu-24.04-arm`, natively (no
