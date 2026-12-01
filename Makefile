@@ -157,3 +157,4 @@ image-scripts-test:
 	bash scripts/keepia-sogod-test.sh
 	sh scripts/check-edge-addresses-test.sh
 	sh scripts/km-failure-cause-test.sh
+	sh scripts/notice-copies-test.sh

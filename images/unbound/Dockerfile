@@ -18,6 +18,10 @@ RUN --network=none groupadd --system --gid 10053 unbound \
 RUN --mount=type=bind,source=common/keepia-apt-install,target=/tmp/keepia-apt-install --mount=type=secret,id=ca,required=false,mode=0444 \
     sh /tmp/keepia-apt-install unbound dns-root-data tini inotify-tools
 
+# Keepia's own licence and the notices of what it contains (#16). The build
+# context is images/, so images/common/ holds the copies of the repository's
+# LICENSE and NOTICE (scripts/notice-copies-test.sh keeps them equal).
+COPY --chmod=0644 common/LICENSE common/NOTICE /usr/share/doc/keepia-mail/
 COPY --chmod=0644 unbound/unbound.conf /etc/unbound/unbound.conf
 COPY --chmod=0755 common/keepia-reload-watch /usr/local/bin/keepia-reload-watch
 

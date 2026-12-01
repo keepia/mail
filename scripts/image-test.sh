@@ -56,6 +56,7 @@ if [ $# -ne 2 ]; then
 	exit 2
 fi
 name=$1 ref=$2
+repo_root=$(cd "$(dirname "$0")/.." && pwd)
 prefix=keepia-image-test-$$
 sudo=
 [ "$(id -u)" = 0 ] || sudo=sudo
@@ -651,7 +652,29 @@ print_packages() {
 	echo "----"
 }
 
+# check_notices: the repository's LICENSE and NOTICE are in the image under
+# /usr/share/doc/keepia-mail/ (#16): present, regular, world-readable,
+# non-empty and equal to the originals. Read with docker create and cp, so it
+# works in the shell-free distroless Keepia image too.
+check_notices() {
+	local f out mode
+	docker create --name "$prefix-docs" "$ref" >/dev/null
+	created+=("$prefix-docs")
+	for f in LICENSE NOTICE; do
+		[ -s "$repo_root/$f" ] || fail "$repo_root/$f is missing or empty"
+		out=$(docker cp "$prefix-docs:/usr/share/doc/keepia-mail/$f" - 2>/dev/null | tar -tvf - 2>/dev/null) ||
+			fail "$name: /usr/share/doc/keepia-mail/$f is missing in the image"
+		mode=${out%% *}
+		[[ $mode == -r??r--r-- ]] || fail "$name: /usr/share/doc/keepia-mail/$f has mode '$mode', want a regular world-readable file"
+		docker cp "$prefix-docs:/usr/share/doc/keepia-mail/$f" - | tar -xO | cmp -s - "$repo_root/$f" ||
+			fail "$name: /usr/share/doc/keepia-mail/$f is empty or differs from the repository's $f"
+	done
+	pass "$name: LICENSE and NOTICE in /usr/share/doc/keepia-mail/, readable, non-empty, equal to the repository's"
+}
+
 postfix_caps=(--cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETUID --cap-add SETGID)
+
+check_notices
 
 case $name in
 dovecot)
