@@ -43,7 +43,7 @@ COPY --from=build /out/keepia-mail /usr/local/bin/keepia-mail
 COPY internal/password/internal/LICENSE internal/password/internal/README.md /usr/share/licenses/keepia-mail/go-crypt/
 # Keepia's own licence and the notices of what it contains (#16): world-readable
 # and root-owned, like every file COPY adds without --chown.
-COPY --chmod=0644 LICENSE NOTICE /usr/share/doc/keepia-mail/
+COPY --chmod=u=rwX,go=rX LICENSE NOTICE /usr/share/doc/keepia-mail/
 # The key-encryption key's directory (#96, CD1) and the control gate's
 # material directory (#96, CD34): owned by 65532 with mode 0700. Docker
 # copies a mount point's owner and mode into a new, empty named volume, so

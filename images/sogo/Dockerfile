@@ -117,7 +117,7 @@ RUN --network=none --mount=type=bind,from=build,source=/out,target=/tmp/out \
 # Keepia's own licence and the notices of what it contains (#16). The build
 # context is images/, so images/common/ holds the copies of the repository's
 # LICENSE and NOTICE (scripts/notice-copies-test.sh keeps them equal).
-COPY --chmod=0644 common/LICENSE common/NOTICE /usr/share/doc/keepia-mail/
+COPY --chmod=u=rwX,go=rX common/LICENSE common/NOTICE /usr/share/doc/keepia-mail/
 COPY --chmod=0755 sogo/keepia-health /usr/local/bin/keepia-health
 COPY --chmod=0755 sogo/keepia-sogod /usr/local/bin/keepia-sogod
 

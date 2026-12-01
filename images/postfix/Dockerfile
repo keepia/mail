@@ -42,7 +42,7 @@ RUN --network=none postconf -F '*/*/chroot = n' \
 # Keepia's own licence and the notices of what it contains (#16). The build
 # context is images/, so images/common/ holds the copies of the repository's
 # LICENSE and NOTICE (scripts/notice-copies-test.sh keeps them equal).
-COPY --chmod=0644 common/LICENSE common/NOTICE /usr/share/doc/keepia-mail/
+COPY --chmod=u=rwX,go=rX common/LICENSE common/NOTICE /usr/share/doc/keepia-mail/
 COPY --chmod=0755 common/keepia-reload-watch /usr/local/bin/keepia-reload-watch
 COPY --chmod=0755 postfix/keepia-health /usr/local/bin/keepia-health
 COPY --chmod=0755 postfix/keepia-reload-ready /usr/local/bin/keepia-reload-ready

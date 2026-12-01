@@ -39,6 +39,9 @@
 #     from the start (chroot = y for smtpd, the probe red) can still be
 #     reloaded (T9);
 #   - a watch that cannot be set up exits 1 (Unbound row, T7);
+# - LICENSE and NOTICE in /usr/share/doc/keepia-mail/ (#16): directory and
+#   files root-owned with exact modes, equal to the repository's, readable by
+#   the image's own user (check_notices; every image);
 # - docker stop ends the service cleanly (status 0).
 #
 # Every wait reads a signal (docker events, a log line, docker wait), bounded
@@ -653,23 +656,45 @@ print_packages() {
 }
 
 # check_notices: the repository's LICENSE and NOTICE are in the image under
-# /usr/share/doc/keepia-mail/ (#16): present, regular, world-readable,
-# non-empty and equal to the originals. Read with docker create and cp, so it
-# works in the shell-free distroless Keepia image too.
+# /usr/share/doc/keepia-mail/ (#16). Read with docker create and cp, so it
+# works in the shell-free distroless Keepia image too. Checked:
+# - /usr/share/doc and /usr/share/doc/keepia-mail are directories drwxr-xr-x
+#   owned by 0/0 (a COPY --chmod=0644 would make the directory it creates 0644,
+#   and the image's own user could not read the files);
+# - each file is regular, exactly -rw-r--r-- (no setuid, no write for others),
+#   owned by 0/0, non-empty and equal to the repository's original;
+# - where the image has a shell (every image but Keepia), `cat` of each file
+#   as the image's own user succeeds and prints the same bytes.
 check_notices() {
-	local f out mode
-	docker create --name "$prefix-docs" "$ref" >/dev/null
+	local f d out mode owner user
 	created+=("$prefix-docs")
+	docker create --name "$prefix-docs" "$ref" >/dev/null
+	for d in /usr/share/doc /usr/share/doc/keepia-mail; do
+		# The first tar entry of a directory is the directory itself.
+		out=$(docker cp "$prefix-docs:$d" - 2>/dev/null | tar --numeric-owner -tvf - 2>/dev/null | head -n 1 || true)
+		[ -n "$out" ] || fail "$name: $d is missing in the image"
+		read -r mode owner _ <<<"$out"
+		[ "$mode" = drwxr-xr-x ] || fail "$name: $d has mode '$mode', want drwxr-xr-x"
+		[ "$owner" = 0/0 ] || fail "$name: $d is owned by '$owner', want 0/0"
+	done
 	for f in LICENSE NOTICE; do
 		[ -s "$repo_root/$f" ] || fail "$repo_root/$f is missing or empty"
-		out=$(docker cp "$prefix-docs:/usr/share/doc/keepia-mail/$f" - 2>/dev/null | tar -tvf - 2>/dev/null) ||
+		out=$(docker cp "$prefix-docs:/usr/share/doc/keepia-mail/$f" - 2>/dev/null | tar --numeric-owner -tvf - 2>/dev/null) ||
 			fail "$name: /usr/share/doc/keepia-mail/$f is missing in the image"
-		mode=${out%% *}
-		[[ $mode == -r??r--r-- ]] || fail "$name: /usr/share/doc/keepia-mail/$f has mode '$mode', want a regular world-readable file"
+		read -r mode owner _ <<<"$out"
+		[ "$mode" = -rw-r--r-- ] || fail "$name: /usr/share/doc/keepia-mail/$f has mode '$mode', want -rw-r--r--"
+		[ "$owner" = 0/0 ] || fail "$name: /usr/share/doc/keepia-mail/$f is owned by '$owner', want 0/0"
 		docker cp "$prefix-docs:/usr/share/doc/keepia-mail/$f" - | tar -xO | cmp -s - "$repo_root/$f" ||
 			fail "$name: /usr/share/doc/keepia-mail/$f is empty or differs from the repository's $f"
 	done
-	pass "$name: LICENSE and NOTICE in /usr/share/doc/keepia-mail/, readable, non-empty, equal to the repository's"
+	if [ "$name" != keepia ]; then
+		user=$(docker image inspect -f '{{.Config.User}}' "$ref")
+		for f in LICENSE NOTICE; do
+			docker run --rm --pull never --network none --user "${user:-0}" --entrypoint cat "$ref" "/usr/share/doc/keepia-mail/$f" 2>/dev/null |
+				cmp -s - "$repo_root/$f" || fail "$name: the image user '${user:-0}' cannot read /usr/share/doc/keepia-mail/$f"
+		done
+	fi
+	pass "$name: LICENSE and NOTICE in /usr/share/doc/keepia-mail/ (drwxr-xr-x and -rw-r--r--, root-owned), non-empty, equal to the repository's${user:+, read as $user}"
 }
 
 postfix_caps=(--cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETUID --cap-add SETGID)
