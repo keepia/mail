@@ -1,0 +1,367 @@
+[
+  {
+    "path": "doc/man/deliver.1",
+    "bytes": 22,
+    "sha256": "02b28f74f22980e4d7d7eda61f3db7d903b938b44fbc14d1d5011684f0d0d37e"
+  },
+  {
+    "path": "doc/man/doveadm-acl.1",
+    "bytes": 9724,
+    "sha256": "c5b960768ac608ab3a76d5d65d8944e13dfccac021d19036449479f1ad1a1a9f"
+  },
+  {
+    "path": "doc/man/doveadm-altmove.1",
+    "bytes": 5463,
+    "sha256": "f2af16e60607fada03beac8c1416e200748a92f51afcf0c41f6b32980e1d52b2"
+  },
+  {
+    "path": "doc/man/doveadm-auth.1",
+    "bytes": 13741,
+    "sha256": "7126a8e0a0c17802ba9b853697ad2902c6476c49c0c45bd32745f58340820f7e"
+  },
+  {
+    "path": "doc/man/doveadm-backup.1",
+    "bytes": 17547,
+    "sha256": "ee2aa88de8c1ad4ca7a34a4936442256f33e66db3d61f805731fab0be5f0ba59"
+  },
+  {
+    "path": "doc/man/doveadm-compress-connect.1",
+    "bytes": 926,
+    "sha256": "8d3dea16ae6ee8f608f788bf615a19c79e06d243fba905cfd093d34ad39e229d"
+  },
+  {
+    "path": "doc/man/doveadm-config.1",
+    "bytes": 19,
+    "sha256": "37d69441a107f799b07941d041f3d78cb187ca83085abf00eab89e9ff549534a"
+  },
+  {
+    "path": "doc/man/doveadm-copy.1",
+    "bytes": 7156,
+    "sha256": "0b676d08752fa873cb0ced3c7bebc8aaf27bf62ecc6373aacb73416d66900b67"
+  },
+  {
+    "path": "doc/man/doveadm-deduplicate.1",
+    "bytes": 5300,
+    "sha256": "078edfd542064c3e33f147ea41f69dd9eb687aa95ebe3e168fdf3b616b97b24e"
+  },
+  {
+    "path": "doc/man/doveadm-dict.1",
+    "bytes": 8366,
+    "sha256": "763a94fcc28a78eadae5997804e21d9c14d26625a7c5220b8180140f56a06545"
+  },
+  {
+    "path": "doc/man/doveadm-dump.1",
+    "bytes": 4337,
+    "sha256": "a48595d678a87c7a97f5c1d1f01c2f6243b8843d66f79466d3e06d74e207462f"
+  },
+  {
+    "path": "doc/man/doveadm-exec.1",
+    "bytes": 2691,
+    "sha256": "7522ad6590dd691f2b9f7842bee6cb59281d4616718fca48d35744657c87ab4f"
+  },
+  {
+    "path": "doc/man/doveadm-expunge.1",
+    "bytes": 5477,
+    "sha256": "043b9c2fe548585a794656062885205523ef8d3c4f8d148a5a96dbc9d4514554"
+  },
+  {
+    "path": "doc/man/doveadm-fetch.1",
+    "bytes": 9023,
+    "sha256": "8040c800f5777ce3b30692e27e0fa65266a5000dad552db064d69ce35d8e7e58"
+  },
+  {
+    "path": "doc/man/doveadm-flags.1",
+    "bytes": 6174,
+    "sha256": "cf50cd24c2cc9571890670ac9da88811cde58dc89cba5df9946f5ecef90d418e"
+  },
+  {
+    "path": "doc/man/doveadm-force-resync.1",
+    "bytes": 4587,
+    "sha256": "3e887f280c0073bf85ee5b9b77cbd1ac045037e535b7ae013ce5f590c5831966"
+  },
+  {
+    "path": "doc/man/doveadm-fs.1",
+    "bytes": 8461,
+    "sha256": "f1cbb538dc3a95919537b0f3a472d70608fb7994a505df53192758a75e07ae90"
+  },
+  {
+    "path": "doc/man/doveadm-fts.1",
+    "bytes": 8009,
+    "sha256": "3674388e4bed81143375de03529b6e36807f96b323a2a9cfa46c2383b18bf2cd"
+  },
+  {
+    "path": "doc/man/doveadm-help.1",
+    "bytes": 2176,
+    "sha256": "90bad40645cae89b9832460bc067be15a1473f80c514c7b6bf1cef59100f2dba"
+  },
+  {
+    "path": "doc/man/doveadm-import.1",
+    "bytes": 6590,
+    "sha256": "886e8f4cee1889c3d6b11cf8ae2a585d989367606a13018fab6b9b4ff3f85a0e"
+  },
+  {
+    "path": "doc/man/doveadm-index.1",
+    "bytes": 5565,
+    "sha256": "31afe0c7eb84f5ca102eeee5668616f83b2a21e46d0b7cf9489df505d2ec4927"
+  },
+  {
+    "path": "doc/man/doveadm-indexer.1",
+    "bytes": 4113,
+    "sha256": "3032371074116c1f32375322dbed730ea091d25fffcb2677445fd8ab01fd1c9e"
+  },
+  {
+    "path": "doc/man/doveadm-instance.1",
+    "bytes": 3872,
+    "sha256": "9f9ffa1f245fdd90e80866b37e774870771337f3d1dbece1d766a8f27b860806"
+  },
+  {
+    "path": "doc/man/doveadm-kick.1",
+    "bytes": 5526,
+    "sha256": "9e5f7a021f4f48c27aa5c0cca65f9bc7efd94d23adc5277fb58fb96af0649537"
+  },
+  {
+    "path": "doc/man/doveadm-log.1",
+    "bytes": 4294,
+    "sha256": "24dd34dee65a882f6f3d121bc522c4337c2cc1e83b6139c9ddcb3e92665d8ecc"
+  },
+  {
+    "path": "doc/man/doveadm-mail-dict.1",
+    "bytes": 8382,
+    "sha256": "3ef85b1022f676e2ab10a5c83688274c00d7d223fc438ad861bcd70b927e8970"
+  },
+  {
+    "path": "doc/man/doveadm-mail-fs.1",
+    "bytes": 8487,
+    "sha256": "edb9580fee4df710ac5e4eae61fe30e20b448c36d3a09144633c10df5108343e"
+  },
+  {
+    "path": "doc/man/doveadm-mailbox-cryptokey.1",
+    "bytes": 5997,
+    "sha256": "34248e22294f4411f5a77dd2ad478eaa93c9b8e78979390b7eb653f1403c2b89"
+  },
+  {
+    "path": "doc/man/doveadm-mailbox.1",
+    "bytes": 18886,
+    "sha256": "a1f2b906db599e5f88bf2413cfae76c905daf97c8405e4347696dc41aa39368d"
+  },
+  {
+    "path": "doc/man/doveadm-move.1",
+    "bytes": 7156,
+    "sha256": "4f5cb55f9d5bd9b9e4bee911df1b979ebfe278fe8b1a1c1cc065ae1e56e674a8"
+  },
+  {
+    "path": "doc/man/doveadm-penalty.1",
+    "bytes": 2930,
+    "sha256": "427419688efe8508a65488284904581d309d749954cf37042487054e53a90ca7"
+  },
+  {
+    "path": "doc/man/doveadm-process-status.1",
+    "bytes": 3971,
+    "sha256": "7fe3f57edc6abb55509531e53554559f490c4557e3d71ce81962dcdb3cebc963"
+  },
+  {
+    "path": "doc/man/doveadm-proxy.1",
+    "bytes": 680,
+    "sha256": "a02affaaa331992feee40fa2c75533291317b1444d39370b353780ea1ae29885"
+  },
+  {
+    "path": "doc/man/doveadm-purge.1",
+    "bytes": 4628,
+    "sha256": "dcba91162a55454a8e43e28529cc36dafbaa85c3557066ff054174b87dd1913d"
+  },
+  {
+    "path": "doc/man/doveadm-pw.1",
+    "bytes": 5793,
+    "sha256": "8554284ef5653f8fb51d4601238c4039889f748f610934deeb7f8fe1f379ead5"
+  },
+  {
+    "path": "doc/man/doveadm-quota.1",
+    "bytes": 6515,
+    "sha256": "5925ea8327ed0be86b0e4612794f1b821da034f6f3f8c94614fb0a79e77dda5a"
+  },
+  {
+    "path": "doc/man/doveadm-rebuild.1",
+    "bytes": 5973,
+    "sha256": "5f513b7a83e1e6bcbca8375e8414c8a137422ad9fd04b502baa42d796b1ecb44"
+  },
+  {
+    "path": "doc/man/doveadm-reload.1",
+    "bytes": 18,
+    "sha256": "f0aa6f9a4799a8612c011d7f9fe38f5be15b2a7f31d4997b98de06774665037e"
+  },
+  {
+    "path": "doc/man/doveadm-save.1",
+    "bytes": 5558,
+    "sha256": "e1e12b568bbbde8bc5b5df0f6a05f6228728b0f97ed6190d33e44f8f25b24f8c"
+  },
+  {
+    "path": "doc/man/doveadm-search-query.7",
+    "bytes": 11075,
+    "sha256": "33fd5fb7eb3de6912382e756dbc55beb22f7628513bd2d8bd6a22332e9de0205"
+  },
+  {
+    "path": "doc/man/doveadm-search.1",
+    "bytes": 6498,
+    "sha256": "e4d8d648803842179aa9507d73ad9cae3ad3eea61032b30953b3de3f60c8ca27"
+  },
+  {
+    "path": "doc/man/doveadm-service-status.1",
+    "bytes": 4690,
+    "sha256": "cdca7f761df85c09802f49b5bd5cd021465a1e9c7fda039021b1fdab57eb9aae"
+  },
+  {
+    "path": "doc/man/doveadm-service-stop.1",
+    "bytes": 2740,
+    "sha256": "3b6bd8915114cd6dd0513fd3f463c4578020a7c3db6c53824c79c0724ea2665a"
+  },
+  {
+    "path": "doc/man/doveadm-stats.1",
+    "bytes": 5423,
+    "sha256": "7cec4a954876cc55872c1d51851f50720c9dbc6d0c7cf105e08284b6008fb497"
+  },
+  {
+    "path": "doc/man/doveadm-stop.1",
+    "bytes": 18,
+    "sha256": "f0aa6f9a4799a8612c011d7f9fe38f5be15b2a7f31d4997b98de06774665037e"
+  },
+  {
+    "path": "doc/man/doveadm-sync.1",
+    "bytes": 17543,
+    "sha256": "95061e938851da679d895dac8fd0d420bb1542d7c985af5520f23e2de3231afd"
+  },
+  {
+    "path": "doc/man/doveadm-user.1",
+    "bytes": 6030,
+    "sha256": "ca78f340f9f8524944550c13afd42c85708948cfb69ccf02dd6fa9fe2d7086de"
+  },
+  {
+    "path": "doc/man/doveadm-who.1",
+    "bytes": 5023,
+    "sha256": "6242091173a531f160f53580f700bbec971b6f3f7b0eb11a4f8afb1a54564f3b"
+  },
+  {
+    "path": "doc/man/doveadm.1",
+    "bytes": 7713,
+    "sha256": "997c69306ff9a30d769db031042e42b5d008ce959dd9c6c5c78d87b85463fe56"
+  },
+  {
+    "path": "doc/man/doveconf.1",
+    "bytes": 6876,
+    "sha256": "b6c12313268870a4a1304c399ee46a6d8a06109ea27274e9fe427e15b4a79701"
+  },
+  {
+    "path": "doc/man/dovecot-lda.1",
+    "bytes": 5750,
+    "sha256": "33ab99db984f9e5479c9c428ef3b43356d355df2f21774051949516852bb9bee"
+  },
+  {
+    "path": "doc/man/dovecot-sysreport.1",
+    "bytes": 1732,
+    "sha256": "1c296942999dc5a71f4d73c5342dd9344719f289262e76f618b40d3406ae9497"
+  },
+  {
+    "path": "doc/man/dovecot.1",
+    "bytes": 3440,
+    "sha256": "6151433c7dbb50b14a95d22043a941266fa97490aedc6ac83d67a3bf0aa75dd2"
+  },
+  {
+    "path": "doc/stamp-man",
+    "bytes": 0,
+    "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  {
+    "path": "dovecot-version.h",
+    "bytes": 231,
+    "sha256": "9dabcedf8e53ec3c04337534b6bf3bb36fb574d1355ba1b550e91db93f9a5c77"
+  },
+  {
+    "path": "src/lib/ucd/CaseFolding.txt",
+    "bytes": 87539,
+    "sha256": "ff8d8fefbf123574205085d6714c36149eb946d717a0c585c27f0f4ef58c4183"
+  },
+  {
+    "path": "src/lib/ucd/CompositionExclusions.txt",
+    "bytes": 9007,
+    "sha256": "2f239196ef3b5b61db5cc476e9bd80f534d15aa1b74e1be1dea5d042a344c85f"
+  },
+  {
+    "path": "src/lib/ucd/DerivedBidiClass.txt",
+    "bytes": 173433,
+    "sha256": "4867b4b7f0731ed1bfcd34cc6251211ff1542541fce0734b6fbda139ee80b3a4"
+  },
+  {
+    "path": "src/lib/ucd/DerivedCoreProperties.txt",
+    "bytes": 1134783,
+    "sha256": "24c7fed1195c482faaefd5c1e7eb821c5ee1fb6de07ecdbaa64b56a99da22c08"
+  },
+  {
+    "path": "src/lib/ucd/DerivedJoiningType.txt",
+    "bytes": 40635,
+    "sha256": "f39ebe974825d6736aee15582250307aa532b2cfab3caf3f86bd23fddc9c5c4d"
+  },
+  {
+    "path": "src/lib/ucd/DerivedNormalizationProps.txt",
+    "bytes": 1377582,
+    "sha256": "71fd6a206a2c0cdd41feb6b7f656aa31091db45e9cedc926985d718397f9e488"
+  },
+  {
+    "path": "src/lib/ucd/GraphemeBreakProperty.txt",
+    "bytes": 99377,
+    "sha256": "d6b51d1d2ae5c33b451b7ed994b48f1f4dc62b2272a5831e7fd418514a6bae89"
+  },
+  {
+    "path": "src/lib/ucd/GraphemeBreakTest.txt",
+    "bytes": 126570,
+    "sha256": "e2d134d2c52919bace503ebb6a551c1855fe1a1faec18478c78fff254a1793ec"
+  },
+  {
+    "path": "src/lib/ucd/IdnaMappingTable.txt",
+    "bytes": 787378,
+    "sha256": "87f05505dc026fdb2bff16132bdc68a8014675836882a9a2b1844540ad3be382"
+  },
+  {
+    "path": "src/lib/ucd/IdnaTestV2.txt",
+    "bytes": 775973,
+    "sha256": "beb5d0be20e896189b03209a82fdc34f06351502bbd4b8e2523583fc2954d9cf"
+  },
+  {
+    "path": "src/lib/ucd/NormalizationTest.txt",
+    "bytes": 2827429,
+    "sha256": "5019ffd530751a741900c849c0e010332f142a3612234639bd200b82138a87db"
+  },
+  {
+    "path": "src/lib/ucd/PropList.txt",
+    "bytes": 145465,
+    "sha256": "130dcddcaadaf071008bdfce1e7743e04fdfbc910886f017d9f9ac931d8c64dd"
+  },
+  {
+    "path": "src/lib/ucd/PropertyValueAliases.txt",
+    "bytes": 81858,
+    "sha256": "64e9a5f76f7a1e8b5a47d6a1f9a26522a251208f5276bdfa1559dac7cf2e827a"
+  },
+  {
+    "path": "src/lib/ucd/Scripts.txt",
+    "bytes": 192460,
+    "sha256": "9f5e50d3abaee7d6ce09480f325c706f485ae3240912527e651954d2d6b035bf"
+  },
+  {
+    "path": "src/lib/ucd/SpecialCasing.txt",
+    "bytes": 17049,
+    "sha256": "efc25faf19de21b92c1194c111c932e03d2a5eaf18194e33f1156e96de4c9588"
+  },
+  {
+    "path": "src/lib/ucd/UnicodeData.txt",
+    "bytes": 2198209,
+    "sha256": "2e1efc1dcb59c575eedf5ccae60f95229f706ee6d031835247d843c11d96470c"
+  },
+  {
+    "path": "src/lib/ucd/WordBreakProperty.txt",
+    "bytes": 114445,
+    "sha256": "72274cac1e6b919507db35655c3e175aa27274668a1ece95c28d2069f2ad9852"
+  },
+  {
+    "path": "src/lib/ucd/emoji-data.txt",
+    "bytes": 107324,
+    "sha256": "2cb2bb9455cda83e8481541ecf5b6dfda66a3bb89efa3fa7c5297eccf607b72b"
+  }
+]

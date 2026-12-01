@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
+# #156 isolated foundation. Production consumers stay on their vendor pin until
+# #158. This ABI is NOT #157's lifetime-v1 ABI or an activation capability.
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS core-source
+ADD --checksum=sha256:86b505af09f05134213165016e11fabb169da8ab290460a90bc475dcfc19b3d6 https://api.github.com/repos/dovecot/core/tarball/0cbb641e3e88d1616c2e8c1ff109c67c0985ddc6 /tmp/core.tar.gz
+RUN --network=none --mount=type=bind,source=common/check-source,target=/tmp/check-source --mount=type=bind,source=dovecot/core-source.sha256,target=/tmp/core-source.sha256 \
+    sh /tmp/check-source /tmp/core.tar.gz /tmp/core-source.sha256 /src/core
+
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS json-source
+ADD --checksum=sha256:6c8d8163d0410fe1ad4a167730cacb5b8f02766543dbfd5ce9316dccf220247d https://api.github.com/repos/rxi/json.lua/tarball/d1e3b0f5d0f3d3493c7dadd0bb54135507fcebd7 /tmp/json.tar.gz
+RUN --network=none --mount=type=bind,source=common/check-source,target=/tmp/check-source --mount=type=bind,source=dovecot/json-source.sha256,target=/tmp/json-source.sha256 \
+    sh /tmp/check-source /tmp/json.tar.gz /tmp/json-source.sha256 /src/json
+
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS build
+ARG SOURCE_DATE_EPOCH
+RUN --mount=type=bind,source=common/keepia-apt-install,target=/tmp/keepia-apt-install --mount=type=secret,id=ca,required=false,mode=0444 \
+    sh /tmp/keepia-apt-install build-essential autoconf automake libtool gettext pkgconf flex bison perl python3 patch ca-certificates libssl-dev libsodium-dev liblua5.4-dev zlib1g-dev liblz4-dev libzstd-dev libcap-dev libcrypt-dev libicu-dev libpcre2-dev
+ADD --checksum=sha256:868c2686a61b5f8e00a3e4721789b1ab46e6528fd773a5fbed07a6ecba7731e6 https://dovecot.org/releases/2.4/dovecot-2.4.5.tar.gz /tmp/auxiliary.tar.gz
+COPY --from=core-source /src/core /src/core
+COPY --from=json-source /src/json /src/json
+COPY dovecot /recipe
+WORKDIR /src/core
+RUN --network=none python3 /recipe/prepare-source.py /tmp/auxiliary.tar.gz /recipe/auxiliary.json /recipe/patches /src/core /evidence \
+ && sh /recipe/build.sh
+
+FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+RUN --mount=type=bind,source=common/keepia-apt-install,target=/tmp/keepia-apt-install --mount=type=secret,id=ca,required=false,mode=0444 \
+    sh /tmp/keepia-apt-install ca-certificates tini netcat-traditional libssl3t64 libsodium23 liblua5.4-0 zlib1g liblz4-1 libzstd1 libcap2 libcrypt1 libicu76 libpcre2-32-0 libgcc-s1 libstdc++6 tzdata
+COPY --from=build /out/ /
+COPY --chmod=0755 dovecot/keepia-health /usr/local/bin/keepia-health
+COPY --chmod=0644 dovecot/loader.conf /etc/ld.so.conf.d/keepia-dovecot.conf
+RUN --network=none groupadd --system --gid 1000 vmail \
+ && useradd --system --uid 1000 --gid vmail --home-dir /srv/vmail --no-create-home --shell /usr/sbin/nologin vmail \
+ && groupadd --system --gid 2525 keepia-auth \
+ && install -d -o 1000 -g 1000 -m 0750 /srv/vmail /var/lib/dovecot \
+ && install -d -o 1000 -g 1000 -m 0700 /run/dovecot \
+ && ldconfig \
+ && sh /usr/share/dovecot/keepia/check-install
+USER 1000:1000
+VOLUME ["/srv/vmail"]
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/tini", "--"]
+CMD ["/usr/sbin/dovecot", "-F", "-c", "/etc/dovecot/dovecot.conf"]
+HEALTHCHECK --interval=60s --timeout=5s --start-period=60s --start-interval=1s --retries=2 \
+  CMD ["/usr/local/bin/keepia-health"]

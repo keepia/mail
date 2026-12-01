@@ -1,0 +1,355 @@
+package edgereplica
+
+import (
+	"slices"
+	"strings"
+
+	"github.com/keepia/mail/internal/password"
+)
+
+// Status distinguishes deliberate absence from a backend failure. Consumers must
+// never translate Temporary to an unknown-recipient/permanent auth response.
+type Status string
+
+const (
+	// Found means a complete valid result.
+	Found Status = "found"
+	// Absent includes deliberately disabled identities.
+	Absent Status = "absent"
+	// Temporary means retry; no partial result or credentials accompany it.
+	Temporary Status = "temporary"
+)
+
+// Route is the complete local edge-gate route, not a direct store connection.
+type Route struct {
+	Host           string
+	HostIP         string
+	Port           int
+	MasterUser     string
+	MasterPassword string
+}
+
+// Result contains only copied data. It never retains an immutable snapshot.
+type Result struct {
+	Status     Status
+	Generation uint64
+	User       string
+	Recipients []string
+	Route      *Route
+}
+
+// AuthCandidate is a bounded copy, safe to retain while password work blocks.
+// Its private fields prevent a wire caller from constructing a different grant.
+type AuthCandidate struct {
+	generation uint64
+	mailboxID  int64
+	protocol   string
+	hash       string
+}
+
+// StoredHash returns the already cloned hash; it contains no snapshot reference.
+func (a AuthCandidate) StoredHash() string { return a.hash }
+
+func parseAddress(input string) (string, string, bool) {
+	if len(input) > 254 {
+		return "", "", false
+	}
+	// ASCII case normalization only: do not Unicode-fold a different identity.
+	normalized, ascii := asciiLower(input)
+	if !ascii {
+		return "", "", false
+	}
+	local, domain, ok := strings.Cut(normalized, "@")
+	return local, domain, ok && validLocal(local) && validHost(domain, true)
+}
+func asciiLower(input string) (string, bool) {
+	b := []byte(input)
+	for i, c := range b {
+		if c > 127 {
+			return "", false
+		}
+		if c >= 'A' && c <= 'Z' {
+			b[i] = c + ('a' - 'A')
+		}
+	}
+	return string(b), true
+}
+
+func (s *snapshot) recipientDomain(name string) (Domain, bool) {
+	if id := s.domainNames[name]; id != 0 {
+		d := s.domains[id]
+		return d, d.Active
+	}
+	if a, ok := s.aliasDomains[name]; ok {
+		d := s.domains[a.DomainID]
+		return d, a.Active && d.Active
+	}
+	return Domain{}, false
+}
+func (s *snapshot) eligible(m Mailbox) bool {
+	return m.ID != 0 && m.State == "active" && s.domains[m.DomainID].Active
+}
+func (s *snapshot) routable(m Mailbox) bool {
+	st := s.stores[m.StoreID]
+	return st.ID != 0 && st.State == "active" && !st.Removed && st.EgressPort != nil && (st.GateIPv4 != nil || st.GateIPv6 != nil)
+}
+func result(status Status, g uint64) Result { return Result{Status: status, Generation: g} }
+
+// begin takes a short lease; every exported lookup releases it before returning.
+func (l *Loader) begin() (*snapshot, bool) {
+	l.mu.Lock()
+	l.latchLocked()
+	return l.current, l.current != nil && !l.closed
+}
+
+// Domain reports known canonical AND alias domains, including inactive ones.
+// Domain metadata is independent of store freshness.
+func (l *Loader) Domain(input string) Result {
+	s, ok := l.begin()
+	defer l.mu.Unlock()
+	if !ok {
+		return result(Temporary, 0)
+	}
+	name, ascii := asciiLower(input)
+	if !ascii || !validHost(name, true) {
+		return result(Absent, s.generation)
+	}
+	if s.domainNames[name] != 0 || s.aliasDomains[name].ID != 0 {
+		return result(Found, s.generation)
+	}
+	return result(Absent, s.generation)
+}
+
+// Resolve applies recipient precedence and returns a complete deduplicated list.
+func (l *Loader) Resolve(input string) Result {
+	s, ok := l.begin()
+	defer l.mu.Unlock()
+	if !ok {
+		return result(Temporary, 0)
+	}
+	return l.resolveLocked(s, input)
+}
+func (l *Loader) resolveLocked(s *snapshot, input string) Result {
+	local, name, valid := parseAddress(input)
+	if !valid {
+		return result(Absent, s.generation)
+	}
+	d, active := s.recipientDomain(name)
+	if !active {
+		return result(Absent, s.generation)
+	}
+	key := addressKey{d.ID, local}
+	if id := s.addresses[key]; id != 0 {
+		m := s.mailbox(id)
+		if !s.eligible(m) {
+			return result(Absent, s.generation)
+		}
+		if !s.routable(m) || !l.readyLocked() {
+			return result(Temporary, s.generation)
+		}
+		return Result{Status: Found, Generation: s.generation, Recipients: []string{strings.Clone(address(d, local))}}
+	}
+	a := s.alias(key)
+	// Inactive exact alias is absent and may fall through. An ACTIVE alias with
+	// zero eligible targets stops below and may not be rescued by the catch-all.
+	if a.ID == 0 || !a.Active {
+		a = s.alias(addressKey{domain: d.ID})
+	}
+	if a.ID == 0 || !a.Active {
+		return result(Absent, s.generation)
+	}
+	recipients := make([]string, 0, len(a.Targets))
+	n := 0
+	unroutable := false
+	for _, id := range a.Targets {
+		m := s.mailbox(id)
+		if !s.eligible(m) {
+			continue
+		}
+		if !s.routable(m) {
+			unroutable = true
+		}
+		value := address(s.domains[m.DomainID], m.LocalPart)
+		n += len(value) + 1
+		if n > MaxResultBytes {
+			return result(Temporary, s.generation)
+		}
+		recipients = append(recipients, strings.Clone(value))
+	}
+	if len(recipients) == 0 {
+		return result(Absent, s.generation)
+	}
+	if unroutable || !l.readyLocked() {
+		return result(Temporary, s.generation)
+	}
+	slices.Sort(recipients)
+	return Result{Status: Found, Generation: s.generation, Recipients: recipients}
+}
+
+// Aliases returns only rewrites after complete recipient validation. A bare
+// @domain is never a fallback answer; canonical mailboxes need no rewrite.
+func (l *Loader) Aliases(input string) Result {
+	s, ok := l.begin()
+	defer l.mu.Unlock()
+	if !ok {
+		return result(Temporary, 0)
+	}
+	r := l.resolveLocked(s, input)
+	if r.Status != Found {
+		return r
+	}
+	local, name, _ := parseAddress(input)
+	if len(r.Recipients) == 1 && r.Recipients[0] == local+"@"+name {
+		return result(Absent, s.generation)
+	}
+	return r
+}
+
+// SenderLogins returns canonical SMTP identities owning this envelope sender.
+// Alias targets do not implicitly own the alias. No store-ready check applies.
+func (l *Loader) SenderLogins(input string) Result {
+	s, ok := l.begin()
+	defer l.mu.Unlock()
+	if !ok {
+		return result(Temporary, 0)
+	}
+	local, name, valid := parseAddress(input)
+	if !valid {
+		return result(Absent, s.generation)
+	}
+	d, active := s.recipientDomain(name)
+	if !active {
+		return result(Absent, s.generation)
+	}
+	owners := map[int64]bool{}
+	if id := s.addresses[addressKey{d.ID, local}]; id != 0 {
+		owners[id] = true
+	}
+	for _, g := range s.payload.SendAs {
+		if g.Active && g.DomainID == d.ID && (g.LocalPart == nil || *g.LocalPart == local) {
+			owners[g.MailboxID] = true
+		}
+	}
+	recipients := []string{}
+	n := 0
+	for id := range owners {
+		m := s.mailbox(id)
+		if !s.eligible(m) || !m.SMTP {
+			continue
+		}
+		value := address(s.domains[m.DomainID], m.LocalPart)
+		n += len(value) + 1
+		if n > MaxResultBytes {
+			return result(Temporary, s.generation)
+		}
+		recipients = append(recipients, strings.Clone(value))
+	}
+	if len(recipients) == 0 {
+		return result(Absent, s.generation)
+	}
+	slices.Sort(recipients)
+	return Result{Status: Found, Generation: s.generation, Recipients: recipients}
+}
+func protocolEnabled(m Mailbox, protocol string) bool {
+	switch protocol {
+	case "imap":
+		return m.IMAP
+	case "pop3":
+		return m.POP3
+	case "smtp":
+		return m.SMTP
+	}
+	return false
+}
+
+// BeginAuth accepts only an actual mailbox on its own canonical domain. It does
+// NOT invoke recipient alias-domain, explicit-alias or catch-all expansion.
+func (l *Loader) BeginAuth(input, protocol string) (AuthCandidate, Status) {
+	s, ok := l.begin()
+	defer l.mu.Unlock()
+	if !ok {
+		return AuthCandidate{}, Temporary
+	}
+	local, name, valid := parseAddress(input)
+	if !valid {
+		return AuthCandidate{}, Absent
+	}
+	m := s.mailbox(s.addresses[addressKey{s.domainNames[name], local}])
+	if !s.eligible(m) || !protocolEnabled(m, protocol) {
+		return AuthCandidate{}, Absent
+	}
+	if !s.routable(m) || !l.readyLocked() {
+		return AuthCandidate{}, Temporary
+	}
+	return AuthCandidate{s.generation, m.ID, strings.Clone(protocol), strings.Clone(m.PasswordHash)}, Found
+}
+
+// FinishAuth checks readiness AGAIN after expensive verification. A reload
+// invalidates an outstanding grant, avoiding retained material/index leases.
+// SMTP success has no proxy or master fields.
+func (l *Loader) FinishAuth(a AuthCandidate, verified bool) Result {
+	s, ok := l.begin()
+	defer l.mu.Unlock()
+	if !ok {
+		return result(Temporary, 0)
+	}
+	if a.generation == 0 {
+		return result(Absent, s.generation)
+	}
+	if a.generation != s.generation {
+		return result(Temporary, s.generation)
+	}
+	if !verified {
+		return result(Absent, s.generation)
+	}
+	m := s.mailbox(a.mailboxID)
+	if !s.eligible(m) || !protocolEnabled(m, a.protocol) {
+		return result(Absent, s.generation)
+	}
+	if !s.routable(m) || !l.readyLocked() {
+		return result(Temporary, s.generation)
+	}
+	r := Result{Status: Found, Generation: s.generation, User: strings.Clone(address(s.domains[m.DomainID], m.LocalPart))}
+	if a.protocol != "smtp" {
+		offset := 0
+		if a.protocol == "pop3" {
+			offset = 1
+		}
+		r.Route = s.route(m, offset)
+	}
+	return r
+}
+
+// VerifyAuth is a convenience for callers already holding expensive-work
+// admission. It releases the read lease before calling the password verifier.
+func (l *Loader) VerifyAuth(input, protocol string, pw []byte) Result {
+	a, status := l.BeginAuth(input, protocol)
+	if status != Found {
+		return Result{Status: status}
+	}
+	good, err := password.Verify(a.hash, pw)
+	if err != nil {
+		good = false
+	}
+	return l.FinishAuth(a, good)
+}
+func (s *snapshot) route(m Mailbox, offset int) *Route {
+	st := s.stores[m.StoreID]
+	return &Route{strings.Clone(st.GateName), strings.Clone(s.payload.Role.EdgeGateIPv4), *st.EgressPort + offset, strings.Clone(s.payload.Role.MasterUser), strings.Clone(s.payload.Role.MasterPassword)}
+}
+
+// LookupLMTP routes ONLY an already accepted canonical mailbox, even if now
+// disabled or its domain is inactive. Unknown/unroutable always means retry.
+func (l *Loader) LookupLMTP(input string) Result {
+	s, ok := l.begin()
+	defer l.mu.Unlock()
+	if !ok {
+		return result(Temporary, 0)
+	}
+	local, name, valid := parseAddress(input)
+	m := s.mailbox(s.addresses[addressKey{s.domainNames[name], local}])
+	if !valid || m.ID == 0 || !s.routable(m) || !l.readyLocked() {
+		return result(Temporary, s.generation)
+	}
+	return Result{Status: Found, Generation: s.generation, User: strings.Clone(address(s.domains[m.DomainID], m.LocalPart)), Route: s.route(m, 2)}
+}

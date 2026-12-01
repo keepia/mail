@@ -1,0 +1,12 @@
+[
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 72,
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$ijBG58iiaehymbha$JfP.ji/fpQtcTBD9lGFgOWBn9Gly69c1oBIPbvSVlY4"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 72,
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$BnRoq2G4eUUTT3r6$CCCVgYwCECN.D8fw1LzG7jAfIL4QYxMomkg9s90MVuyj5UtaYYe9QelF0zkU1MMRoWgXviyPALAFzo6gaTIez1"
+  }
+]

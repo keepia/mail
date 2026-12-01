@@ -1,0 +1,6 @@
+# Dovecot 2.4.5 native amd64/arm64, CI43973039267 at18d3e3c.
+# Atomic installed-byte verification; separate IMAP and LMTP store sessions.
+A	accepted	yes	yes
+B	accepted	yes	yes
+C	accepted	yes	yes
+D	accepted	yes	yes

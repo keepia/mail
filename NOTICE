@@ -1,0 +1,35 @@
+Keepia Mail
+
+Copyright (c) 2026 Patrick Klein
+
+Keepia Mail is licensed under the PolyForm Strict License 1.0.0, in the
+file LICENSE, except the third-party files and the files that modify
+third-party code listed below, which are not covered by that licence.
+
+In short (LICENSE is the binding text):
+- Use for noncommercial purposes only.
+- No changes to the software and no new works based on it.
+- Configuring the software as its documentation describes (for example
+  filling in .env) counts as use, not as a change.
+- No redistribution of the software.
+For other uses, open an issue: https://github.com/keepia/mail/issues
+
+Third-party files and files that modify third-party code stay under their
+own licence or under the licence of the code they modify:
+- images/dovecot/patches/0001-offline-foundation.patch: changes to
+  Dovecot's build files, under the licences of the Dovecot files it
+  changes.
+- scripts/testdata/protection/reference/srs2.c, srs2.h, sha1.c, sha1.h and
+  LICENSE: copied from postsrsd (libsrs2), under the licences their headers
+  and that LICENSE state; manifest.json there names their sources.
+- internal/password/internal/cryptoutil/ and
+  internal/password/internal/sha2crypt/: copied from go-crypt, with the
+  changes internal/password/internal/README.md describes, under go-crypt's
+  BSD-3-Clause licence (internal/password/internal/LICENSE).
+- The two permutation tables in internal/password/shacrypt.go: copied from
+  go-crypt, under the same licence.
+
+The images also contain third-party software under its own licences. Each
+image's org.opencontainers.image.licenses label names the licences of its
+main components; every release lists every source in SOURCES.md and in the
+SBOMs.

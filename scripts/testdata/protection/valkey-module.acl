@@ -1,0 +1,4 @@
+user default off
+user observer on >fixture-observer -@all +ping +echo +monitor +acl|log
+user filter on >fixture-filter ~filter:* &filter:* -@all +ping +get +mget +set +setex +del +incrby +expire +eval +evalsha +script|load +script|exists +publish +hget +hmget +hset +hmset +hincrby +hincrbyfloat +sadd +smembers +scard +zadd +zrange +zrevrange +zremrangebyrank +zcard +exists +ttl
+user edge on >fixture-edge ~edge:* &edge:* -@all +ping +get +set

@@ -1,0 +1,275 @@
+# Agent bootstrap and publication
+
+The `keepia-mail agent` command implements #136,
+part 4 of #98 (plan comment 6932447448).
+It uses the accepted [agent API](agent-api.md), [publication primitives](agent-primitives.md)
+and [shared replica](edge-contracts.md). It has no database or KEK configuration.
+Actual service reload, edge-process observation and store activation remain
+#137; complete mail policy and flow remain
+#100 and #101. Every current report has `healthy:false` and
+`error_code:configuration_incomplete`. No rehash or ACME operation is added.
+
+## Bootstrap and local identity
+
+The operator supplies a fixed server name, enabled `control,edge,store` roles,
+local role-gate IP literals, private/mesh prefixes and separate volume roots.
+Only configured private gates on ports 7400/7401 are dialed. A gate address in the
+mesh, a public address, DNS name, wildcard, redirect, proxy environment or overlapping
+volume root is refused. The control TLS name is always `control.keepia.internal`.
+The command receives its token through `--token-file`; there is no token argument
+or environment input. The token parent must be private0700 and the file0600,
+regular, singly linked and owned by the process uid. An absent initial token
+keeps the agent waiting; unsafe files refuse recovery.
+
+`identity.json` is a bounded canonical private0600 object in an exclusively locked
+0700 directory. It stores the immutable local name/roles/edge IP, authenticated
+deployment/server identity, the first accepted store ID, held public trust and at
+most one active and one pending P-256 key/CSR per purpose. Unknown files/fields,
+noncanonical bytes, wrong identity, unsafe permissions and a missing state beside
+the initialization marker refuse recovery. The separate journal keeps its existing
+64KiB schema and holds no private key or delivered role secret.
+
+A pending key and CSR are durably written before redemption. `join.Join` retains
+the order: service-anchor SPKI pin, control name/validity, unauthenticated list
+fetch, signature/number/leaf-revocation checks, then token and CSR. Each new TLS
+connection repeats the relevant verification. Before the token-bearing request,
+a durable sent marker records ambiguity. A lost acknowledgement or an invalid
+response preserves the key and returns `join_outcome_unknown`, including after
+restart. It never retries with a new key or invokes rejoin. Complete agent leaf
+profile, chain, server ID, deployment and local public-key checks precede identity
+installation.
+
+Renewal begins at day ten. Pending CSRs survive restart and retries reuse the saved
+key; the API's same-SPKI issuance is idempotent. Certificate responses are staging
+material only. A matching shared-validated role publication must arrive before
+installation. The store-gate key advances only after exact gate observation; the
+edge Dovecot's previous active key and pending replacement remain retained until
+#137 adds actual consumer acknowledgement. A gate never receives the agent or
+edge-Dovecot key.
+
+Expired held lists recover exclusively through unauthenticated7401 requests, using
+the held anchor pin and control name. Every requested list must verify, with a
+higher number or identical DER at the same number. The bootstrap leaf is checked
+again against the fetched service list before agent mTLS resumes. Journal list
+floors advance before public identity state. Recovery does not rewrite a replica,
+advance its G, reset nonempty history or extend the consumer's independent deadline.
+
+## Candidate and publication ordering
+
+One reconcile owns the state machine. The ordinary interval is5s; bounded jitter
+and exponential failure backoff never exceed60s in total. Unchanged health reports
+are spaced30s apart. Timers, time and fixture transport are injected in tests.
+
+The exact manifest is bounded16KiB and checked against the compiled release table,
+pinned deployment/server, positive signed G and complete sorted role descriptor
+set. Version0.1 is not a supported agent protocol. Lower G and conflicting same-G
+digests refuse across restart. Every role is streamed to its fixed private staging
+name with exact Content-Length and SHA-256, at most8MiB for edge/store and256KiB
+for TLS objects. Responses reject compression, redirects, excess headers and
+unbounded bodies; requests have a20s deadline. Every connect path has its own5s
+dial/TLS deadline, including the credential-free recovery recheck. Cancellation
+closes stalled reads and handshakes.
+
+After all fetches finish, each role is reopened and validated sequentially. The
+edge uses `edgereplica.Inspect`, which calls the consumer's exact decoder and retains
+only routes, public material and counts. Store/TLS use `desiredstate` validation.
+Cross-role trust for G must contain identical signed bytes, held anchors cannot
+change implicitly, local CSR keys must match, and route rendering calls the gate's
+shared validator. A nonempty edge history cannot become empty. All rendered files
+are staged before any active output changes. Malformed, mixed, oversized, wrong
+identity/schema and invalid-route candidates leave active files untouched.
+
+Staging is disposable reconstruction data, not restart authority. A new validated
+manifest first checks the entire finite staging directory for unexpected entries
+and unsafe type/owner/mode/link state, then removes obsolete complete/temporary
+files with descriptor-bound unlink and directory fsync. Non-edge raw files retire
+after their owned bytes are read, before decoding/rendering; edge raw survives
+until the replica's durable copy. Rendered files retire after their durable output
+copy. Same-G polling discards unused candidate files without changing outputs.
+Any retirement failure refuses completion; identity, journal floors and published
+outputs remain authoritative, and restart refetches the complete manifest.
+Cancellation leaves its partial temporary file intact until the next attempt.
+This is ordinary input-file lifecycle, not page-cache advice or peak manipulation.
+
+The journal durably accepts G/digests/trust/nonempty history before publication.
+Each gate writer reserves `max(on-volume+1,reserved+1,G)` before writing, retains the
+existing pending-marker protocol, and writes generation last. Missing/corrupt
+counters beside prior reservations refuse immediately. Gate observation requires
+ready, exact local counter, role and applied material/routes digest. The edge
+replica is not exposed until its route target is observed. Identical complete G
+performs no new output writes; an interrupted target resumes from durable progress.
+Dovecot/replica reservations also precede their writes, and staged state is recorded
+only after the complete file set. No cross-file or cross-container transaction is
+claimed; partial filesystem failures never authorize reload or service health.
+
+`privatefile.WriteFrom` streams through the same exclusive temporary, owner/mode,
+short-write, file-fsync, rename and directory-fsync checks as ordinary `Write`.
+It accepts exactly the bounded advertised size. All paths and output names are
+compiled or operator configuration; data fields never become filesystem paths.
+Cleanup replaces only known owned derived temporary files, never mailbox data.
+
+## Role interfaces for subsequent integration
+
+| Volume | Files and access |
+| --- | --- |
+| Agent identity/journal/staging | Agent only, directories0700, private files0600; separate locked roots |
+| Store gate | Existing `bundle.pem`0400 and `generation`0444; agent RW, only store gate RO |
+| Edge gate | Keyless `egress.json`0400 and `generation`0444; agent RW, only edge gate RO |
+| Edge replica | `identity.json`, `replica.json`, directory0700/files0400; agent RW, only shared edge consumer RO |
+| Edge Dovecot | `client.pem` combines its local key and certificate; `trust.pem`, `keepia.conf`; directory0750/group1000, files0440; only agent RW and edge Dovecot RO |
+| Store Dovecot | `users`, `master`, `mail-crypt-private.pem`, `mail-crypt-public.pem`, `trust.pem`, `keepia.conf`; directory0750/group1000, files0440; only agent RW and store Dovecot RO |
+| Gate status | Gate-owned socket0600 in separate0700 volume; agent RO |
+
+The replica identity file is exactly `{deployment_id,edge_server_id}`. This is the
+explicit #129/#137 file handoff; #129's actual file consumer is still unmerged and
+not accepted by this part. The accepted shared `Identity` also pins the edge private
+IPv4 from local configuration, which this agent validates and persists. The
+producer→agent→shared Loader proof does not substitute for #129's actual process.
+
+Store user rows preserve disabled/inactive entries for previously accepted mail.
+The fixed passwd-file interface supplies canonical address, uid/gid1000, numeric
+mailbox home and quota; it does not supply password hashes. `master` contains only
+the cached Argon2id master hash. The existing global mail_crypt pair goes only to
+store Dovecot. The edge replica retains the existing approved master plaintext
+contract; edge Dovecot and gates do not receive it. Store-gate private keys remain
+in the store-gate volume, not the store Dovecot files.
+
+The current users interface renders `/var/vmail/<id>`. The full template mounts
+mail at `/srv/vmail` and uses a domain/user layout. Resolving that interface belongs
+to #100/#137 before activation; this part does not select the final mailbox layout.
+
+The small `keepia.conf` includes are typed material interfaces, not complete mail
+service configuration. #137 must prove actual native reload/syntax and apply before
+reporting service success; #100 supplies complete policy. No Postfix/Unbound
+configuration is written yet. Their eventual reports must retain the accepted
+`applied_generation:null` watcher contract, never infer application from a greeting.
+The ordinary full Compose template is not activated by this part.
+
+## Resource and verification evidence
+
+The agent budget remains64MiB, `GOMEMLIMIT=24MiB`, `GOMAXPROCS=1`, pids64, one CPU.
+The command also enforces a24MiB runtime ceiling and one Go worker outside Compose,
+respecting an explicitly lower memory limit. The soft target leaves room for file
+pages and other memory outside Go within the unchanged64MiB hard budget; it is
+not a guarantee of native fit. Startup logs query the actual runtime
+values. No new capability, Docker socket, host/public route or mesh attachment is
+permitted for the agent. The0.2 all-role total remains7008MiB; eventual7392MiB and
+store-only608MiB remain unchanged.
+
+The former32MiB soft target passed the final PR run with only4KiB/24KiB reserve,
+then hit the64MiB hard limit during ARM cancellation on the first main run.
+After compact row/key ownership, bounded in-process profiles measured about15.7MB
+live heap at the native-shaped wire/typed overlap and11.3MB during index validation;
+the20,000-user store validation needed about14.7MB with its uniqueness map live.
+Those diagnostic minima include the test baseline and do not prove native fit.
+The24MiB target reduces permitted managed slack while leaving room above those
+live sets and runtime metadata. Pure repeated decoding without forced collection
+completed at24MiB without activating Go's GC CPU limiter, with more GC cycles.
+File pages, observer/kernel costs, runtime overshoot and cancellation progress
+still require the unchanged complete native gate on both architectures; this
+target change is not acceptance or a subtraction from the old cgroup peak.
+
+Verified private reads allocate once from the pinned file's checked size and
+refuse concurrent size changes. The agent renders the payload returned by the
+complete shared store validator, avoiding a second decode. On Go1.27, shared
+strict decoding borrows the bounded input through jsontext while walking the same
+closed schema; returned strings and raw payloads remain owned. This removes the
+legacy decoder's additional growing envelope buffer. Go1.26 retains the legacy
+decoder. Allocation regressions measure this copy cost, not native peak fit.
+Fixed users rows stream
+through a single bounded row buffer and the existing fsync publisher, preserving
+their exact bytes without retaining a second large rendered users projection.
+On Go1.27 the complete edge/store validators also consume their envelope payload
+as a checked slice of the unchanged caller input, synchronously within decoding.
+They do not retain jsontext's temporary ReadValue buffer. This removes a second
+full payload copy while the original wire and typed validation data coexist.
+Generic schema decoding still owns RawMessages, and returned store payloads/edge
+snapshots own all strings, slices and indexes. The older-toolchain fallback keeps
+its existing owned envelope. These lifetime bounds do not substitute for native
+cgroup peak acceptance.
+
+The shared edge snapshot keeps mailbox/alias rows only in its owned payload;
+indexes store positions with zero reserved for absence. Canonical address keys
+use the validated domain ID and owned local-part string. Send-as uniqueness uses
+mailbox ID, domain ID and local part, avoiding repeated expanded domain/address
+strings. The same duplicate, reference, wildcard and group checks still apply.
+Recipient/sender alias-domain resolution remains distinct from canonical-only
+authentication and LMTP. No payload array is reused across generations, and
+returned lookup/auth values still copy their data. Allocation regressions cover
+maximum, alias-heavy and send-as-heavy shapes; they do not prove native fit or
+change the runtime, file-lifetime or cgroup limits.
+
+Publishing staged users/replica files also streams between verified descriptors;
+source growth/truncation and destination write/durability failures still refuse.
+
+Local focused/race tests cover bootstrap ordering and ambiguity, renewal, malformed
+candidates, durable G/nonempty/list floors, gate observations, fault/refusal paths,
+bounded response cancellation and actual producer→API/gates→agent→shared Loader.
+`BenchmarkAgentMaximumLocal` uses20000 mailboxes,19960 aliases and59880 targets;
+long canonical names produce 7,614,466 edge bytes and 6,592,976 store bytes in the
+local measured run (2.333s reconcile). Its process also contains control and gates,
+so its timing/RSS is not a native
+agent resource measurement.
+
+`scripts/agent-resource-test.sh`, called by full Compose on both native architectures,
+runs the actual command in three fresh64MiB cgroups, preserving the same private
+identity/journal/output volumes across restarts. A dedicated
+`tools/agent-native-supervisor` executable launches only the fixed command and
+flags with validated private IP/prefix values. It imports only the private-file
+primitive, syscall support and standard library; the controller's SQL, publication
+fixtures and Go test runner stay out of the supervisor's executable. The controller
+and read-only consumer still use the original test binary in their own cgroups.
+The supervisor keeps its8MiB Go soft budget and forwards SIGTERM unchanged.
+Its240-second total deadline replaces the worker's former Go-test timeout;
+private staging progress keeps its30-second guard, capped by that deadline.
+Every early failure kills and reaps the child; subprocess pipe drainage is bounded.
+The script's90-second initial refusal and10-second stop guards are unchanged.
+The child queries/enforces24MiB and GOMAXPROCS1. The observer and read-only
+cgroup probe are both included in peak/CPU/OOM measurements before teardown.
+No production process-spawning interface or test flags are added.
+The observer also samples fixed anonymous/file/shared/dirty/writeback counters and
+child/observer RSS every100ms, retaining only the highest-current sample. Those
+samples help attribute pressure; the final kernel `memory.peak` remains the
+authoritative strict less-than64MiB check. Neither peaks nor caches are reset.
+
+The simultaneous budget includes both Go runtimes (the agent's24MiB and
+supervisor's8MiB are soft targets, not RSS limits), executable mappings, active
+role outputs plus candidate/staging and atomic replacement file pages, kernel
+accounting/socket buffers, and the final resource probe while the supervisor
+remains alive. The child releases its address space before that probe starts,
+but cumulative peak and CPU counters retain the entire workload. Sampled RSS
+must not be added to cgroup anonymous/file counters: those describe overlapping
+pages. Removing unused supervisor dependencies reduces actual fixture footprint;
+it does not subtract the observer's charge or establish native fit. All three
+phases must still pass the unchanged kernel peak/OOM/CPU checks on both native
+architectures.
+
+The first process refuses publication into a deliberately RO edge-Dovecot output
+and retains pending G/counters. The repaired process resumes those volumes and
+publishes maximum roles through real fsync/rename operations. Its valid bootstrap
+leaf is synthetically issued eleven days ago by the fixture's bootstrap API; the
+ordinary agent renews it through the current real certificate API. The fixture
+asserts exactly one due key and one fresh replacement, including across restart.
+
+A controlled successful authenticated edge response sends at least256KiB of the
+maximum payload, then withholds the rest. Real connection closure ends the stall;
+the unchanged API/client deadlines bound the timeout and the agent retries. A
+second partial response is cancelled by SIGTERM only after an observer has seen
+private staging-file progress. A separate RO shared Loader must still load the
+preceding exact producer G/bytes/signed CRL. The third process resumes, advances G
+and both gate counters, and the shared consumer verifies the final maximum object.
+The refusal phase proves RO write refusal/retry; injected fsync-error semantics
+remain focused-test evidence rather than a claimed native kernel fault injection.
+
+The controller fixture receives the resolved Compose control GOMEMLIMIT from its
+caller, matching the API/publication fixtures rather than fixing a separate target.
+Production API/control and role gates occupy separate containers. The agent joins
+only the three private networks and each consumer sees only its intended RO
+outputs. Each fixture has its own bounded database, containers and volumes and
+fails on unsuccessful cleanup. The controller database has a unique
+`keepia_agent136_` name; a separate bounded cleanup process drops exactly that
+database after stopping the controller, also on timeout or OOM. It never drops
+the setup database. Native peaks/CPU figures, per-process outcomes, negative
+infrastructure proofs, independent reviews and required exact-head CI remain open
+until actually recorded on the PR. Rootless HostConfig values and local combined
+benchmarks cannot satisfy those gates.

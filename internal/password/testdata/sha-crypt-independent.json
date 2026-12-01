@@ -1,0 +1,418 @@
+[
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 1,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$$ZIwsx59lFMWVo3Yt6IxpZVn0IhpY8Yg4gxC21zUDBI4"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 1,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$abcdefghijklmnop$Z7B24mb7G0UGbrVQx5XsOSvQGEPLZct8F32pHM2IdVA"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 31,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$$H74QbAtltgf/GXWFSP63A38E9IndAIYUz8F0oLEvXi3"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 31,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$abcdefghijklmnop$JmOc0slNpIyW4KwMO.SLie3ZzPvrbg3U/n/1CGLA8P7"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 32,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$$zaLA0qeOjVAvC1rb3KOt7fX8ODsthL/jbchqroTnbX8"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 32,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$abcdefghijklmnop$dXTOh2W9reauUa38V1psglx.9W6kPrm4HvTiB.Zb3u6"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 33,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$$QgV0hp4svwluZHZ4ugh5kdzSzaK8nCkdOoFQikDo2C/"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 33,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$abcdefghijklmnop$4ajiGJTUMbJddXOReDvxOK/Vh6dzLzW.0br.8S2IyFA"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 63,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$$Klwltqc7rPqU/3j1YEbpJpHmWmvWPk5U37.UUaNeGVA"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 63,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$abcdefghijklmnop$5/KDUOfb4rcTLouvhjqndBBzmd./ahxYyLXK/VvFsx6"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 64,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$$BBDmID3dsEAyJ1uBXo7unUs7rU5.KT7DZluOrXjLTf9"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 64,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$abcdefghijklmnop$5oErOwkhOy9DNR0k0Dw9oamIYLT4YKJ/CibFesKzE08"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 65,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$$gaR0ov.SNl5Zxi.W65hqcg5Mbca0zvHik9o5xjjtr52"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 65,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$abcdefghijklmnop$Kp.ikXRd7NjnJhQ2fT4fvQegmeB6qu8ytmVIYZgGSX6"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 72,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$$LLvVUiafNMkLVaYHljvsg3.zA.q4XQe284hhQWq.rUD"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 72,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$abcdefghijklmnop$OEavlQafiQIcXAJ/WE46l4GZzLN4bNdqbzYvCu0PUu3"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 511,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$$yJVG0hKsSx9HVFpXC6SIGMsnPu.maBwBy6RN2f7oZU."
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 511,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$abcdefghijklmnop$G8BJ2AFcQM9C6N17S7tM91C7FSMOXsNfX.S0uqYiCn/"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 512,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$$Ty7PyHRhNx3noDMnTofH.ZVSyL9g7Qe/uPdFsKpaSN2"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 512,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$abcdefghijklmnop$IgZk9G0rdUNNe8M35ZCWeGNSfiKsW7Yb1mBxZh7FH15"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 1024,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$$oJMVMZpE59McMtNMYLIPx7ZYSdhGWks8doatvnlq6b9"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 1024,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=1000$abcdefghijklmnop$HXEEFN549n..dtvagdyLEtwFRbJWUiG3MsC9Z/l6tz5"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 1024,
+    "rounds": 0,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$$fPneGzgGXVDkNE4zNL/FaDRPfWf/n4MsZ7BePOb9UsC"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 1024,
+    "rounds": 0,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$abcdefghijklmnop$EvV1B8RuCZsrpCgEW.MtdI2fNCKwM4UJoQSsJB8XFf9"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 1024,
+    "rounds": 500000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=500000$$qvuSY2NBZxfDVLq6eUlDSLzn8muPQh14HubxWI9reH3"
+  },
+  {
+    "scheme": "SHA256-CRYPT",
+    "length": 1024,
+    "rounds": 500000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA256-CRYPT}$5$rounds=500000$abcdefghijklmnop$0j.KdFICqnsKmY6AkpFueNb.luSwlK5wNiceVku319."
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 1,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$$hETGMQQ5sXu1md3PrmRCM4AxTgbNpYQaIhk4xQzvCiNfeogfCR9PZGSRXghUOxMAPFU2wuz/ZLafIHrHopO.60"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 1,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$abcdefghijklmnop$18K1zcfqpXAz/bYrmrNiqLOh60JW2EV2DVPphtmRHLWNn3bFwlFVxLbDvjAh3pxU4ZkeCcKFicfDdPDdl4M0n0"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 31,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$$48aiB0uCzLX0ydaJ/CiFDV.tEGKGfYPOVmmfZAv4gKZ64WYzdQ2dwT4GEIdfWd41uJHXnqCskK7THuDDpGMFz/"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 31,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$abcdefghijklmnop$5cPXd/vQsDAJ9DIBt2yxaztijG3.ysYxzR5HF63O5edqbIdGgSrgPNXrqFaYvpLRxQ3jnyUSM6kJifCjN8LJO0"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 32,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$$xgh5qwohJd8osiSbO36hG3Qlfqi1xT0JIcw8CXcYzAn.RjFSzf4JxEIJ2.dXxR9mehEnBUMyZWAn1woXCs9Q3."
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 32,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$abcdefghijklmnop$XMP0hzSpqK7yf1uOPE6KNUkgw5W1Nk0dClmVyyYxyz.4Mv8vTkRFZTkOF3vpM19xduRbTH9X5GxVAvVLmvBMj0"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 33,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$$lFMrCCeGkCvG.AVntIk/UYGxBp60jbjXxXCp7VRk9x8PgbpIWUjV19DEjb483guY4nQUGSo2uhVnz0grYdpLW/"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 33,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$abcdefghijklmnop$QvI3gIvM72sqmnGBjzyxBkFdElj0z69NvTyQqYYBp4clkyRJatURBCU.kQHYBZ/vUyQpJPCve9.FL0BzZ5Pes/"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 63,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$$10lBx0rCrAwi12dnfx3.cd8g3WehlkC317pTGZ0wdinlkBh8xRdROA5QCCE3Jnn.6msnovj/5RcDKMNUqQjOR1"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 63,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$abcdefghijklmnop$q9tNF8UASOHKoasiBUeByIjWpwOjA/Gw99xHhLObJmJRWXpEGevbNPu1nOarFeSxc9YS44eKdFXFc3npCgIx21"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 64,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$$NBB/U3rhvAwS2jUC4Py5LyylTadvxCSG6MyvDC.eo9HQBWbIt74oJy1pJgPKwf8VgDrVYitXXWlqfPZb4H7lR."
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 64,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$abcdefghijklmnop$xC4m5OUAeoTAkBmJbrQU/TZv0VNI0MD6a8xEO3Gyw/wtr/escg8bRKk.PHJv5JYIXg5FpYgMSCgeM0INbJ87L1"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 65,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$$uvN38.IwTpHINvq1HUVqK.ddE6GdIq2tQg1Z47/KJB6iLPihU03cqOHJOrJnoEpIyZd3Ss0xBDt8wUqF4n7nl0"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 65,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$abcdefghijklmnop$UH7kHTmgOCRX0/ZtHDVeql8kQDUdqdvcxQOPD0cD2nzWT8zDqR4KHohIevyDZhLezGzBddR6mXc42VcEyjZAD/"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 72,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$$owl7D0jFcNWQnDSLxQF70wWg1ivADMpsCgJHgEsss9eGpWMfXseX0LKhaF863HSwcFKS3JfHLDKuAkatLXoB/."
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 72,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$abcdefghijklmnop$ojwuqFCpCDLtFwZe5qD9M3G9d6eptdTjQ4qJUqpAuBK2D3Ue9GxCW.b43k5j2NG3TdiLd5oIjEe5UGq1fu4ky."
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 511,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$$VTwhOxmVV2Ict7tQ0d8iLpy47NKTQx1GHnhBAKRQOZpw3PwHL18gD/ZXPCENdkHuUvPbYG3ueNp.M0nrp3MKx0"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 511,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$abcdefghijklmnop$lurF/ZcSjG/qh65s6VO80o/J9niHO5L2O2pukEHRJOPCwBDaMWDGEaKWHGXBR3hH5aNzGpPwSRGPw8ZkfB0ZU."
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 512,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$$bnK/hcf/bE55YwsIHFoENXBxGit6GB.2o0ftfolWpDg5Y1N0e0twVfBdpymRzxUu.PUBRMRN3QEnVv6HZ4V/.0"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 512,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$abcdefghijklmnop$wlV4ZMJkV4SLLwqKh5rNU3bPkbAU.iSVpM7yyfDjsf0O.ssL0zJAHkJ.t25zJvBN516hAQMrZLgngoW0G0yn4/"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 1024,
+    "rounds": 1000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$$/LUTLhAskMBTkjqmxkkm1sVFG.vFGyBCANLpzvrZEYNesXMgGHqFMI5WmNH9tcHHZJWZwSqi/zC7aA6rdcz2/0"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 1024,
+    "rounds": 1000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=1000$abcdefghijklmnop$ztE09U93E5nxx8lz6AaVvrbV/lusAaPRoQZe03CioUk04e09UxMe/CLg/a05M5VSwI17ifuhfveE2z8qrQAWd0"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 1024,
+    "rounds": 0,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$$liMN.2Q7UTXXxSIWAaS/b78VzgnfRXT1ei8FUqDzDyP/KmFVCaJbGYovTFOGySnEwl8LpgHkItq8EorZLm9AI0"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 1024,
+    "rounds": 0,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$abcdefghijklmnop$xUqA7979Ce1.5Q2PQk6PnpFktgn8IdwAiWzwePcAoNHBcbLlEfYKMCEZae63IIDK.AKdLKQAQa.iZ4LWG7lty1"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 1024,
+    "rounds": 500000,
+    "salt_bytes": 0,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=500000$$dzBpaqNwpkmMdWx6n3u8QoMQoUFxN4BU2Lak4LHgjMA5v.kCo4chtjvxQgV202qmH2k0X.Nui35OMsyw2AOLU/"
+  },
+  {
+    "scheme": "SHA512-CRYPT",
+    "length": 1024,
+    "rounds": 500000,
+    "salt_bytes": 16,
+    "last_byte": "a",
+    "stored": "{SHA512-CRYPT}$6$rounds=500000$abcdefghijklmnop$GOkOmG8GnVoSVnfgOC0CAsCMGnom.FfPKu6clZQFk5wz7sHPUONzF9ORMO8uN1mh.qKdAGiqkIaWP8HGYTYOU."
+  }
+]

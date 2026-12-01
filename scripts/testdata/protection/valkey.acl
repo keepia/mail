@@ -1,0 +1,4 @@
+user default off
+user operator on >fixture-operator ~* &* -@all +ping +acl|log +config|get +config|set +info +dbsize +bgsave +shutdown +get +set +del
+user filter on >fixture-filter ~filter:* &filter:* -@all +ping +get +mget +set +del +incrby +expire +eval +evalsha +script|load +script|exists +publish
+user edge on >fixture-edge ~edge:* &edge:* -@all +ping +get +set

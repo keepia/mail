@@ -1,0 +1,173 @@
+package agent
+
+import (
+	"errors"
+	"flag"
+	"io"
+	"net/netip"
+	"path/filepath"
+	"slices"
+	"strings"
+
+	"github.com/keepia/mail/internal/agentprotocol"
+	"github.com/keepia/mail/internal/join"
+)
+
+// Config contains operator-owned paths and local private gate addresses only.
+// Bundle data can never supply a path or network endpoint.
+type Config struct {
+	Name                                           string
+	Roles                                          []string
+	Gates                                          []netip.Addr
+	Private                                        []netip.Prefix
+	Mesh                                           []netip.Prefix
+	EdgeGateIP                                     string
+	IdentityDir, JournalDir, StagingDir, TokenFile string
+	Volumes                                        map[Volume]string
+	Status                                         map[Volume]string
+	Release                                        string
+}
+
+// ErrConfig refuses an unsafe operator configuration.
+var ErrConfig = errors.New("invalid agent configuration")
+
+// ErrNotReady means provisioning or service activation is incomplete.
+var ErrNotReady = errors.New("agent not ready")
+
+// ErrPublication refuses an invalid or mixed candidate.
+var ErrPublication = errors.New("agent publication refused")
+
+// ErrJoinUnknown requires explicit recovery after ambiguous redemption.
+var ErrJoinUnknown = errors.New("join_outcome_unknown")
+
+// ParseFlags deliberately accepts no token value in argv or the environment.
+func ParseFlags(args []string, release string) (Config, error) {
+	f := flag.NewFlagSet("agent", flag.ContinueOnError)
+	f.SetOutput(io.Discard)
+	var c Config
+	c.Release = release
+	c.Volumes = map[Volume]string{}
+	c.Status = map[Volume]string{}
+	f.StringVar(&c.Name, "name", "", "local server name")
+	roles := f.String("roles", "", "enabled control,edge,store roles")
+	gates := f.String("gates", "", "local role gate private IP literals")
+	private := f.String("private-net", "", "local role private CIDRs")
+	mesh := f.String("mesh-net", "", "store mesh CIDRs for route validation only")
+	f.StringVar(&c.EdgeGateIP, "edge-gate-ipv4", "", "pinned edge private IPv4")
+	f.StringVar(&c.IdentityDir, "identity-dir", "/var/lib/keepia/agent-identity", "private identity directory")
+	f.StringVar(&c.JournalDir, "journal-dir", "/var/lib/keepia/agent-journal", "private journal directory")
+	f.StringVar(&c.StagingDir, "staging-dir", "/var/lib/keepia/agent-staging", "private staging directory")
+	f.StringVar(&c.TokenFile, "token-file", "", "private token file; never a token value")
+	paths := map[Volume]*string{}
+	status := map[Volume]*string{}
+	for _, v := range []Volume{StoreGate, EdgeGate, EdgeReplica, EdgeDovecot, StoreDovecot} {
+		paths[v] = f.String(string(v)+"-dir", "/var/lib/keepia/"+string(v), "fixed role output directory")
+	}
+	for _, v := range []Volume{StoreGate, EdgeGate} {
+		status[v] = f.String(string(v)+"-status-dir", "/var/lib/keepia/"+string(v)+"-status", "private gate status directory")
+	}
+	if err := f.Parse(args); err != nil {
+		return c, err
+	}
+	if f.NArg() != 0 {
+		return c, ErrConfig
+	}
+	c.Roles = strings.Split(*roles, ",")
+	for _, s := range strings.Split(*gates, ",") {
+		a, e := netip.ParseAddr(s)
+		if e != nil {
+			return c, ErrConfig
+		}
+		c.Gates = append(c.Gates, a)
+	}
+	for _, entry := range []struct {
+		raw string
+		out *[]netip.Prefix
+	}{{*private, &c.Private}, {*mesh, &c.Mesh}} {
+		if entry.raw == "" {
+			continue
+		}
+		for _, s := range strings.Split(entry.raw, ",") {
+			p, e := netip.ParsePrefix(s)
+			if e != nil || p != p.Masked() {
+				return c, ErrConfig
+			}
+			*entry.out = append(*entry.out, p)
+		}
+	}
+	for v, p := range paths {
+		c.Volumes[v] = *p
+	}
+	for v, p := range status {
+		c.Status[v] = *p
+	}
+	return c, c.Check()
+}
+func inNetworks(a netip.Addr, nets []netip.Prefix) bool {
+	for _, p := range nets {
+		if p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+func validPath(s string) bool { return filepath.IsAbs(s) && filepath.Clean(s) == s && s != "/" }
+
+// Check refuses public/direct-mesh gates, wildcard networks and overlapping roots.
+func (c Config) Check() error {
+	if join.CheckServerSpec(c.Name, c.Roles) != nil || len(agentprotocol.Compatible(c.Release)) == 0 || len(c.Gates) == 0 || len(c.Gates) > 3 || len(c.Private) == 0 || len(c.Private) > 6 || len(c.Mesh) > 2 {
+		return ErrConfig
+	}
+	for _, r := range c.Roles {
+		if !slices.Contains([]string{"control", "edge", "store"}, r) {
+			return ErrConfig
+		}
+	}
+	for _, p := range append(slices.Clone(c.Private), c.Mesh...) {
+		if !p.IsValid() || p != p.Masked() || !p.Addr().IsPrivate() || p.Bits() == 0 {
+			return ErrConfig
+		}
+	}
+	for i, a := range c.Gates {
+		if !a.IsPrivate() || a.Is4In6() || a.Zone() != "" || !inNetworks(a, c.Private) || inNetworks(a, c.Mesh) || slices.Contains(c.Gates[:i], a) {
+			return ErrConfig
+		}
+	}
+	if slices.Contains(c.Roles, "edge") {
+		a, e := netip.ParseAddr(c.EdgeGateIP)
+		if e != nil || !a.Is4() || !inNetworks(a, c.Private) || a.String() != c.EdgeGateIP {
+			return ErrConfig
+		}
+	}
+	paths := []string{c.IdentityDir, c.JournalDir, c.StagingDir}
+	for _, v := range c.requiredVolumes() {
+		paths = append(paths, c.Volumes[v])
+		if v == StoreGate || v == EdgeGate {
+			paths = append(paths, c.Status[v])
+		}
+	}
+	for i, p := range paths {
+		if !validPath(p) {
+			return ErrConfig
+		}
+		for _, other := range paths[:i] {
+			if p == other || strings.HasPrefix(p, other+"/") || strings.HasPrefix(other, p+"/") {
+				return ErrConfig
+			}
+		}
+	}
+	if c.TokenFile != "" && !validPath(c.TokenFile) {
+		return ErrConfig
+	}
+	return nil
+}
+func (c Config) requiredVolumes() []Volume {
+	var v []Volume
+	if slices.Contains(c.Roles, "edge") {
+		v = append(v, EdgeGate, EdgeReplica, EdgeDovecot)
+	}
+	if slices.Contains(c.Roles, "store") {
+		v = append(v, StoreGate, StoreDovecot)
+	}
+	return v
+}

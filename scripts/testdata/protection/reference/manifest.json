@@ -1,0 +1,27 @@
+{
+  "srs2.c": {
+    "url": "https://raw.githubusercontent.com/roehling/postsrsd/a20e0b646c87f13cc013dd8aa8c221283a5a06b1/src/srs2.c",
+    "sha256": "d50fb124c5e0bcf966ad33b14b8ff9d874ed4f61f20d32fe0627891252d75a68",
+    "bytes": 17973
+  },
+  "srs2.h": {
+    "url": "https://raw.githubusercontent.com/roehling/postsrsd/a20e0b646c87f13cc013dd8aa8c221283a5a06b1/src/srs2.h",
+    "sha256": "90d3c88ac1bedbee9d36dd35e5ba22c6dd00c95fe202e40996c96abdc3a6ba9c",
+    "bytes": 5014
+  },
+  "sha1.c": {
+    "url": "https://raw.githubusercontent.com/roehling/postsrsd/a20e0b646c87f13cc013dd8aa8c221283a5a06b1/src/sha1.c",
+    "sha256": "4d366173c0dfd6dadafcd76b552b367073e5f6f2c1889cff8853a0fd7f795456",
+    "bytes": 13410
+  },
+  "sha1.h": {
+    "url": "https://raw.githubusercontent.com/roehling/postsrsd/a20e0b646c87f13cc013dd8aa8c221283a5a06b1/src/sha1.h",
+    "sha256": "d90fc153d58d57ceea0c5f00998fac027de6a65b71daff765d9bbe0ceb4c8b0a",
+    "bytes": 1099
+  },
+  "LICENSE": {
+    "url": "https://raw.githubusercontent.com/roehling/postsrsd/a20e0b646c87f13cc013dd8aa8c221283a5a06b1/LICENSES/BSD-3-Clause.txt",
+    "sha256": "d21972b5e307fc2dce580fc05b41ff97600acf23e0f9ff1cc93346700a585689",
+    "bytes": 1431
+  }
+}

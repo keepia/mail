@@ -1,0 +1,3 @@
+src/lib/Makefile.am
+doc/Makefile.am
+build-aux/git-abi-version-gen

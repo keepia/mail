@@ -1,0 +1,238 @@
+// Package agentprotocol defines the original desired-state API, independent of
+// agent installation or activation. Release compatibility is separate from v1.
+package agentprotocol
+
+import (
+	"encoding/base64"
+	"encoding/hex"
+	"errors"
+	"slices"
+	"strconv"
+	"strings"
+
+	"github.com/keepia/mail/internal/desiredstate"
+)
+
+// Wire and admission sizes are shared by the control and future agent client.
+const (
+	Version                   = 1
+	MaxRequest                = 16 << 10
+	MaxManifest               = 16 << 10
+	MaxSmallResponse          = 256 << 10
+	MaxRoleResponse           = 8 << 20
+	MaxCounter         uint64 = 9999999999999999999
+	ReleaseHeader             = "Keepia-Agent-Release"
+	SchemaHeader              = "Keepia-Agent-Schema"
+	DevelopmentRelease        = "dev"
+	FirstRelease              = "0.2.0"
+)
+
+// ErrInvalid deliberately includes no input excerpts.
+var ErrInvalid = errors.New("invalid agent message")
+
+// Compatible returns an explicit current/previous table. Version0.1 contained
+// no agent API and therefore has no previous decoder. Development is a fixed
+// fixture identity, not a wildcard for arbitrary builds or releases.
+func Compatible(release string) []string {
+	switch release {
+	case DevelopmentRelease, FirstRelease:
+		return []string{release}
+	default:
+		return nil
+	}
+}
+
+// Supports checks both the release identity and the independent API schema.
+func Supports(server, client, schema string) bool {
+	return schema == "1" && slices.Contains(Compatible(server), client)
+}
+
+// Bundle describes complete bytes from one immutable generation.
+type Bundle struct {
+	Kind   string `json:"kind"`
+	Bytes  int    `json:"bytes"`
+	SHA256 string `json:"sha256"`
+}
+
+// Manifest contains no role secret; its sorted descriptors pin each role fetch.
+type Manifest struct {
+	Version            int      `json:"version"`
+	DeploymentID       string   `json:"deployment_id"`
+	ServerID           int64    `json:"server_id"`
+	Generation         int64    `json:"generation"`
+	Release            string   `json:"release"`
+	CompatibleReleases []string `json:"compatible_releases"`
+	Bundles            []Bundle `json:"bundles"`
+}
+
+// RedeemRequest carries the one-use token only in the bounded JSON body.
+type RedeemRequest struct {
+	Version int    `json:"version"`
+	Token   string `json:"token"`
+	CSR     string `json:"csr_der_b64"`
+}
+
+// RedeemResponse binds the issued public leaf and both public trust domains.
+type RedeemResponse struct {
+	Version       int    `json:"version"`
+	DeploymentID  string `json:"deployment_id"`
+	ServerID      int64  `json:"server_id"`
+	AgentCert     string `json:"agent_cert_der_b64"`
+	AgentAnchor   string `json:"agent_anchor_der_b64"`
+	AgentCRL      string `json:"agent_crl_der_b64"`
+	ServiceAnchor string `json:"service_anchor_der_b64"`
+	ServiceCRL    string `json:"service_crl_der_b64"`
+}
+
+// CertificateRequest asks for a public leaf for a locally generated key.
+type CertificateRequest struct {
+	Version int    `json:"version"`
+	Purpose string `json:"purpose"`
+	Role    string `json:"role"`
+	CSR     string `json:"csr_der_b64"`
+}
+
+// CertificateResponse is staging material until its publication is received.
+type CertificateResponse struct {
+	Version      int    `json:"version"`
+	DeploymentID string `json:"deployment_id"`
+	ServerID     int64  `json:"server_id"`
+	Purpose      string `json:"purpose"`
+	Role         string `json:"role"`
+	LeafDER      string `json:"leaf_der_b64"`
+	SPKISHA256   string `json:"spki_sha256"`
+}
+
+// RoleDigest identifies one authorized bundle without accepting a body server ID.
+type RoleDigest struct {
+	Kind   string `json:"kind"`
+	SHA256 string `json:"sha256"`
+}
+
+// Component is observed state, never proof of activation. Watchers can report
+// written state and protocol health but must use applied_generation=null.
+type Component struct {
+	Name    string `json:"component"`
+	Written int64  `json:"written_generation"`
+	Applied *int64 `json:"applied_generation"`
+	Counter uint64 `json:"local_counter"`
+	SHA256  string `json:"sha256"`
+	Healthy bool   `json:"healthy"`
+}
+
+// StatusRequest has the approved closed top-level set and at most eight rows.
+type StatusRequest struct {
+	Version    int         `json:"version"`
+	Generation int64       `json:"generation"`
+	RoleDigest RoleDigest  `json:"role_digest"`
+	Components []Component `json:"components"`
+	Healthy    bool        `json:"healthy"`
+	ErrorCode  string      `json:"error_code"`
+}
+
+// StatusResponse acknowledges observation; it never claims store activation.
+type StatusResponse struct {
+	Version            int   `json:"version"`
+	AcceptedGeneration int64 `json:"accepted_generation"`
+	DesiredGeneration  int64 `json:"desired_generation"`
+}
+
+// Decode checks bounded bytes and the complete exact typed field set.
+func Decode(data []byte, value any) error {
+	if len(data) == 0 || len(data) > MaxRequest || desiredstate.DecodeJSON(data, value) != nil {
+		return ErrInvalid
+	}
+	return nil
+}
+
+// CSR decodes only canonical standard base64 and bounds DER before PKI parsing.
+func CSR(s string) ([]byte, error) {
+	if len(s) > base64.StdEncoding.EncodedLen(4096) || strings.ContainsAny(s, "\r\n") {
+		return nil, ErrInvalid
+	}
+	b, err := base64.StdEncoding.Strict().DecodeString(s)
+	if err != nil || len(b) == 0 || len(b) > 4096 || base64.StdEncoding.EncodeToString(b) != s {
+		return nil, ErrInvalid
+	}
+	return b, nil
+}
+
+// Generation accepts only the positive canonical decimal signed-int64 range.
+func Generation(s string) (int64, error) {
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n <= 0 || strconv.FormatInt(n, 10) != s {
+		return 0, ErrInvalid
+	}
+	return n, nil
+}
+
+// Digest accepts exactly lowercase hexadecimal SHA-256 bytes.
+func Digest(s string) ([]byte, error) {
+	if len(s) != 64 || strings.ToLower(s) != s {
+		return nil, ErrInvalid
+	}
+	b, err := hex.DecodeString(s)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	return b, nil
+}
+
+// Kinds derives exact supported bundle names from the current locked roles.
+func Kinds(roles []string) []string {
+	out := []string{"agent"}
+	if slices.Contains(roles, "edge") {
+		out = append(out, "edge", "edge-dovecot")
+	}
+	if slices.Contains(roles, "store") {
+		out = append(out, "store")
+	}
+	return out
+}
+
+// ValidateStatus enforces the bounded per-role component vocabulary and counters.
+func ValidateStatus(r StatusRequest) error {
+	if r.Version != Version || r.Generation <= 0 || len(r.Components) == 0 || len(r.Components) > 8 {
+		return ErrInvalid
+	}
+	if _, err := Digest(r.RoleDigest.SHA256); err != nil {
+		return err
+	}
+	var allowed []string
+	switch r.RoleDigest.Kind {
+	case "agent":
+		allowed = []string{"agent", "tls"}
+	case "edge":
+		allowed = []string{"edge", "edge-gate", "postfix", "unbound"}
+	case "edge-dovecot":
+		allowed = []string{"dovecot", "tls"}
+	case "store":
+		allowed = []string{"store-gate", "dovecot", "tls", "unbound"}
+	default:
+		return ErrInvalid
+	}
+	if !slices.Contains([]string{"", "configuration_incomplete", "publication_invalid", "apply_failed", "not_ready", "control_rollback"}, r.ErrorCode) || r.Healthy && r.ErrorCode != "" {
+		return ErrInvalid
+	}
+	seen := map[string]bool{}
+	for _, c := range r.Components {
+		watcher := c.Name == "postfix" || c.Name == "unbound"
+		if !slices.Contains(allowed, c.Name) || seen[c.Name] || c.Written <= 0 || c.Written > r.Generation || c.Counter == 0 || c.Counter > MaxCounter {
+			return ErrInvalid
+		}
+		seen[c.Name] = true
+		if _, err := Digest(c.SHA256); err != nil {
+			return err
+		}
+		if watcher != (c.Applied == nil) {
+			return ErrInvalid
+		}
+		if c.Applied != nil && (*c.Applied <= 0 || *c.Applied > c.Written) {
+			return ErrInvalid
+		}
+		if r.Healthy && (!c.Healthy || c.Written != r.Generation || c.Applied != nil && *c.Applied != r.Generation) {
+			return ErrInvalid
+		}
+	}
+	return nil
+}

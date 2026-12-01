@@ -1,0 +1,165 @@
+# Agent API and bootstrap boundary
+
+This implements the control-side API of #134,
+part 2 of the approved #98 plan (comment 6932447448).
+It does not install an agent, activate a store or transfer credentials for rehashing.
+Full native resource and boundary acceptance remains required.
+
+`serve` reads `KEEPIA_CONTROL_PRIVATE_IPS` and `KEEPIA_CONTROL_GATE_IPS` as
+canonical comma-separated private IP literals, with at most one address per
+family. Both are required when either is configured. The Compose template uses
+Keepia's existing fixed `.1.10`/`:1::10` addresses and the control gate's
+`.1.20`/`:1::20` addresses. There is no wildcard, subnet, DNS or forwarded-header
+trust. With neither variable set, standalone health/CLI use retains only its
+health listener. No additional port is published to the host.
+
+The agent listeners bind port 8081 and bootstrap listeners port 8082 on those
+exact addresses. The actual TCP peer must be a configured control gate before
+any header is read. Agent connections must begin with the existing bounded
+PROXY v2 header containing exactly one verified-leaf TLV. Malformed or missing
+PROXY closes the socket before HTTP. Bootstrap accepts plain HTTP and never
+requires a client leaf or a fresh held list. Gate 7400 provides agent mTLS and
+PROXY; 7401 provides the separate bootstrap TLS route.
+
+Each agent request verifies the immutable connection leaf against the current
+agent anchor and signed list, including expiry, purpose and revocation. The
+verified server ID selects a joined, nonremoved row under a short lock. Roles
+are read from that row on every request, including conditional GETs. Certificate
+issuance repeats these checks in its source-changing transaction. Status selects
+and renders outside SQL, then reauthorizes and checks current G in its final
+observational transaction. A read authorized before a later removal can finish
+its bounded body. No SQL lock or pool connection is held while rendering or
+writing to a slow reader.
+
+## Closed wire schemas
+
+Agent requests require `Keepia-Agent-Release` and `Keepia-Agent-Schema` headers.
+Schema is exactly `1`. The compiled compatibility table recognizes the fixed
+`dev` fixture identity and the first supported `0.2.0` identity, each with its
+own v1 fixture. Version 0.1 had no agent API, so no fictional previous decoder is
+accepted. Unknown releases or schemas return 426. Future releases must add the
+actual supported previous-release codecs and both rolling-upgrade fixtures.
+
+Every POST is `application/json` with an explicit bounded Content-Length.
+Compression and chunked bodies are unsupported. Typed decoding rejects unknown,
+duplicate, omitted and unexpected null fields, invalid UTF-8, trailing JSON,
+noninteger values and overflow. GETs have no body. Error responses use fixed
+codes and never quote a decoder error, CSR, token, database URL or supplied text.
+
+| Listener | Method and exact path | Contract |
+|---|---|---|
+| 8082 | GET `/join/v1/lists` | Current public signed CRL PEM only, default service; optional distinct known `anchors` names separated by commas; at most 256 KiB; no-store. |
+| 8082 | POST `/join/v1/redeem` | `{version,token,csr_der_b64}`, at most 16 KiB, token at most 512 bytes and CSR DER at most 4 KiB. Atomic existing one-use redemption. |
+| 8081 | GET `/agent/v1/manifest` | Exact identity, G, compatibility and sorted role byte lengths/SHA-256 values, at most 16 KiB. |
+| 8081 | GET `/agent/v1/bundles/{kind}?generation=G` | Current immutable G only; positive canonical signed-int64 decimal; 409 if replaced and 503 if dirty/not-ready. Complete-byte ETag never bypasses authorization. |
+| 8081 | POST `/agent/v1/certificates` | `{version,purpose,role,csr_der_b64}`; locally generated public CSR only. |
+| 8081 | POST `/agent/v1/status` | `{version,generation,role_digest,components,healthy,error_code}`; bounded observation only. |
+
+The manifest's exact fields are `version`, `deployment_id`, `server_id`,
+`generation`, `release`, `compatible_releases` and `bundles`; each descriptor is
+`{kind,bytes,sha256}`. Every joined server may read `agent`; only an edge may read
+`edge` and `edge-dovecot`, and only a store may read `store`. Existing shared
+publication renderers and validators produce the role objects without a second
+wire format. Control-only servers receive agent trust, never control secrets.
+
+Redemption returns `version`, `deployment_id`, `server_id`, `agent_cert_der_b64`,
+`agent_anchor_der_b64`, `agent_crl_der_b64`, `service_anchor_der_b64` and
+`service_crl_der_b64`. All material is public. The client must verify identity,
+chain and matching local key before installation; agent-side durable installation
+is part 4. Tokens occur only in the bounded body, never the URL or logs.
+
+Certificate purpose/role pairs are `agent`/`agent`,
+`edge-dovecot`/`edge-dovecot`, and `gate`/`store`. The existing PKI policy derives
+subject, SAN, anchor and server identity. A current same-SPKI/purpose leaf is
+reused before day ten, without audit or source invalidation; from day ten a new
+leaf is issued and publication becomes dirty. The response is exactly
+`{version,deployment_id,server_id,purpose,role,leaf_der_b64,spki_sha256}` and remains
+staging material until the matching publication arrives. It contains no key.
+
+The approved top-level status schema left `role_digest`'s nested type unspecified.
+The explicit implementation choice, confirmed by the coordinator, is the closed
+object `{kind,sha256}` identifying exactly one authorized bundle. Both reviewers
+must assess this choice. There is no request server-ID field. Its digest and G
+must match that role's actual published bytes and the locked current authorization.
+
+A component is exactly `{component,written_generation,applied_generation,
+local_counter,sha256,healthy}`. The vocabulary is finite: agent uses `agent`/`tls`;
+edge uses `edge`/`edge-gate`/`postfix`/`unbound`; edge-dovecot uses `dovecot`/`tls`;
+store uses `store-gate`/`dovecot`/`tls`/`unbound`. Postfix and Unbound are watchers
+and must report `applied_generation:null`; the other components require a positive
+applied G no greater than written G. Local counters are independent of G and range
+from 1 through 9999999999999999999. At most eight distinct known components are
+accepted. Errors are the existing bounded schema enum. No health value defaults
+to true. Reports overwrite bounded per-server/per-role observations, with no
+heartbeat audit log or source revision change. The response names
+`accepted_generation` and `desired_generation`; it makes no activation claim.
+Once observed, a component must remain in subsequent reports for that server and
+role. Omitting it refuses the entire report with HTTP 409 without changing stored
+observations. Report an unavailable component as `healthy:false`, retaining its
+last known generations, counter and digest; omission cannot reset that history.
+Part 5 must validate actual per-component evidence before any placement change.
+
+## Admission and ownership
+
+All IPv4/IPv6 listeners share 32 agent and eight bootstrap connection slots,
+reserved before accept. Raw pre-header clients consume those slots. HTTP headers
+have an exact 4 KiB framing cap on every keepalive request, including net/http's
+otherwise additional read-ahead. PROXY/header deadlines are two seconds, body/read
+five seconds, idle fifteen seconds, and write/whole-request twenty seconds.
+
+There are two global response/render lanes and one per server. Manifest and
+status projection also consume these lanes so small HTTP bodies cannot create
+unbounded full-source decoders. Four small-operation lanes and one redemption
+lane are separate. Admission is immediate; excess requests get bounded 503 busy.
+The response lane remains owned through the actual write or rollback. Cancellation
+closes blocked writes, and synchronous signing cannot outlive admission release.
+Decoded source ownership ends before response writing; only bounded wire bytes
+remain with a slow reader. There is no old-generation decoded cache or detached
+render worker. GET performs no Argon work.
+
+The HTTP pool has four connections, publisher one and notifications one. URL
+pool minimums cannot expand these budgets. Health/operators retain their existing
+pool. Publication selection reuses its authorized transaction; rendering never
+acquires a nested pool connection. The native control budget remains 256 MiB and
+two CPUs. Local tests, process RSS and rootless Docker HostConfig values do not
+establish native acceptance. Actual slow-reader, publication/hash/export/operator
+overlap and both architectures remain required before merge.
+
+The control Compose service sets `GOMEMLIMIT=128MiB` within that unchanged
+256 MiB cgroup. Each CLI process has its own Go runtime in the same cgroup;
+the serving process's Go limit cannot account for a CLI's 64 MiB Argon array.
+The previous 192 MiB soft budget passed the in-process overlap but the added
+actual CLI overlap caused a native ARM64 OOM. The lower production budget
+reserves room for one serialized CLI Argon allocation, other small CLI heaps,
+executable pages and kernel socket buffers. It is not a hard process-memory
+guarantee: exact-head native peak, OOM, latency and fairness checks on both
+architectures still decide acceptance. Hash operations retain their existing
+cross-process serialization and memory-release contract; no extra forced GC
+or reduced workload substitutes for those checks.
+
+### Resource acceptance fixture
+
+`BenchmarkAgentAPIOverlap/edges-64` uses the same maximum source constructor as
+publication acceptance: 20,000 mailboxes, 19,960 aliases with three targets each,
+one store and 64 edges. The original publication benchmark keeps its exact
+source rows, projection workload and assertions. The API benchmark serves two
+real edge responses over TCP to clients with bounded receive windows. Both
+responses must remain owned by their serving handlers while a new publication,
+a real 64 MiB password hash, real encrypted export and 20 independent operator
+Store pools contend. Public-list requests must still succeed, excess manifest
+work must fail busy, and closing the readers must release both response lanes.
+
+Run the functional fixture with `GOMAXPROCS=2 GOMEMLIMIT=128MiB go test -run '^$' -bench
+'^BenchmarkAgentAPIOverlap$/^edges-64$' -benchtime=1x -count=1 ./internal/agentapi`.
+It owns and drops a synthetic database. This ordinary host run does not enforce
+or prove the control resource budget. The native `scripts/agent-api-resource-test.sh`
+uses the calling fixture's verified image ID, control-private network and test
+database through `AGENT_API_IMAGE`, `AGENT_API_NETWORK`, `AGENT_API_PROJECT` and
+`TEST_DATABASE_URL`. `CONTROL_GOMEMLIMIT` comes from the resolved Compose control
+environment and is passed to the Go runtime; both resource probes verify its
+actual value. The fresh container enforces 256 MiB memory/swap, two CPUs and
+128 PIDs; the test reads the actual cgroup limits, peak and OOM counters.
+Runner exit and container exit/OOM/restart state are preserved on failure.
+A short, smaller-edge publication is not a substitute: it can finish before
+both real hashing operations overlap it. No delay, forced GC, peak reset or
+limit increase is used to turn that into acceptance.

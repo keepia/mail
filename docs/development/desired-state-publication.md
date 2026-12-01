@@ -1,0 +1,238 @@
+# Desired-state publication
+
+This is the part-1 implementation contract for #133
+and the approved #98 plan (comment 6932447448).
+Implementation and acceptance are still in progress. This part does not provide
+HTTP endpoints, an agent command, service activation or a working mail flow.
+
+## Durable source and locking
+
+Migration `00006_desired_state.sql` introduces the single desired-state head,
+latest publication, derived master-hash cache, operator-owned server addressing
+and the bounded status-table foundation. It adds the four-port alignment
+constraint without repairing or renumbering existing routes.
+
+Every source writer takes advisory lock `(9801, 0)` before business rows. This
+includes `Store.write`, `PKIWrite`, standalone `PKITransaction` and initial
+`SecretsSession.CreateSecrets`. Bootstrap's existing session lock precedes it;
+placement/names/addresses/server/store locks and then the CRL lock follow it.
+Hash admission remains a separate leaf lock. Successful source changes update
+`data_revision` and notify in the same transaction. Export metadata and pure
+audit retention do not invalidate source data.
+
+The publisher uses READ COMMITTED while holding that source lock. It reads
+bounded, ordered rows; signs all four seven-day lists; validates source and role
+projections; stores the source, exact signed public material and immutable secret
+version references; and advances G only at commit. Its transaction has a
+10-second deadline and 2-second lock timeout. NOTIFY is only a wake-up hint.
+Before signing, publication reads each anchor's revocations with a SQL limit
+of its remaining allowance plus one sentinel row. Admission permits at most
+1,024 entries per anchor and the remaining global source-record budget. An
+extra row refuses the whole candidate before any list is signed; no list is
+truncated. Ordinary immediate revocation issuance retains its existing complete
+list semantics. DER and final gate-file limits remain additional checks.
+The worker reconciles the durable head on bounded ticks and after reconnect.
+One publisher owns the transaction. It validates at most two servers concurrently,
+one role at a time per worker, using an unbuffered work channel. The workers read
+only the immutable candidate and exact already-signed material; they never use
+the transaction or sign independently. Failure cancels further admission and
+joins both workers before rollback. Cancellation can finish the current bounded
+role calculation, but it cannot leave detached work after publication returns.
+
+Stored publication source contains no master plaintext, private mail-crypt key,
+KEK or role private key. The cached Argon2id master hash is computed outside the
+publication lock, keyed by the immutable secret version, and keeps the first
+concurrent result. Hydration refuses a mismatching loaded keyring. Published
+anchors must also match its exact public bytes; reusing a version number does
+not authorize an unprepared CA change.
+
+The concurrent-installation regression preserves the first salt across a new
+Store/pool, refuses a stale secret version and keeps cache writes out of source
+revision changes. Two simultaneous publisher instances serialize at the source
+lock: only the first creates G and its lists; the second returns without writing.
+
+## Validation and projections
+
+Every source row is checked before selecting joined recipients. Disabled and
+inactive records remain subject to the same entity/reference rules as active
+ones. `edgereplica.ValidateRows` shares the accepted replica's row checks;
+`edgereplica.Encode` and `Validate` still check each complete edge projection.
+Joining servers' configured addresses must belong to the operator's actual
+allocations, and their roles and canonical gate names must match.
+
+The source limit is 12 MiB and the public metadata limit is 256 KiB. The shared
+100,000-record bound includes targets and signed CRL entries. Edge and store
+objects remain limited to 8 MiB, with 20,000 mailboxes/users, 20,000 aliases,
+100 targets per alias and 64 active routed stores. Individual anchors/leaves are
+bounded to 4 KiB, CRLs to 32 KiB and 1,024 entries. A store projection with an
+issued gate certificate also checks the final PEM bundle against the gate's
+64 KiB file limit before G commits. Two individually valid lists can exceed
+that aggregate limit; refusal rolls back the candidate and its newly signed
+lists. The real control and agent writers enforce the same encoded limit before
+changing files or reserving a generation.
+
+Public preflight uses the writer's exact PEM encoder and the fixed 138-byte
+P-256 PKCS#8 representation produced by Go, including its 32-byte scalar and
+65-byte public point. It neither obtains the agent's key nor generates a
+substitute under the publication lock. Tests compare actual marshaled keys and
+signed bundles on both sides of the bound. This size check supplements the
+existing role, certificate, list and freshness validation; it does not replace
+them. Maximum-shape resource and full integration acceptance remain required.
+
+The edge format is [the existing edge contract](edge-contracts.md). Store
+projections carry only that store's canonical users, quota/state information,
+master hash, mail-crypt material and permitted public TLS material. Mailbox
+addresses use the edge schema's canonical local-part/domain rules and must be
+unique even when their mailbox IDs differ. Store leaf
+SANs must match the published gate name. Agent and edge Dovecot TLS objects use
+separate typed envelopes. Fixed schemas reject unknown, duplicate, missing and
+unexpected null fields, invalid integers and mismatching counts/checksums.
+
+Producer provenance is checked against serialized projections, using the exact
+DER returned by the same signing transaction. A still-valid older signed list
+must be refused even when it is relabeled with the new G and the checksum and
+counts are rebuilt correctly. The consumer's signature checks cannot establish
+this provenance on their own.
+
+## Daily renewal and pull readiness
+
+Only the desired-state worker performs daily logical publication after bootstrap.
+The control gate writer continues immediate material reconciliation, but its
+hourly tick does not start another publisher. Duplicate wake-ups do not create G;
+a due renewal creates a new G and signed material with identical source rows and
+cached master hash.
+
+A new pull is unavailable while source is dirty or missing. Once publication age
+reaches the existing 23-hour renewal threshold, new pulls wait for the committed
+successor. This conservative readiness rule also applies after restart and after
+an invalid daily candidate with otherwise unchanged rows. Existing agents retain
+last good state under their separately signed freshness rules; no old G is
+relabeled as fresh. Reviewers must explicitly assess this due-boundary behavior.
+
+## Operator configuration
+
+`server configure <name>` accepts `--store-gate-ipv4`, `--store-gate-ipv6` and
+`--edge-gate-ipv4`. At least one address is required. The command and publisher
+read canonical comma-separated CIDRs from `KEEPIA_MESH_PREFIXES` and
+`KEEPIA_EDGE_PRIVATE_PREFIXES`; missing allocations authorize no addresses.
+Agents and their future status reports cannot assign these values.
+Edge addresses must additionally be private IPv4 addresses (RFC 1918), matching
+the publisher's validation. Public and shared CGNAT space is refused before any
+configuration, audit or revision change, including a combined store/edge update.
+
+A configured store is created in joining state and receives the lowest available
+four-port base in 20000..29996 before initial health. P, P+1 and P+2 route to
+7143, 7110 and 7024; P+3 is unused. Same-value retries preserve state. Active
+store routing and published edge identity changes are refused. The wider database
+format permits aligned bases through 65532; that does not widen publication's
+approved allocation range.
+
+An edge identity becomes immutable when a successful publication captures that
+edge's configured address. A durable per-edge marker is committed with the source,
+head and signed lists; it is not inferred from another server's earlier G.
+New edges can be corrected before their own first publication, including after a
+failed candidate. Same-value retries remain valid after publication.
+
+## Measured publication limit
+
+The bounded local preflight is reproducible with:
+
+```sh
+go test -run '^$' -bench '^BenchmarkPublicationMaximum$' -benchtime=1x -count=1 -timeout=180s ./internal/desiredstate
+```
+
+It creates its own disposable database, runtime-generated keys and certificates,
+20,000 mailboxes, 19,960 aliases and 59,880 targets. Seeding uses small transactions
+to respect PostgreSQL advisory-lock capacity and keeps each alias with its targets
+in the same transaction. It does not alter database settings or production limits.
+
+This is one stress topology near the row limits, not a claim that 64 edges are
+normal deployment size or the maximum possible server count. It measures
+configuration publication, not live message throughput. Each result reports how
+many edge objects were actually rendered and whether the transaction committed.
+
+Before optimization, one edge published in 1.24 seconds and 64 edges timed out.
+The cancellation fix stopped subsequent rendering at the deadline rather than
+continuing for 21.29 seconds. Parser and index improvements alone reached about 9.9 seconds, but a repeat
+still failed at 10.21 seconds after rendering all 64 edges. Bounded two-server
+validation then completed the same case in about 5.54 seconds locally. Two final
+repetitions completed in 6.20 and 7.13 seconds, each rendering all 64 edges and
+committing. The test process peak was 143,208,448 bytes (about 137 MiB). This is not
+native or concurrent-workload acceptance. CPU/memory/lock fairness under the
+prescribed workloads remains an open acceptance requirement.
+
+Every recipient still runs the complete shared `edgereplica.Encode`/`Validate`
+contract. No source, recipient, count, checksum, signature or provenance check is
+skipped. Improvements target repeated field reflection, parser allocations,
+map growth and the extra provenance decoder's redundant mailbox/user decoding.
+The field table contains only the finite code-defined schema; it never caches
+input data. Index capacities come from arrays whose record bounds were checked.
+
+The pinned Go 1.27 toolchain uses the standard streaming token API. Go 1.26 retains
+a compatible decoder selected by a build constraint; the module's minimum version
+and toolchain pins are unchanged. Both implementations are compared with a frozen
+pre-optimization decoder, including acceptance and decoded values. The corpus
+covers missing/duplicate/unknown fields, escaped and case-sensitive names, invalid
+UTF-8, nullable fields, trailing data and integer syntax/overflow. Existing full
+replica and publication tests continue to exercise semantic validation. Deliberate
+case folding, omitted presence/duplicate checks and other-generation DER acceptance
+must make their regression tests fail.
+
+Peak process RSS from this local test includes its fixture setup and is not a
+native cgroup measurement. Successful preflights do not close maximum publication,
+concurrent-reader/CLI fairness, two-architecture resource or independent review
+gates. The ten-second transaction deadline and memory limits remain unchanged.
+
+The native Compose harness now runs the same one/64-edge benchmark in separate
+control-budget containers through `scripts/publication-resource-test.sh`, using
+the verified Keepia image, its existing private database network and disposable
+databases. Each fixture has 256 MiB, two CPUs,128 PIDs, a read-only root and no
+key/material mounts. It reports publication CPU, process RSS and actual cgroup
+peak, refuses OOM events and requires every edge projection to complete. These
+checks passed on both native architectures in CI44353700798. With64edges,
+amd64 committed in6.406seconds using11.911CPU-seconds and131,174,400bytes
+cgroup peak; arm64 committed in5.247seconds using9.786CPU-seconds
+and127,037,440bytes. Both rendered all64objects without OOM or restart.
+A deliberately impossible one-byte measured-peak threshold made both native
+jobs fail the resource assertion in CI44356385188; reverting it restored the
+exact real implementation tree. The actual container limit stayed256MiB.
+These publication-only results do not establish concurrent reader/CLI/hash/export
+fairness or future HTTP admission behavior.
+
+The native harness also runs `BenchmarkPublicationOverlap/edges-64` in a fresh
+container with the same budget. It retains two actual encoded edge objects while
+publishing and running real hash/export work plus20competing operator changes.
+Each operator has its own Store/pool, as a CLI invocation does. It reports all20
+latencies and their empirical95th percentile, actual SQL-observed lock timing
+bounds, source-revision lag, CPU and whole-cgroup peak. These are function-level
+operations in one process: separate CLI runtime/startup overhead and future HTTP
+admission, socket buffers and response retirement are later integration work.
+Retained response sizes are measured, not assumed to equal their8MiB upper limit.
+Controlled native results on the combined final head are still required.
+
+## Acceptance still required
+
+The current recovery tests cover validation without recipients, inactive rows,
+joining configuration, SAN binding, other-generation DER substitution,
+unprepared CA changes, daily readiness/restart and stable source/hash behavior.
+Configuration regressions cover private/public/family/allocation boundaries,
+same-value retries, duplicate store addresses, role refusal, joining allocation
+and active-address immutability. Revision exhaustion tests cover ordinary writes,
+both PKI write APIs and bootstrap; logical-generation and each anchor's CRL exhaustion preserve
+the committed head, publication and all signed lists, including after restart.
+Schema acceptance now exercises every new table, constraint pairs and whole
+migration reversal. Writer coverage includes all20ordinary entry points,
+standalone PKI/bootstrap, rollback, lock ordering, publication races, backend
+death and notification reconnect. Store projection tests cover own-user isolation,
+empty/disabled/inactive users, forbidden roles, strict wire fields and the8MiB
+object boundary, canonical/unique mailbox addresses and their length boundaries.
+The actual registered server-configure CLI has flag/environment, allocation,
+no-op and refusal-state regression tests. Actual production mutations distinguish regressions from passing
+fixtures; the reports on PR139 preserve each negative and exact restoration.
+Final encoded gate-file bounds now have real signed near-limit write/read and
+publication-rollback tests. An all-role server also verifies deterministic,
+separate public TLS material and the256KiB TLS-object boundary.
+Concurrent resource/lock fairness, remaining contract reconciliation,
+two independent reviews and final exact-head CI remain
+open. Later parts retain HTTP admission, agent and complete mail-flow acceptance.
+See the issue's seven Done-when items for closure; this document is not approval.

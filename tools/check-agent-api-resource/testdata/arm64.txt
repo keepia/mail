@@ -1,0 +1,41 @@
+BenchmarkAgentAPIOverlap
+BenchmarkAgentAPIOverlap/edges-64
+    resource_test.go:144: native_api_phase=process-start current_bytes=3289088 peak_bytes=4354048 heap_alloc=244816 heap_inuse=917504 heap_sys=3833856 heap_idle=2916352 heap_released=2654208 next_gc=4194304 num_gc=3
+    resource_test.go:147: native_api_phase=fixture-seeded current_bytes=9895936 peak_bytes=14020608 heap_alloc=22568392 heap_inuse=23642112 heap_sys=24805376 heap_idle=1163264 heap_released=1097728 next_gc=35143834 num_gc=5
+    resource_test.go:163: native_api_phase=initial-publication current_bytes=105082880 peak_bytes=127946752 heap_alloc=26398808 heap_inuse=28033024 heap_sys=125435904 heap_idle=97402880 heap_released=24936448 next_gc=53066602 num_gc=120
+    resource_test.go:227: native_api_phase=slow-readers-held current_bytes=103206912 peak_bytes=127946752 heap_alloc=61771248 heap_inuse=62857216 heap_sys=125337600 heap_idle=62480384 heap_released=30531584 next_gc=92720570 num_gc=125
+    resource_test.go:228: slow_reader_fairness actual_manifest_busy_and_bootstrap_success elapsed=1.348484ms
+    resource_test.go:267: native_api_phase=publication-lock-observed current_bytes=105299968 peak_bytes=127946752 heap_alloc=62276416 heap_inuse=63414272 heap_sys=125337600 heap_idle=61923328 heap_released=30531584 next_gc=92720570 num_gc=125
+    resource_test.go:325: native_api_phase=operators-launched current_bytes=105299968 peak_bytes=127946752 heap_alloc=62303104 heap_inuse=63430656 heap_sys=125304832 heap_idle=61874176 heap_released=30531584 next_gc=92720570 num_gc=125
+    resource_test.go:354: native_api_phase=publication-finished current_bytes=122335232 peak_bytes=171180032 heap_alloc=74128848 heap_inuse=76234752 heap_sys=192086016 heap_idle=115851264 heap_released=81141760 next_gc=107050810 num_gc=249
+    resource_test.go:367: real hash elapsed=299.050748ms bytes=107 end_relative=301.913065ms
+    resource_test.go:367: real export elapsed=861.207629ms bytes=6700 end_relative=864.20651ms
+    resource_test.go:393: slow_reader_fairness actual_manifest_busy_and_bootstrap_success elapsed=1.406862ms
+    resource_test.go:406: native_api_phase=readers-retired current_bytes=116928512 peak_bytes=171180032 heap_alloc=74369912 heap_inuse=76406784 heap_sys=192380928 heap_idle=115974144 heap_released=81133568 next_gc=107050810 num_gc=249
+    resource_test.go:427: api_overlap edges=64 db_bytes=23606975 response_sizes=5534118,5534118 publication=4.987768132s lock_observed=4.986028787s operators=20 success=20 p95=5.06568011s max_db_backends=28 hash_observed=true export_hash_observed=true retired_lanes=0
+    resource_test.go:429: native_api cgroup_peak_bytes=171180032 memory_limit=268435456 go_memory_limit=134217728 pids_limit=128 oom=0
+    resource_test.go:437: native_control_complete workload=agent_api assigned_edges=64 operators=20 held_readers=2 retired_lanes=0 actual_cli=0
+BenchmarkAgentAPIOverlap/edges-64-2         	       1	5074733451 ns/op	   9760197 cgroup-cpu-us	      5066 operator-p95-ms
+BenchmarkPublicTLSOverlap
+BenchmarkPublicTLSOverlap/edges-64
+    resource_test.go:144: native_api_phase=process-start current_bytes=104022016 peak_bytes=171180032 heap_alloc=557840 heap_inuse=1957888 heap_sys=192446464 heap_idle=190488576 heap_released=94175232 next_gc=4194304 num_gc=251
+    resource_test.go:147: native_api_phase=fixture-seeded current_bytes=46297088 peak_bytes=171180032 heap_alloc=22822512 heap_inuse=23961600 heap_sys=192380928 heap_idle=168419328 heap_released=152002560 next_gc=35773082 num_gc=253
+    resource_test.go:163: native_api_phase=initial-publication current_bytes=94978048 peak_bytes=171180032 heap_alloc=39190288 heap_inuse=41238528 heap_sys=192413696 heap_idle=151175168 heap_released=103571456 next_gc=63848762 num_gc=376
+    resource_test.go:227: native_api_phase=slow-readers-held current_bytes=108584960 peak_bytes=171180032 heap_alloc=60793704 heap_inuse=63176704 heap_sys=192380928 heap_idle=129204224 heap_released=90505216 next_gc=117195882 num_gc=385
+    resource_test.go:228: slow_reader_fairness actual_manifest_busy_and_bootstrap_success elapsed=1.343219ms
+    resource_test.go:267: native_api_phase=publication-lock-observed current_bytes=110936064 peak_bytes=171180032 heap_alloc=61399824 heap_inuse=63758336 heap_sys=192380928 heap_idle=128622592 heap_released=90365952 next_gc=117195882 num_gc=385
+    resource_test.go:325: native_api_phase=operators-launched current_bytes=110936064 peak_bytes=171180032 heap_alloc=61420760 heap_inuse=63758336 heap_sys=192380928 heap_idle=128622592 heap_released=90365952 next_gc=117195882 num_gc=385
+    resource_test.go:354: native_api_phase=publication-finished current_bytes=139452416 peak_bytes=220831744 heap_alloc=74529728 heap_inuse=77930496 heap_sys=258834432 heap_idle=180903936 heap_released=142704640 next_gc=107836474 num_gc=523
+    resource_test.go:367: real hash elapsed=898.390845ms bytes=107 end_relative=903.402688ms
+    resource_test.go:367: real cli-export elapsed=1.177857095s bytes=6700 end_relative=1.180659674s
+    resource_test.go:367: real export elapsed=1.62841516s bytes=6700 end_relative=1.633297527s
+    resource_test.go:367: real cli-import elapsed=5.602674214s bytes=1 end_relative=5.605613974s
+    resource_test.go:367: real cli-hash elapsed=5.606317772s bytes=35 end_relative=5.60876822s
+    resource_test.go:393: slow_reader_fairness actual_manifest_busy_and_bootstrap_success elapsed=1.49496ms
+    resource_test.go:406: native_api_phase=readers-retired current_bytes=121057280 peak_bytes=220831744 heap_alloc=74754112 heap_inuse=78012416 heap_sys=259260416 heap_idle=181248000 heap_released=142589952 next_gc=107836474 num_gc=523
+    resource_test.go:422: public_tls_overlap actual_cli_hash_export_import=3 assigned_edges=64 mode=imported active=1 T=2
+    resource_test.go:427: api_overlap edges=64 db_bytes=23454223 response_sizes=5534118,5534118 publication=5.498629137s lock_observed=5.497249851s operators=20 success=20 p95=5.582771531s max_db_backends=35 hash_observed=true export_hash_observed=true retired_lanes=0
+    resource_test.go:429: native_api cgroup_peak_bytes=220831744 memory_limit=268435456 go_memory_limit=134217728 pids_limit=128 oom=0
+    resource_test.go:437: native_control_complete workload=public_tls assigned_edges=64 operators=20 held_readers=2 retired_lanes=0 actual_cli=3
+BenchmarkPublicTLSOverlap/edges-64-2        	       1	5608815565 ns/op	  10829217 cgroup-cpu-us	      5583 operator-p95-ms
+PASS

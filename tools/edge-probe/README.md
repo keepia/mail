@@ -1,0 +1,51 @@
+# Edge password reference vectors
+
+`testdata/sha-crypt-reference.c` is a test-only generator. It is never linked into
+Keepia or copied into an image. Checked-in JSON makes ordinary tests independent
+of a C compiler, Docker, libcrypt or a network connection.
+
+The generator calls the separately implemented **installed libxcrypt C core**,
+not the product's copied Go core. The private ABI was verified against the exact
+official source BEFORE the caller was compiled:
+
+- libxcrypt v4.4.38, commit `55ea777e8d567e5e86ffac917c28815ac54cc341`.
+- `lib/crypt-sha256.c:84`: source SHA256
+  `daba8a5fb5c1084fd417fe6c89ccbf1aa373859fff3158672f55ac9adc6886d3`.
+- `lib/crypt-sha512.c:85`: source SHA256
+  `e47cd8ecf4a2d7594352d1d04eba8c8b44e28f4421b14848df443a10159adfee`.
+- Installed Debian packages libcrypt1/libcrypt-dev `1:4.4.38-1` (amd64).
+- Static archive SHA256
+  `b8fbfcfac358fc0b319bd9998b078a12ca9931660aed9674723dd30562b72b6e`.
+
+The input is at most 1024 synthetic bytes, the output 384 bytes and the aligned
+scratch area 64 KiB. The source explicitly checks output/scratch lengths. This
+caller avoids the public crypt frontend's 512-byte buffer admission when deriving
+independent 1024-byte **algorithm** vectors; it does not change product admission.
+
+Reproduce locally with the matching installed archive and an owned output path:
+
+```sh
+cc -std=c11 -Wall -Wextra -Werror tools/edge-probe/testdata/sha-crypt-reference.c \
+  /usr/lib/x86_64-linux-gnu/libcrypt.a -o /tmp/edge-sha-reference
+/tmp/edge-sha-reference 5 1024 abcdefghijklmnop 500000 a
+/tmp/edge-sha-reference 5 1024 abcdefghijklmnop 500000 b
+```
+
+Arguments are family 5/6, length 1–1024, salt 0–16 bytes, rounds 0 (implicit 5000)
+or 1000–500000, and final byte a/b. All preceding bytes are synthetic `a`.
+The two commands must produce different hashes. Never substitute a different
+private ABI without rechecking that source and archive.
+
+`internal/password/testdata/sha-crypt-independent.json` contains 52 vectors:
+both families at 1/31/32/33/63/64/65/72/511/512/1024 bytes with empty and 16-byte
+salts at 1000 rounds, plus 1024 bytes with both salts and implicit 5000 / explicit
+500000 rounds. Every <=511-byte lower-round vector was compared to public crypt;
+every 1024-byte implicit/upper-round/salt combination also changed its last byte
+and produced a different independent hash. The Go tests verify correct and
+changed-final-byte inputs against every saved expected hash.
+
+`internal/password/testdata/dovecot-shacrypt.json` came directly from the pinned
+Dovecot 2.4.5 image's `doveadm pw -s SHA256-CRYPT/SHA512-CRYPT -r1000 -p` with 72
+synthetic `a` bytes, using the same network-none invocation as
+`scripts/edge-password-test.sh`. These independently reproduced both original
+upstream Go checker panics before the repair.

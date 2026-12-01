@@ -1,0 +1,67 @@
+--- a/src/lib/Makefile.am
++++ b/src/lib/Makefile.am
+@@ -70 +70 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/CaseFolding.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -72 +72 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/CompositionExclusions.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -74 +74 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/DerivedBidiClass.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -76 +76 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/DerivedCoreProperties.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -78 +78 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/DerivedJoiningType.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -80 +80 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/DerivedNormalizationProps.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -82 +82 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/emoji-data.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -84 +84 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/GraphemeBreakProperty.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -86 +86 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/GraphemeBreakTest.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -88 +88 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/NormalizationTest.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -90 +90 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/PropertyValueAliases.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -92 +92 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/PropList.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -94 +94 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/Scripts.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -96 +96 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/SpecialCasing.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -98 +98 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/UnicodeData.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -100 +100 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/WordBreakProperty.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -102 +102 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/IdnaMappingTable.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+@@ -104 +104 @@
+-	$(AM_V_at)test -f $@ || $(WGET) -nv -O $@ $(UCD_URL)/IdnaTestV2.txt
++	$(AM_V_at)test -f $@ || { echo "missing pinned Unicode input: $@" >&2; exit 1; }
+--- a/doc/Makefile.am
++++ b/doc/Makefile.am
+@@ -21,2 +21 @@
+-	$(AM_V_at)$(WGET) -nv -O- $(MAN_URL) | xz -d | $(am__untar) && \
+-		touch stamp-man || rm -f stamp-man
++	$(AM_V_at)echo "missing pinned manual stamp" >&2; exit 1
+--- a/build-aux/git-abi-version-gen
++++ b/build-aux/git-abi-version-gen
+@@ -39 +39 @@
+-mangle_version $VERSION
++echo '"2.4.ABIv5-keepia-foundation-v1"'

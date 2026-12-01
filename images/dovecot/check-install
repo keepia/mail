@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+base=/usr/share/doc/keepia-dovecot/build
+grep -qx 'abi=2.4.ABIv5-keepia-foundation-v1' "$base/identity.txt"
+grep -qx 'lifetime-capability=none' "$base/identity.txt"
+sha256sum -c "$base/native.sha256"
+(cd / && sha256sum -c "$base/json.sha256")
+test ! -e /etc/dovecot/dovecot.conf
+for f in /usr/sbin/dovecot /usr/bin/doveadm /usr/bin/doveconf; do test -x "$f"; done
+for f in auth config log anvil stats imap-login pop3-login imap pop3 lmtp indexer indexer-worker dict; do
+    test -x "/usr/libexec/dovecot/$f"
+done
+for f in lib10_quota_plugin.so lib11_imap_quota_plugin.so lib20_mail_compress_plugin.so lib10_mail_crypt_plugin.so libdcrypt_openssl.so libssl_iostream_openssl.so libdovecot-lua.so; do
+    test -f "/usr/lib/dovecot/$f"
+done
+while IFS= read -r f; do
+    magic=$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')
+    [ "$magic" = 7f454c46 ] || continue
+    out=$(ldd "$f")
+    case $out in *'not found'*) echo 'missing ELF dependency' >&2; exit 1 ;; esac
+done < "$base/native-files.txt"
+test -z "$(find /usr/lib/dovecot /usr/libexec/dovecot /usr/bin/doveadm /usr/bin/doveconf /usr/sbin/dovecot \( -type f -o -type d \) \( -perm /022 -o -perm /6000 \))"
+printf '%s\n' 'Dovecot foundation install verified; lifetime capability: none'

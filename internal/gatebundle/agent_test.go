@@ -1,0 +1,140 @@
+package gatebundle
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/keepia/mail/internal/pki/pkitest"
+)
+
+func agentDir(t *testing.T) string {
+	t.Helper()
+	p := t.TempDir()
+	if e := os.Chmod(p, 0700); e != nil {
+		t.Fatal(e)
+	}
+	return p
+}
+func TestAgentCounterFormula(t *testing.T) {
+	for _, c := range []struct {
+		file, reserved uint64
+		g              int64
+		want           uint64
+	}{{0, 0, 1, 1}, {8, 2, 3, 9}, {2, 8, 3, 9}, {2, 3, 11, 11}, {MaxGeneration - 1, 0, 1, MaxGeneration}, {0, 0, 9223372036854775807, 9223372036854775807}} {
+		n, e := NextGeneration(c.file, c.reserved, c.g)
+		if e != nil || n != c.want {
+			t.Fatalf("%+v: %d %v", c, n, e)
+		}
+	}
+	for _, c := range []struct {
+		file, reserved uint64
+		g              int64
+	}{{MaxGeneration, 0, 1}, {0, MaxGeneration, 1}, {0, 0, 0}, {0, 0, -1}} {
+		if _, e := NextGeneration(c.file, c.reserved, c.g); e == nil {
+			t.Fatalf("accepted %+v", c)
+		}
+	}
+}
+func TestAgentPublicationStages(t *testing.T) {
+	keys := pkitest.NewKeys(t, testNow)
+	a := controlBundle(t, keys)
+	b := controlBundle(t, keys)
+	for _, stage := range []string{"reserved", "marker-durable", "bundle-renamed", "generation-renamed", "marker-removed"} {
+		t.Run(stage, func(t *testing.T) {
+			p := agentDir(t)
+			var floor uint64
+			reserve := func(n uint64) error {
+				if n <= floor {
+					t.Fatal("reservation reused")
+				}
+				floor = n
+				return nil
+			}
+			if _, e := WriteWithFloor(p, a, 0, 3, reserve); e != nil {
+				t.Fatal(e)
+			}
+			sentinel := errors.New("interrupt")
+			afterWriteStep = func(at string) error {
+				if at == stage {
+					return sentinel
+				}
+				return nil
+			}
+			t.Cleanup(func() { afterWriteStep = nil })
+			if _, e := WriteWithFloor(p, b, floor, 4, reserve); !errors.Is(e, sentinel) {
+				t.Fatalf("stage not reached: %v", e)
+			}
+			afterWriteStep = nil
+			got, e := Read(p)
+			if e != nil {
+				t.Fatal(e)
+			}
+			if !got.Leaf().Equal(a.Leaf()) && !got.Leaf().Equal(b.Leaf()) {
+				t.Fatal("mixed bundle")
+			}
+			if floor != 4 {
+				t.Fatal("reservation was not before writes")
+			}
+			n, e := WriteWithFloor(p, b, floor, 4, reserve)
+			if e != nil || n != 5 {
+				t.Fatalf("restart: %d %v", n, e)
+			}
+			got, e = Read(p)
+			if e != nil || !got.Leaf().Equal(b.Leaf()) {
+				t.Fatal("wrong final bundle")
+			}
+			if pending, e := NeedsPublication(p); e != nil || pending {
+				t.Fatalf("pending after recovery: %v %v", pending, e)
+			}
+		})
+	}
+}
+func TestAgentCounterDamageAndReserveFailure(t *testing.T) {
+	b := controlBundle(t, pkitest.NewKeys(t, testNow))
+	for _, kind := range []string{"missing", "corrupt", "overflow", "reserve-failed", "initial-reservation"} {
+		t.Run(kind, func(t *testing.T) {
+			p := agentDir(t)
+			var floor uint64
+			if kind != "initial-reservation" {
+				if _, e := WriteWithFloor(p, b, 0, 2, func(n uint64) error { floor = n; return nil }); e != nil {
+					t.Fatal(e)
+				}
+			} else {
+				floor = 1
+			}
+			path := filepath.Join(p, GenerationFile)
+			switch kind {
+			case "missing":
+				if e := os.Remove(path); e != nil {
+					t.Fatal(e)
+				}
+			case "corrupt", "overflow":
+				raw := []byte("invalid\n")
+				if kind == "overflow" {
+					raw = []byte("9999999999999999999\n")
+				}
+				if e := os.Remove(path); e != nil {
+					t.Fatal(e)
+				}
+				if e := os.WriteFile(path, raw, 0444); e != nil {
+					t.Fatal(e)
+				}
+			}
+			before, _ := os.ReadFile(filepath.Join(p, BundleFile))
+			calls := 0
+			if _, e := WriteWithFloor(p, b, floor, 3, func(uint64) error { calls++; return errors.New("journal fsync failed") }); e == nil {
+				t.Fatal("unsafe publication accepted")
+			}
+			after, _ := os.ReadFile(filepath.Join(p, BundleFile))
+			if !bytes.Equal(before, after) {
+				t.Fatal("changed bundle on refusal")
+			}
+			if kind != "reserve-failed" && calls != 0 {
+				t.Fatal("reserved despite counter refusal")
+			}
+		})
+	}
+}

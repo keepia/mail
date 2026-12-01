@@ -1,0 +1,152 @@
+package store
+
+import (
+	"context"
+	"errors"
+	"net/netip"
+	"slices"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/keepia/mail/internal/store/db"
+)
+
+// DesiredConfig is operator-owned addressing. Prefixes must be the actual mesh
+// and edge-private allocations, never learned from agent reports.
+type DesiredConfig struct {
+	StoreIPv4, StoreIPv6, EdgeIPv4 netip.Addr
+	Mesh, EdgePrivate              []netip.Prefix
+}
+
+func inAllocation(a netip.Addr, family4 bool, ps []netip.Prefix) bool {
+	if !a.IsValid() {
+		return true
+	}
+	if a.Is4() != family4 || a.Is4In6() || a.Zone() != "" || !a.IsGlobalUnicast() || a.IsLoopback() {
+		return false
+	}
+	for _, p := range ps {
+		if p.IsValid() && p == p.Masked() && p.Contains(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// ConfigureServer allocates a joining store's route before any health report.
+// Active routing and already published edge identity are immutable here.
+func (s *Store) ConfigureServer(ctx context.Context, name string, c DesiredConfig) error {
+	if c.EdgeIPv4.IsValid() && !c.EdgeIPv4.IsPrivate() {
+		return ErrRefused
+	}
+	if !inAllocation(c.StoreIPv4, true, c.Mesh) || !inAllocation(c.StoreIPv6, false, c.Mesh) || !inAllocation(c.EdgeIPv4, true, c.EdgePrivate) {
+		return ErrRefused
+	}
+	if !c.StoreIPv4.IsValid() && !c.StoreIPv6.IsValid() && !c.EdgeIPv4.IsValid() {
+		return ErrRefused
+	}
+	return s.write(ctx, "server.configure", func(ctx context.Context, q *db.Queries) (audit, error) {
+		a := audit{object: name}
+		sv, err := q.LockServerForUpdate(ctx, name)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return a, notFound("server", name)
+		}
+		if err != nil {
+			return a, err
+		}
+		if sv.RemovedAt.Valid {
+			return a, ErrRefused
+		}
+		hasStore := c.StoreIPv4.IsValid() || c.StoreIPv6.IsValid()
+		if hasStore && !slices.Contains(sv.Roles, "store") || c.EdgeIPv4.IsValid() && !slices.Contains(sv.Roles, "edge") {
+			return a, ErrRefused
+		}
+		changed := false
+		if c.EdgeIPv4.IsValid() {
+			old, err := q.DesiredServerConfig(ctx, sv.ID)
+			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+				return a, err
+			}
+			if old.EdgeGateIpv4 == nil || *old.EdgeGateIpv4 != c.EdgeIPv4 {
+				if old.EdgeIdentityPublished {
+					return a, ErrRefused
+				}
+				if err := q.SetDesiredServerConfig(ctx, db.SetDesiredServerConfigParams{ServerID: sv.ID, EdgeGateIpv4: optionalAddr(c.EdgeIPv4)}); err != nil {
+					return a, err
+				}
+				changed = true
+			}
+		}
+		if hasStore {
+			conflict, err := q.ConflictingStoreAddress(ctx, db.ConflictingStoreAddressParams{ServerID: sv.ID, V4: optionalAddr(c.StoreIPv4), V6: optionalAddr(c.StoreIPv6)})
+			if err != nil {
+				return a, err
+			}
+			if conflict {
+				return a, ErrExists
+			}
+			rows, err := q.LockServerStores(ctx, sv.ID)
+			if err != nil {
+				return a, err
+			}
+			if len(rows) > 1 {
+				return a, ErrRefused
+			}
+			gateName := name + ".store.keepia.internal"
+			if len(rows) == 0 {
+				port, err := q.AllocateEgressPort(ctx)
+				if err != nil {
+					return a, err
+				}
+				if port < 20000 || port > 29996 {
+					return a, ErrRefused
+				}
+				_, err = q.InsertStore(ctx, db.InsertStoreParams{ServerName: name, GateName: gateName, GateIpv4: optionalAddr(c.StoreIPv4), GateIpv6: optionalAddr(c.StoreIPv6), EgressPort: &port})
+				if err != nil {
+					return a, err
+				}
+				changed = true
+			} else {
+				r := rows[0]
+				if r.GateName != gateName {
+					return a, ErrRefused
+				}
+				if addrEqual(r.GateIpv4, c.StoreIPv4) && addrEqual(r.GateIpv6, c.StoreIPv6) && r.EgressPort != nil {
+					return a, nilIfChanged(changed)
+				}
+				if r.State == StoreActive {
+					return a, ErrRefused
+				}
+				port := r.EgressPort
+				if port == nil {
+					v, e := q.AllocateEgressPort(ctx)
+					if e != nil {
+						return a, e
+					}
+					port = &v
+				}
+				if *port < 20000 || *port > 29996 || *port%4 != 0 {
+					return a, ErrRefused
+				}
+				_, err = q.SetStoreRouting(ctx, db.SetStoreRoutingParams{GateName: gateName, GateIpv4: optionalAddr(c.StoreIPv4), GateIpv6: optionalAddr(c.StoreIPv6), EgressPort: port})
+				if err != nil {
+					return a, err
+				}
+				changed = true
+			}
+		}
+		return a, nilIfChanged(changed)
+	})
+}
+func addrEqual(a *netip.Addr, b netip.Addr) bool {
+	return a == nil && !b.IsValid() || a != nil && *a == b
+}
+
+var errNoChange = errors.New("no source change")
+
+func nilIfChanged(changed bool) error {
+	if changed {
+		return nil
+	}
+	return errNoChange
+}
