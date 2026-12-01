@@ -41,7 +41,12 @@ class Lab:
         for root in (self.scratch, ROOT):
             for directory, dirs, files in os.walk(root):
                 dirs[:] = [d for d in dirs if d not in ("go-build", "__pycache__")]
-                size += sum((Path(directory) / f).stat().st_size for f in files)
+                for name in files:
+                    try:
+                        size += (Path(directory) / name).stat().st_size
+                    except FileNotFoundError:
+                        # Removed between listing and stat (Valkey AOF rewrite).
+                        continue
         ledger = self.scratch / "messages.jsonl"
         if ledger.exists():
             size += sum(json.loads(row)["copy_allowance"] for row in ledger.read_text().splitlines())
