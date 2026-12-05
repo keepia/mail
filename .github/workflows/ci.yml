@@ -362,6 +362,13 @@ jobs:
       # image until #158 and receives no KEEPIA_DOVECOT_IMAGE override here.
       - id: dovecot
         run: BAKE_METADATA=$(cat "$RUNNER_TEMP/images/image-dovecot-${{ matrix.arch }}/metadata.json") GOENV=off GOFLAGS=-mod=readonly GOWORK=off go run ./tools/check-image-pins -verify-built
+      # Real Postfix against the edge service built from this checkout
+      # (keepia/mail#33): postmap and unauthenticated RCPT and relay checks.
+      - name: Native Postfix recipient and relay checks (edge service)
+        env:
+          KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
+          KEEPIA_POSTFIX_TEST_IMAGE: ${{ steps.postfix.outputs.image }}
+        run: sh scripts/edge-postfix-test.sh
       - name: Compose template (tests 6, 8-14)
         env:
           KEEPIA_IMAGE: ${{ steps.keepia.outputs.image }}

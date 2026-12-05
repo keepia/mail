@@ -49,3 +49,20 @@ Dovecot 2.4.5 image's `doveadm pw -s SHA256-CRYPT/SHA512-CRYPT -r1000 -p` with 7
 synthetic `a` bytes, using the same network-none invocation as
 `scripts/edge-password-test.sh`. These independently reproduced both original
 upstream Go checker panics before the repair.
+
+## Edge service fixtures (keepia/mail#33)
+
+The Go command is a **test-only** helper, built with `CGO_ENABLED=0 go build
+-o <owned-output> ./tools/edge-probe` and mounted into verified images by
+`tools/edge-postfix-probe`. It is never shipped in an image and never stands in
+for the agent's authenticated replica delivery. All records are synthetic.
+
+- `-mode init-ipc -dir <volume> -dir-mode 0770|0700` gives a fresh volume the
+  caller's group and the socket parent's mode, never world access.
+- `-mode init-local -dir <volume> -generation N [-partial-route] [-stale]`
+  writes `identity.json` and a signed `replica.json` (both 0400) with a locally
+  created store-client anchor. `-partial-route` adds an alias with an
+  unroutable target; `-stale` backdates the material past its store deadline.
+- `-mode health|status -phase waiting|ready|expired -generation N` waits,
+  bounded to 20 s, for that state on the loopback health endpoint or the
+  status socket inside the edge container.
