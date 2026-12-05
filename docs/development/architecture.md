@@ -1544,12 +1544,14 @@ control 896 MiB, edge 896 MiB, store 512 MiB, filter 3840 MiB, groupware
   #4 F6). 0.2.0 has no bans (0.3.0) and no auth cache, so every
   password login costs one Argon2id, wrong passwords included. Measured
   (#34, [Edge service](edge-service.md), "Throughput tuning"): with two
-  workers in keepia-edge's 2-CPU, 384 MiB budget about 18 logins per
-  second on arm64 (amd64 from CI), without Dovecot and Postfix competing
-  for the CPUs. A wrong-password flood fills the two workers and the queue
-  of eight; other users' logins then wait up to 5 s or fail temporarily
-  until it stops (bans come with 0.3.0), while maps, the LMTP lookup and
-  health stay answered.
+  workers in keepia-edge's 2-CPU, 384 MiB budget 13.85 logins per second
+  on GitHub's amd64 runner and 11.42 on its arm64 runner (17–18 on a
+  faster arm64 host), without Dovecot and Postfix competing for the CPUs.
+  A wrong-password flood fills the two workers and the queue of eight;
+  other users' logins then wait up to 5 s or fail temporarily until it
+  stops (bans come with 0.3.0). Maps, health and, because edge Dovecot
+  runs 16 auth workers against the edge's admission of 10, the LMTP
+  lookup stay answered.
 
 ## 10. Data model sketch
 

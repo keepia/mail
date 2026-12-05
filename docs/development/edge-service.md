@@ -147,11 +147,12 @@ payload or exception text:
 `/var/lib/keepia/edge-dovecot/keepia.conf` (keepia/mail#2) before every
 other setting and sets afterwards, in global scope, `auth_cache_size = 0`
 (a routing change takes effect at the next login),
-`ssl_client_require_valid_cert = yes` and an auth-worker
-`process_limit = 8`, so a `keepia.conf` with weaker global values does not
-change them. Filter-scoped settings and extra passdbs in `keepia.conf` are
-kept out by keepia/mail#2's typed writer, not by this include order.
-`auth_failure_delay` keeps Dovecot's default of 2 s.
+`ssl_client_require_valid_cert = yes`, `auth_failure_delay = 2 secs`
+(brute-force pacing) and an auth-worker `process_limit = 16` (below), so a
+`keepia.conf` with weaker global values does not change them.
+`TestDovecotConfiguration` checks this against a weaker `keepia.conf`.
+Filter-scoped settings and extra passdbs in `keepia.conf` are kept out by
+keepia/mail#2's typed writer, not by this include order.
 
 The protocol name is the caller's claim: any process that can open the
 auth socket can ask as `imap`. The boundary is the socket's group 2526,
@@ -202,6 +203,32 @@ status need no worker and stay answered during a login flood. A
 distributed wrong-password flood fills the queue and makes other users'
 logins temporary while it lasts; bans come with 0.3.0.
 
+Dovecot runs the Lua passdb in auth workers (`passdb_use_worker` defaults
+to yes), one keepia-edge request at a time each, and password
+verifications and LMTP lookups share them in one queue. Their
+`process_limit` is therefore 16: above the edge's admission of 10 (2
+workers + 8 queued), so a flood reaches the edge, which refuses the
+excess at once, and about 6 workers keep cycling through those refusals
+and LMTP lookups instead of waiting behind verifications; below the 32
+requests in handlers. With 8, the edge saw at most 8 requests,
+`queue_full` never fired, and LMTP lookups queued inside Dovecot behind
+verifications (keepia/mail#46, finding B1). `TestDovecotLoginFlood` runs
+the production `dovecot.conf` against a stand-in for the edge that holds
+10 verifications: of 20 concurrent logins the other 10 get an immediate
+temporary failure and an LMTP lookup is answered while the 10 are still
+held. With all 16 workers started, edge Dovecot peaked at 88 MiB of its
+256 MiB limit.
+
+Timing and enumeration: unknown, disabled and alias logins are refused
+without a verification, a wrong password for a mailbox costs one Argon2id
+(about 0.1–0.3 s at the edge), both behind Dovecot's fixed 2 s failure
+delay; under a flood an existing user gets a temporary failure where an
+unknown one is refused. This leaks little next to the MX's RCPT answers,
+so there is no dummy verification. Password memory hygiene is best
+effort: the decoded password, the request body and the encoded answer are
+cleared, but the base64 string in the decoded request and net/http's read
+buffers keep copies until the garbage collector reuses them.
+
 ### Throughput tuning
 
 `scripts/edge-throughput-test.sh` measures `TestEdgeThroughput`: the
@@ -220,8 +247,8 @@ Selection rule: the highest arm64 logins/s whose peak (cgroup
 event, every login `ok`, no `queue_full`, and maps, LMTP and health each
 answered within 1 s during the saturation.
 
-Native arm64 (Apple silicon host, Linux container), after the admission
-fix above; ranges over the runs:
+Native arm64 (Apple silicon host, Linux container, nproc 10), after the
+admission fix above; ranges over the runs:
 
 | Variant | Runs | Logins/s | CPU per login | Login p50 | Map / LMTP max | Peak MiB | Result |
 |---|---|---|---|---|---|---|---|
@@ -233,28 +260,43 @@ fix above; ranges over the runs:
 | **2 workers, gc, 256** | 3 | **17.36–18.02** | 110–114 ms | 0.55–0.57 s | 76 / 75 ms | 300–305 | **pass, chosen** |
 | 2 workers, gc, 320 | 5 | 17.38–18.11 | 109–114 ms | 0.54–0.56 s | 69 / 71 ms | 342–347 | 3 of 5 above 90 % |
 
+GitHub's runners (nproc 4; CI run 47558544915, one run each):
+
+| Variant | amd64 logins/s | amd64 peak MiB | arm64 logins/s | arm64 peak MiB | Result |
+|---|---|---|---|---|---|
+| 1 worker, os, 256 | 5.35 | 147 | 4.44 | 137 | pass |
+| 1 worker, gc, 256 | 8.77 | 209 | 6.62 | 207 | pass |
+| 2 workers, os, 256 | 8.58 | 157 | 8.16 | 157 | pass |
+| **2 workers, gc, 256** | **13.85** | 294 (77 %) | **11.42** | 287 (75 %) | **pass, chosen** |
+| 2 workers, gc, 320 | 14.30 | 347 | 11.51 | 350 | above 90 % |
+
 Health stayed below 25 ms in every run. The choice is two workers, the
 `gc` strategy and a 256 MiB Go memory limit (`cryptoWorkers`,
-`memoryLimit` in `internal/edge/admission.go`): about 18 logins/s, 2.2
-times one worker with `FreeOSMemory`, at 78–80 % of the container
-limit. `FreeOSMemory` costs about 25 ms of CPU per login (a forced
-collection and returning the pages) for a lower peak the budget does
-not need; 320 MiB gains nothing and leaves no margin. A second worker
-raises the map and LMTP maximum from about 10 ms to about 75 ms, because
-both CPUs are busy with Argon2id.
+`memoryLimit` in `internal/edge/admission.go`), on both architectures the
+fastest variant within the rule: 11–14 logins/s on GitHub's runners and
+17–18 on the local arm64 host, 2.2–2.6 times one worker with
+`FreeOSMemory`, at 75–80 % of the container limit. `FreeOSMemory` costs
+25–90 ms of CPU per login (a forced collection and returning the pages)
+for a lower peak the budget does not need; 320 MiB gains little and
+crosses 90 %. A second worker raises the map and LMTP maximum from about
+10 ms to 60–90 ms, because both CPUs are busy with Argon2id. The service
+sets the 256 MiB limit itself when `GOMEMLIMIT` is unset and keeps an
+explicit value, `off` included.
 
 The script runs these variants on every CI run in the `compose` job,
-natively on amd64 and arm64, and fails if the chosen variant fails; the
-others are reported. Only CI shows the amd64 figures (Argon2id is
-predicted to be 2–3 times faster there, so more logins/s and the same
-memory), and the GitHub arm64 runner's own figures. Not measured here:
-Dovecot and Postfix competing for the same two vCPUs and the full
-workload with reloads and slow clients (part 3).
+natively on amd64 and arm64; the chosen variant must pass, with the
+384 MiB limit and a nonzero peak read from the cgroup, and the others are
+reported. `memory.peak` includes building the replica fixture, so it is
+an upper bound. Not measured here: Dovecot and Postfix competing for the
+same two vCPUs and the full workload with replica reloads and slow
+clients; part 3 checks the `gc` strategy under reloads, with `os` as the
+fallback.
 
 A wrong-password flood costs the same Argon2id as valid logins: it fills
 the two workers and the queue of eight, so other users' logins wait up
 to 5 s or are refused at once as temporary while it lasts; maps, the
-LMTP lookup and health stay answered.
+LMTP lookup and health stay answered, and Dovecot's auth workers stay
+free for LMTP lookups (above).
 
 ## Postfix socketmaps
 
@@ -406,7 +448,9 @@ temporary and logged by class only) and against the real service
 and 1024-byte passwords, the LMTP credential, five concurrent logins from
 one source, stale and fresh generations and the status counters;
 `TestDovecotConfiguration`: the production `dovecot.conf` and the include
-hardening; `TestDovecotIdleCloseOrder`). With `KEEPIA_EDGE_SOAK=<rounds>`
+hardening; `TestDovecotIdleCloseOrder`; `TestDovecotLoginFlood`: the
+production `dovecot.conf` under a login flood, and edge Dovecot's memory).
+With `KEEPIA_EDGE_SOAK=<rounds>`
 (default 5, `0` skips it) it also runs `TestDovecotSoak`: per round and
 protocol one valid login and five refusals in a row, each operation from its own
 `rip` (otherwise Dovecot's auth penalty hides the timing), where any
