@@ -42,7 +42,10 @@ for variant in $variants; do
   state=$(docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}}' "$name")
   docker rm -f "$name" >/dev/null
   line=$(grep -o 'edge_throughput .*' "$tmp/result.log" || true)
-  if [ "$rc" = 0 ] && [ "$state" = 'false 0' ] && [ -n "$line" ] && grep -q '^--- PASS: TestEdgeThroughput ' "$tmp/result.log"; then
+  # The memory gate ran only if the test read the container's cgroup: the
+  # 384 MiB limit and a nonzero peak must be in the line.
+  if [ "$rc" = 0 ] && [ "$state" = 'false 0' ] && [ -n "$line" ] && grep -q '^--- PASS: TestEdgeThroughput ' "$tmp/result.log" &&
+    [[ $line =~ \ limit_mib=384\.0\  ]] && [[ $line =~ \ peak_mib=[1-9][0-9]*\.[0-9]\  ]]; then
     echo "PASS $variant $line"
   else
     echo "FAIL $variant exit=$rc oom/restarts=[$state] ${line:-no result line}"
