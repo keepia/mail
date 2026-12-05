@@ -306,7 +306,9 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
-    timeout-minutes: 30
+    # About 21 minutes with the edge tests of keepia/mail#34 (CI run
+    # 47558544915: 20.5 on amd64, 21.2 on arm64; 9 before them).
+    timeout-minutes: 40
     # The template's variables for the run (.env.example). Placeholders:
     # the edge addresses are RFC 5737 and RFC 3849 documentation
     # addresses, put on the runner's loopback by compose-test.sh; the
