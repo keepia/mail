@@ -1,6 +1,8 @@
-# Synthetic edge-postfix-probe fixture only (keepia/mail#33). No DATA is
-# sent and no production role is configured: production map wiring is
-# keepia/mail#5. Every listener stays inside a network-none container.
+# Synthetic edge-postfix-probe fixture only (keepia/mail#33, #34). No DATA
+# is sent and no production role is configured: production map and SASL
+# wiring is keepia/mail#5. Every listener stays inside a network-none
+# container. Outbound delivery does not exist yet, so relay_transport defers
+# (retry:), and smtpd answers an authenticated external recipient with 450.
 compatibility_level = 3.6
 myhostname = edge-fixture.invalid
 myorigin = edge-fixture.invalid
@@ -23,7 +25,11 @@ smtpd_sender_login_maps = socketmap:unix:/run/keepia-edge-maps/maps.sock:sender_
 smtpd_delay_reject = no
 smtpd_relay_restrictions = reject_unauth_destination
 smtpd_recipient_restrictions = reject_unlisted_recipient
+# SASL only on the submission-style port 2527 (master.cf).
 smtpd_sasl_auth_enable = no
+smtpd_sasl_type = dovecot
+smtpd_sasl_path = /run/keepia-sasl/auth
+smtpd_sasl_security_options = noanonymous
 smtpd_tls_security_level = none
 strict_rfc821_envelopes = yes
 disable_vrfy_command = yes

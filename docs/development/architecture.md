@@ -516,9 +516,10 @@ image has it (review 1, measured).
 The bounded version1 replica and read-only lookup primitives are specified in
 [Edge contracts](edge-contracts.md) (#99 part1). The service is
 `keepia-mail edge` ([Edge service](edge-service.md), keepia/mail#4): its core,
-socketmaps and status socket are part 1 (keepia/mail#33); Dovecot
-authentication, the Compose role, real agent publication (keepia/mail#2) and
-production Postfix wiring (keepia/mail#5) remain separate acceptance work.
+socketmaps and status socket are part 1 (keepia/mail#33), Dovecot
+authentication over the Lua passdb part 2 (keepia/mail#34); the Compose role
+(keepia/mail#35), real agent publication (keepia/mail#2) and production
+Postfix wiring (keepia/mail#5) remain separate acceptance work.
 
 ## 4. Authentication: who verifies passwords
 
@@ -1541,10 +1542,16 @@ control 896 MiB, edge 896 MiB, store 512 MiB, filter 3840 MiB, groupware
   password), and decrypt on the store (about 15–20 MB/s per session for
   decrypt, lz4 and IMAP together, measured on one host, not a benchmark,
   #4 F6). 0.2.0 has no bans (0.3.0) and no auth cache, so every
-  password login costs one Argon2id, wrong passwords included. #99's plan
-  must state two things: how many logins per second the 2-vCPU minimum
-  handles under its concurrency bound, and what a flood of wrong passwords
-  does to other users' logins.
+  password login costs one Argon2id, wrong passwords included. Measured
+  (#34, [Edge service](edge-service.md), "Throughput tuning"): with two
+  workers in keepia-edge's 2-CPU, 384 MiB budget 13.85 logins per second
+  on GitHub's amd64 runner and 11.42 on its arm64 runner (17–18 on a
+  faster arm64 host), without Dovecot and Postfix competing for the CPUs.
+  A wrong-password flood fills the two workers and the queue of eight;
+  other users' logins then wait up to 5 s or fail temporarily until it
+  stops (bans come with 0.3.0). Maps, health and, because edge Dovecot
+  runs 16 auth workers against the edge's admission of 10, the LMTP
+  lookup stay answered.
 
 ## 10. Data model sketch
 

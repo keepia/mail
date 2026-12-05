@@ -2,10 +2,17 @@ package edge
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -105,7 +112,7 @@ func newFixture(t *testing.T) *edgeFixture {
 		t.Fatal(err)
 	}
 	t.Cleanup(l.Close)
-	s := newService(c)
+	s := newService(c, id.EdgeGateIP)
 	s.loader.Store(l)
 	s.identity.Store(int32(identityPinned))
 	f := &edgeFixture{s: s, l: l, id: id, p: p, anchor: a, clock: c}
@@ -144,6 +151,73 @@ func shortDir(t *testing.T) string {
 	})
 	return p
 }
+
+// authClient serves the auth socket of s on a private socket with the
+// production modes (only the numeric group is the test process's) and
+// returns an HTTP client dialing it.
+func authClient(t *testing.T, s *service) (*http.Client, string) {
+	t.Helper()
+	dir := shortDir(t)
+	if err := os.Chmod(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "auth.sock")
+	policy := authPolicy
+	policy.gid = os.Getegid()
+	l, err := privateListener(path, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := s.authServer()
+	done := make(chan error, 1)
+	go func() { done <- server.Serve(s.authListener(l)) }()
+	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", path)
+	}}
+	t.Cleanup(func() {
+		transport.CloseIdleConnections()
+		_ = server.Close()
+		if err := receive(t, done); !errors.Is(err, http.ErrServerClosed) {
+			t.Error(err)
+		}
+	})
+	return &http.Client{Transport: transport, Timeout: testwait.Limit(t)}, path
+}
+
+func requestBody(user, protocol, pw string) string {
+	r := map[string]any{"version": 1, "user": user, "protocol": protocol}
+	if protocol != "lmtp" {
+		r["password_b64"] = base64.StdEncoding.EncodeToString([]byte(pw))
+	}
+	b, _ := json.Marshal(r)
+	return string(b)
+}
+
+func queryAuth(t *testing.T, c *http.Client, path, body string) (int, authResponse, []byte) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Limit(t))
+	defer cancel()
+	r, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+authAuthority+path, strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.Header.Set("Content-Type", "application/json")
+	response, err := c.Do(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = response.Body.Close() }()
+	b, err := io.ReadAll(io.LimitReader(response.Body, maxAuthResponse+1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out authResponse
+	if response.StatusCode == 200 && json.Unmarshal(b, &out) != nil {
+		t.Fatalf("bad response %q", b)
+	}
+	return response.StatusCode, out, b
+}
+
 func receive[T any](t *testing.T, c <-chan T) T {
 	t.Helper()
 	select {

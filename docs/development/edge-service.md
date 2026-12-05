@@ -3,17 +3,18 @@
 `keepia-mail edge` is the local lookup service of the edge role
 ([architecture](architecture.md) section 3). It reads the
 [validated replica](edge-contracts.md) that the agent writes and serves
-Postfix socketmaps, a loopback health endpoint and the agent's status
-socket, each over a private socket. It opens no database, has no network
+Dovecot authentication, Postfix socketmaps and the agent's status socket,
+each over a private socket, and a loopback health endpoint. It opens no database, has no network
 listener beyond loopback, contacts no agent or control endpoint and writes
 no credentials. Without a pinned identity and a valid, fresh replica every
 answer is a temporary failure.
 
-This page covers part 1 of keepia/mail#4 (keepia/mail#33): the core, the
-maps and the status socket. Dovecot authentication over the Lua passdb is
-part 2 (keepia/mail#34); the Compose service, its volumes and groups are
-part 3 (keepia/mail#35). The agent's replica writer and status reader are
-keepia/mail#2; production Postfix map wiring is keepia/mail#5.
+This page covers parts 1 and 2 of keepia/mail#4: the core, the maps and
+the status socket (keepia/mail#33), and Dovecot authentication over the
+Lua passdb (keepia/mail#34). The Compose service, its volumes and groups
+are part 3 (keepia/mail#35). The agent's replica writer and status reader
+are keepia/mail#2; production Postfix map and SASL wiring is
+keepia/mail#5.
 
 ## Startup and private paths
 
@@ -22,20 +23,24 @@ keepia/mail#2; production Postfix map wiring is keepia/mail#5.
 | `--replica-dir` | `/var/lib/keepia-edge`: agent RW, edge RO; owner 65532, mode 0700 |
 | `--identity-file` | `/var/lib/keepia-edge/identity.json`: exactly `<replica-dir>/identity.json`; owner 65532, mode 0400 |
 | `--edge-gate-ip` | required: canonical IPv4 literal of this edge's private gate |
+| `--auth-socket` | `/run/keepia-edge-auth/auth.sock`: edge RW, edge Dovecot RO |
 | `--map-socket` | `/run/keepia-edge-maps/maps.sock`: edge RW, Postfix RO |
 | `--status-socket` | `/run/keepia-edge-status/status.sock`: edge RW, agent RO |
 | `--health-listen` | `127.0.0.1:8083`: a numeric loopback address only |
 
-The replica directory and the two socket directories are absolute, clean,
+The replica directory and the three socket directories are absolute, clean,
 distinct and do not contain each other; the socket basenames are fixed.
 A configuration outside these rules is refused before anything is bound.
 
 | Socket | Parent | Socket mode | Group |
 |---|---|---|---|
+| auth | owner 65532, group 2526, mode 0750 | 0660 | 2526 (edge Dovecot's supplementary group) |
 | maps | owner 65532, group 2525, mode 0750 | 0660 | 2525 (Postfix's supplementary group) |
 | status | owner 65532, mode 0700 | 0600 | unchanged (owner only) |
 
-The service runs with the supplementary group 2525. Binding walks the
+The service runs with the supplementary groups 2525 and 2526. Group 2526
+is dedicated to the auth socket, so edge Dovecot shares no group with
+Postfix and Postfix cannot reach the auth socket. Binding walks the
 parent without following symlinks, checks owner, group and mode on the
 directory descriptor, takes a lock on it and binds relative to that
 descriptor. A second edge process, a live listener, a regular file, a
@@ -66,6 +71,232 @@ JSON with `Generation`, `Loaded`, `StoreReady` and `ReloadError`; HTTP 200
 needs a loaded replica and a ready store, everything else is 503. A
 refused later candidate keeps the applied replica and health stays as it
 was; the status socket reports the refusal.
+
+## Dovecot authentication
+
+Edge Dovecot's only passdb is `deploy/edge/dovecot/keepia.lua`. It asks
+the service over the auth socket (HTTP/1.1, a fixed authority, no
+network) and turns the answer into a passdb result. Without the service,
+its identity or a valid replica, every login and lookup is a temporary
+failure in Dovecot (IMAP `NO [UNAVAILABLE]`, LMTP RCPT `451 4.3.0`, SASL
+`FAIL` with `code=temp_fail`), never a refusal; there is no password-free
+fallback. Postfix 3.10's Dovecot SASL client does not map
+`code=temp_fail`: an SMTP client gets `535 5.7.8` without a reason, as for
+a wrong password (measured, `tools/edge-postfix-probe`). No mail is
+accepted or refused by it; a mail client may ask for the password again.
+
+### Auth HTTP v1
+
+The authority is exactly `keepia-edge.invalid`; the service never resolves
+or forwards it. Only `POST` to exactly `/v1/auth` or `/v1/lookup`, in
+origin form or Dovecot's absolute form `http://keepia-edge.invalid/...`,
+with `Content-Type: application/json` and an explicit `Content-Length`.
+No query, fragment, userinfo, encoded path, other host or method, upgrade
+or transfer encoding. The body is a closed JSON object of at most 4096
+bytes; unknown, duplicate, missing or null members, wrong types and
+trailing data are refused with 400.
+
+```json
+{"version":1,"user":"one@example.test","protocol":"imap","password_b64":"cMOkc3M="}
+```
+
+`/v1/auth` takes `imap`, `pop3` or `smtp` and `password_b64`: canonical
+padded base64 of 1–1024 bytes without NUL, compared byte for byte (no
+truncation, no Unicode normalization; imported passwords keep the
+1024-byte login bound, not the 12-character minimum for new ones).
+`/v1/lookup` takes exactly `version`, `user` and `"protocol":"lmtp"`, with
+no password member; it cannot authenticate IMAP, POP3 or SMTP.
+
+Every 200 answer has exactly `version` (1), `verdict` (`ok`,
+`auth_failed` or `tempfail`), `user` (canonical on `ok`, else empty) and
+`generation` (a decimal uint64 string, `"0"` before the first load). An
+`ok` for `imap`, `pop3` or `lmtp` has one `proxy` object; `smtp` never has
+one, and a failure never has one:
+
+```json
+{"host":"store-one","hostip":"172.30.1.2","port":20000,"master":"keepia-master","pass":"<43 characters of base64url>"}
+```
+
+| Rule | Where it holds |
+|---|---|
+| Only canonical mailboxes log in: alias domains, explicit aliases and catch-all names never do; protocol flags, the mailbox state and the domain state apply | the replica's `BeginAuth`/`FinishAuth` ([edge contracts](edge-contracts.md)) |
+| The LMTP lookup routes canonical recipients, also disabled ones and inactive domains (mail already accepted); unknown and alias recipients stay temporary (4xx, never 5xx; R-EDGE-UNKNOWN-4XX) | `LookupLMTP` |
+| A found route is complete and valid (R-ROUTE-COMPLETE, R-ROUTE-VALID): a lowercase DNS host, `hostip` equal to `--edge-gate-ip`, port `20000 + 4k + offset` (imap 0, pop3 1, lmtp 2) up to 29996 + offset, master `keepia-master`, a 32-byte base64url credential; otherwise `tempfail` | the service (`validRoute`) and the Lua adapter, independently |
+| SMTP never carries a route or master credential (R-PROXY-FIELDS-SCOPE) | the service and the Lua adapter |
+| Past the store deadline every login and lookup is `tempfail`, also during a slow verification (`FinishAuth` checks again) | the replica |
+
+The Lua adapter accepts only this contract and maps the proxy object to
+`proxy=y`, `ssl=yes`, `host`, `hostip`, `port`, `master` and `pass`. Only
+the LMTP lookup adds `password={PLAIN}<master credential>`, the nonempty
+credential a Dovecot passdb lookup requires; `nopassword` is never sent.
+`auth_failed` refuses (exit 77, `535 5.7.8`); `auth_failed` to a lookup,
+`tempfail`, any non-200 answer, a transport error, a contract violation or
+a Lua error is a temporary failure. Dovecot logs each one as
+`keepia: temporarily unavailable (<class>)`, with no user, password,
+payload or exception text:
+
+| Class | Meaning |
+|---|---|
+| `request` | local input guard (user length, protocol, payload size) |
+| `http<status>` | a non-200 answer, or a Dovecot client error 9000–9009 (9005 connection lost, 9007 bad response, 9008 timed out) |
+| `schema` | an answer outside the contract, decoder errors included |
+| `verdict` | `tempfail`, or `auth_failed` to an LMTP lookup |
+| `exception` | any other Lua error |
+
+`deploy/edge/dovecot/dovecot.conf` includes the agent-written
+`/var/lib/keepia/edge-dovecot/keepia.conf` (keepia/mail#2) before every
+other setting and sets afterwards, in global scope, `auth_cache_size = 0`
+(a routing change takes effect at the next login),
+`ssl_client_require_valid_cert = yes`, `auth_failure_delay = 2 secs`
+(brute-force pacing) and an auth-worker `process_limit = 16` (below), so a
+`keepia.conf` with weaker global values does not change them.
+`TestDovecotConfiguration` checks this against a weaker `keepia.conf`.
+Filter-scoped settings and extra passdbs in `keepia.conf` are kept out by
+keepia/mail#2's typed writer, not by this include order.
+
+The protocol name is the caller's claim: any process that can open the
+auth socket can ask as `imap`. The boundary is the socket's group 2526,
+given only to edge Dovecot, and the store-client key, mounted only into
+edge Dovecot.
+
+### Idle connections: the client closes first
+
+The Lua client keeps at most one connection per auth worker, sends every
+request once (`request_max_attempts=1`, no retry) and closes an idle
+connection after 1 s (`max_idle_time`). The service's idle timeout is
+10 s, so it never closes a connection the client may be writing to. With
+2 s, equal to `auth_failure_delay`, the request after a refusal sometimes
+met the service's close, Dovecot reported 9005 and a wrong password came
+back as a temporary failure in about 0.3 % of refusals (keepia/mail#4,
+step 0, cause H1). The counters `closes_client_first` and
+`closes_server_idle` (status socket) record who closed each connection,
+classified from the last read (end of file or the idle deadline); a close
+after a `Connection: close` answer counts as neither.
+`TestDovecotIdleCloseOrder` checks the order with the pinned Dovecot.
+
+### Admission and resource limits
+
+| Bound | Value |
+|---|---|
+| Accepted connections, held before accept | 64 |
+| Requests in handlers (more get 503) | 32 |
+| Header deadline / body deadline / write deadline / idle timeout | 2 s / 2 s / 15 s / 10 s |
+| Header bytes (net/http adds about 4 KiB of read-ahead) | 8192 |
+| Body / response bytes | 4096 / 8192 |
+| Password verifications at once (crypto workers) | 2 |
+| Queued verifications (a full queue refuses at once and counts `queue_full`) | 8 |
+| Wait for a worker | 5 s, bounded by the caller's context |
+
+A worker slot is held until the algorithm has returned, also when the
+client has gone; its 64 MiB array is left to the garbage collector under a
+256 MiB Go memory limit, which the service sets itself when `GOMEMLIMIT`
+is unset (measured choice, below). Admission is one semaphore for the
+workers and the queue, so a login that moves from the queue to a worker
+never counts twice (with a separate queue, the saturated throughput test
+refused a ninth waiter now and then). A refused queue or an expired wait is
+`tempfail` (IMAP `[UNAVAILABLE]`; SMTP see above) and the client retries. There
+is no per-source share: mail clients open several connections per account
+and offices share one address, so five concurrent logins from one source
+on an idle service all succeed; a single source is slowed by Dovecot's auth
+penalty, which counts failures only. Maps, the LMTP lookup, health and
+status need no worker and stay answered during a login flood. A
+distributed wrong-password flood fills the queue and makes other users'
+logins temporary while it lasts; bans come with 0.3.0.
+
+Dovecot runs the Lua passdb in auth workers (`passdb_use_worker` defaults
+to yes), one keepia-edge request at a time each, and password
+verifications and LMTP lookups share them in one queue. Their
+`process_limit` is therefore 16: above the edge's admission of 10 (2
+workers + 8 queued), so a flood reaches the edge, which refuses the
+excess at once, and about 6 workers keep cycling through those refusals
+and LMTP lookups instead of waiting behind verifications; below the 32
+requests in handlers. With 8, the edge saw at most 8 requests,
+`queue_full` never fired, and LMTP lookups queued inside Dovecot behind
+verifications (keepia/mail#46, finding B1). `TestDovecotLoginFlood` runs
+the production `dovecot.conf` against a stand-in for the edge that holds
+10 verifications: of 20 concurrent logins the other 10 get an immediate
+temporary failure and an LMTP lookup is answered while the 10 are still
+held. With all 16 workers started, edge Dovecot peaked at 88 MiB of its
+256 MiB limit.
+
+Timing and enumeration: unknown, disabled and alias logins are refused
+without a verification, a wrong password for a mailbox costs one Argon2id
+(about 0.1–0.3 s at the edge), both behind Dovecot's fixed 2 s failure
+delay; under a flood an existing user gets a temporary failure where an
+unknown one is refused. This leaks little next to the MX's RCPT answers,
+so there is no dummy verification. Password memory hygiene is best
+effort: the decoded password, the request body and the encoded answer are
+cleared, but the base64 string in the decoded request and net/http's read
+buffers keep copies until the garbage collector reuses them.
+
+### Throughput tuning
+
+`scripts/edge-throughput-test.sh` measures `TestEdgeThroughput`: the
+real service with the largest replica (100,000 records, 20,000 mailboxes
+with today's Argon2id parameters, 1,024 revocations), real verifications
+through the auth socket, the crypto admission saturated (workers plus
+eight clients) for 60 logins, while maps, the LMTP lookup and health are
+queried back to back. Each variant runs in a fresh container with
+keepia-edge's budget: 384 MiB without swap, 2 CPUs, pids 128,
+`GOMAXPROCS=2`, read-only, uid 65532. A variant is workers, the memory
+strategy (`os`: `debug.FreeOSMemory` before and after each verification;
+`gc`: the garbage collector under `GOMEMLIMIT`) and `GOMEMLIMIT`.
+
+Selection rule: the highest arm64 logins/s whose peak (cgroup
+`memory.peak`) stays at or below 90 % of 384 MiB (345.6 MiB), with no OOM
+event, every login `ok`, no `queue_full`, and maps, LMTP and health each
+answered within 1 s during the saturation.
+
+Native arm64 (Apple silicon host, Linux container, nproc 10), after the
+admission fix above; ranges over the runs:
+
+| Variant | Runs | Logins/s | CPU per login | Login p50 | Map / LMTP max | Peak MiB | Result |
+|---|---|---|---|---|---|---|---|
+| 1 worker, os, 256 | 2 | 7.80–8.20 | 228–239 ms | 1.09–1.15 s | 11 / 9 ms | 163–164 | pass |
+| 1 worker, gc, 256 | 1 | 9.73 | 203 ms | 0.91 s | 4 / 12 ms | 228 | pass |
+| 1 worker, gc, 320 | 1 | 9.79 | 201 ms | 0.91 s | 3 / 14 ms | 243 | pass |
+| 2 workers, os, 256 | 5 | 14.17–14.47 | 135–138 ms | 0.68–0.70 s | 68 / 63 ms | 163–181 | pass |
+| 2 workers, os, 320 | 3 | 14.37–14.71 | 132–137 ms | 0.67–0.69 s | 61 / 82 ms | 166–181 | pass |
+| **2 workers, gc, 256** | 3 | **17.36–18.02** | 110–114 ms | 0.55–0.57 s | 76 / 75 ms | 300–305 | **pass, chosen** |
+| 2 workers, gc, 320 | 5 | 17.38–18.11 | 109–114 ms | 0.54–0.56 s | 69 / 71 ms | 342–347 | 3 of 5 above 90 % |
+
+GitHub's runners (nproc 4; CI run 47558544915, one run each):
+
+| Variant | amd64 logins/s | amd64 peak MiB | arm64 logins/s | arm64 peak MiB | Result |
+|---|---|---|---|---|---|
+| 1 worker, os, 256 | 5.35 | 147 | 4.44 | 137 | pass |
+| 1 worker, gc, 256 | 8.77 | 209 | 6.62 | 207 | pass |
+| 2 workers, os, 256 | 8.58 | 157 | 8.16 | 157 | pass |
+| **2 workers, gc, 256** | **13.85** | 294 (77 %) | **11.42** | 287 (75 %) | **pass, chosen** |
+| 2 workers, gc, 320 | 14.30 | 347 | 11.51 | 350 | above 90 % |
+
+Health stayed below 25 ms in every run. The choice is two workers, the
+`gc` strategy and a 256 MiB Go memory limit (`cryptoWorkers`,
+`memoryLimit` in `internal/edge/admission.go`), on both architectures the
+fastest variant within the rule: 11–14 logins/s on GitHub's runners and
+17–18 on the local arm64 host, 2.2–2.6 times one worker with
+`FreeOSMemory`, at 75–80 % of the container limit. `FreeOSMemory` costs
+25–90 ms of CPU per login (a forced collection and returning the pages)
+for a lower peak the budget does not need; 320 MiB gains little and
+crosses 90 %. A second worker raises the map and LMTP maximum from about
+10 ms to 60–90 ms, because both CPUs are busy with Argon2id. The service
+sets the 256 MiB limit itself when `GOMEMLIMIT` is unset and keeps an
+explicit value, `off` included.
+
+The script runs these variants on every CI run in the `compose` job,
+natively on amd64 and arm64; the chosen variant must pass, with the
+384 MiB limit and a nonzero peak read from the cgroup, and the others are
+reported. `memory.peak` includes building the replica fixture, so it is
+an upper bound. Not measured here: Dovecot and Postfix competing for the
+same two vCPUs and the full workload with replica reloads and slow
+clients; part 3 checks the `gc` strategy under reloads, with `os` as the
+fallback.
+
+A wrong-password flood costs the same Argon2id as valid logins: it fills
+the two workers and the queue of eight, so other users' logins wait up
+to 5 s or are refused at once as temporary while it lasts; maps, the
+LMTP lookup and health stay answered, and Dovecot's auth workers stay
+free for LMTP lookups (above).
 
 ## Postfix socketmaps
 
@@ -155,8 +386,9 @@ healthy: ready}` ([agent API](agent-api.md)).
 | `closes_server_idle` | auth connections the server closed at its idle timeout |
 | `queue_full` | logins refused because the password queue was full |
 
-All seven keys are always present. They count the auth socket, which
-part 2 adds; until then they stay 0. They are process counters and start
+All seven keys are always present. `auth_requests` counts every request
+that reached a handler (refused ones included), and every such request
+ends in exactly one verdict counter. They are process counters and start
 at 0 on every start. The agent's own `local_counter` stays the agent's.
 
 ## Tests
@@ -172,8 +404,11 @@ They cover configuration refusal, socket modes and groups, stale-socket
 recovery, the parent lock, the refused-only removal and the owned-inode
 cleanup, identity sources and duplicate or null identity members, the identity wait, connection admission,
 netstring framing, the map semantics, the store deadline, status schema 1
-with every refusal code and its admission bounds. Tests wait for signals
-or a fake clock, never for time.
+with every refusal code and its admission bounds, the closed auth request
+contract, canonical logins and protocol scoping, route validation per
+field, crypto admission (queue, timeout, memory release after a
+disconnect), concurrent logins of one user, the counters and the close
+order. Tests wait for signals or a fake clock, never for time.
 
 `scripts/edge-postfix-test.sh` runs real Postfix against the real service
 (`keepia-mail edge` built from the checkout, inside the verified Keepia
@@ -193,6 +428,42 @@ KEEPIA_POSTFIX_TEST_IMAGE=sha256:<verified postfix image ID> \
   sh scripts/edge-postfix-test.sh
 ```
 
-SASL, sender ownership and authenticated relay checks come with part 2;
-socket access from other containers, the Compose service and the native
-384 MiB workload with part 3.
+With the pinned Dovecot (the digest Compose uses) as Postfix's SASL server
+over the service's auth socket and the shipped `keepia.lua`, it also checks
+on a submission-style port: SMTP SASL (`235`; `535 5.7.8` for alias,
+alias-domain, catch-all-only, disabled, inactive-domain, SMTP-off, unknown
+and wrong-password logins; without the service, its replica or past the
+store deadline Dovecot's `code=temp_fail` and Postfix's `535` without a
+reason, above), sender ownership (own address, alias-domain form and
+send-as `250`; an alias, an unlisted name and a mailbox of another group
+`553 5.7.1`), the null sender (no relay without authentication), and an
+authenticated external recipient, deferred with `450` for the canonical and
+the null sender (there is no outbound delivery yet).
+
+`scripts/edge-test.sh` runs the pinned Dovecot with the shipped Lua against
+a fake peer (`TestDovecotAdapter`, `TestDovecotAdapterWithoutService`: every
+contract violation, route field, transport failure and timeout is
+temporary and logged by class only) and against the real service
+(`TestDovecotService`: the authentication matrix above with short, Unicode
+and 1024-byte passwords, the LMTP credential, five concurrent logins from
+one source, stale and fresh generations and the status counters;
+`TestDovecotConfiguration`: the production `dovecot.conf` and the include
+hardening; `TestDovecotIdleCloseOrder`; `TestDovecotLoginFlood`: the
+production `dovecot.conf` under a login flood, and edge Dovecot's memory).
+With `KEEPIA_EDGE_SOAK=<rounds>`
+(default 5, `0` skips it) it also runs `TestDovecotSoak`: per round and
+protocol one valid login and five refusals in a row, each operation from its own
+`rip` (otherwise Dovecot's auth penalty hides the timing), where any
+temporary failure instead of a refusal fails. `KEEPIA_EDGE_SOAK_ARM`
+selects step 0's factor arms, `KEEPIA_EDGE_SOAK_OUT` keeps the per-operation
+log:
+
+```sh
+KEEPIA_EDGE_TEST_IMAGE=sha256:<verified keepia image ID> sh scripts/edge-test.sh
+KEEPIA_EDGE_TEST_IMAGE=sha256:<verified keepia image ID> bash scripts/edge-throughput-test.sh
+```
+
+`scripts/edge-throughput-test.sh` runs `TestEdgeThroughput` (above). CI
+runs all three scripts natively on amd64 and arm64 in the `compose` job.
+Socket access from other containers, the Compose service and the native
+384 MiB workload with reloads and slow clients come with part 3.

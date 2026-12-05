@@ -51,19 +51,25 @@ func build(t *testing.T, dir, name, pkg string) string {
 }
 
 // TestPostfixIntegration runs real Postfix against the real edge service
-// (`keepia-mail edge` built from this source) over the private map socket:
-// postmap for all four maps and unauthenticated RCPT and relay checks
-// (plan tests 1 and 3, part-1 cases). Synthetic signed fixtures only; no
-// DATA, no network (every container is network none), no database.
+// (`keepia-mail edge` built from this source) over the private map socket,
+// and with the pinned Dovecot as its SASL server over the edge auth socket
+// and the shipped keepia.lua: postmap for all four maps, unauthenticated
+// RCPT and relay checks, SMTP SASL, sender ownership, cross-group 553, the
+// null sender and the deferral of authenticated external recipients (plan
+// tests 1 and 3). Synthetic signed fixtures only; no DATA, no network
+// (every container is network none), no database.
 func TestPostfixIntegration(t *testing.T) {
-	keepia, postfix := os.Getenv("KEEPIA_EDGE_TEST_IMAGE"), os.Getenv("KEEPIA_POSTFIX_TEST_IMAGE")
-	if keepia == "" || postfix == "" {
+	keepia, postfix, dovecot := os.Getenv("KEEPIA_EDGE_TEST_IMAGE"), os.Getenv("KEEPIA_POSTFIX_TEST_IMAGE"), os.Getenv("KEEPIA_DOVECOT_TEST_IMAGE")
+	if keepia == "" || postfix == "" || dovecot == "" {
 		t.Skip("scripts/edge-postfix-test.sh supplies the verified images")
 	}
 	for _, id := range []string{keepia, postfix} {
 		if !strings.HasPrefix(id, "sha256:") || len(id) != 71 {
 			t.Fatal("verified immutable image IDs required")
 		}
+	}
+	if !strings.HasPrefix(dovecot, "dovecot/dovecot:") || !strings.Contains(dovecot, "@sha256:") {
+		t.Fatal("pinned Dovecot image required")
 	}
 	bin := t.TempDir()
 	probe := build(t, bin, "edge-postfix-probe", ".")
@@ -73,17 +79,18 @@ func TestPostfixIntegration(t *testing.T) {
 	if err := os.Chmod(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"main.cf", "master.cf"} {
+	for _, name := range []string{"main.cf", "master.cf", "dovecot.conf", "../../../deploy/edge/dovecot/keepia.lua"} {
 		data, err := os.ReadFile(filepath.Join("testdata", name))
 		if err != nil {
 			t.Fatal(err)
 		}
+		name = filepath.Base(name)
 		if err = os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil { // #nosec G306 -- public fixture configuration
 			t.Fatal(err)
 		}
 	}
 	prefix := fmt.Sprintf("keepia-edge-postfix-%d-%d", os.Getpid(), time.Now().UnixNano())
-	replica, maps, status := prefix+"-replica", prefix+"-maps", prefix+"-status"
+	replica, auth, maps, status, sasl := prefix+"-replica", prefix+"-auth", prefix+"-maps", prefix+"-status", prefix+"-sasl"
 	must := func(args ...string) string {
 		t.Helper()
 		out, code := docker(t, args...)
@@ -92,7 +99,13 @@ func TestPostfixIntegration(t *testing.T) {
 		}
 		return strings.TrimSpace(out)
 	}
-	for _, volume := range []string{replica, maps, status} {
+	// Dovecot's /etc/group plus the name of group 2525, for its SASL
+	// listener's group setting.
+	groups := must("run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "-v", probe+":/probe:ro", "--entrypoint", "/probe", dovecot, "-mode", "groups")
+	if err := os.WriteFile(filepath.Join(dir, "group"), []byte(groups+"\nkeepia-maps:x:2525:\n"), 0o644); err != nil { // #nosec G306 -- public fixture group names
+		t.Fatal(err)
+	}
+	for _, volume := range []string{replica, auth, maps, status, sasl} {
 		must("volume", "create", volume)
 		t.Cleanup(func() {
 			if out, code := docker(t, "volume", "rm", volume); code != 0 {
@@ -104,14 +117,18 @@ func TestPostfixIntegration(t *testing.T) {
 	// its owner 65532 and mode 0700 (part 3 gives the real mount points
 	// these owners). The replica and status parents stay 65532 0700; the map
 	// parent becomes 65532:2525 0750.
-	seed := func(user, volume string, args ...string) {
+	seed := func(image, user, volume, path string, args ...string) {
 		t.Helper()
-		cmd := []string{"run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m", "--pids-limit", "32", "--user", user, "-v", fixture + ":/fixture-probe:ro", "-v", volume + ":/var/lib/keepia/kek", "--entrypoint", "/fixture-probe", keepia}
-		must(append(cmd, append(args, "-dir", "/var/lib/keepia/kek")...)...)
+		cmd := []string{"run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m", "--pids-limit", "32", "--user", user, "-v", fixture + ":/fixture-probe:ro", "-v", volume + ":" + path, "--entrypoint", "/fixture-probe", image}
+		must(append(cmd, append(args, "-dir", path)...)...)
 	}
-	seed("65532:2525", maps, "-mode", "init-ipc", "-dir-mode", "0750")
-	seed("65532:65532", status, "-mode", "init-ipc", "-dir-mode", "0700")
-	seed("65532:65532", replica, "-mode", "init-ipc", "-dir-mode", "0700")
+	seed(keepia, "65532:2526", auth, "/var/lib/keepia/kek", "-mode", "init-ipc", "-dir-mode", "0750")
+	seed(keepia, "65532:2525", maps, "/var/lib/keepia/kek", "-mode", "init-ipc", "-dir-mode", "0750")
+	// The SASL socket parent takes Dovecot's owner 1000 from the image's
+	// /srv/vmail and becomes 1000:2525 0750.
+	seed(dovecot, "1000:2525", sasl, "/srv/vmail", "-mode", "init-ipc", "-dir-mode", "0750")
+	seed(keepia, "65532:65532", status, "/var/lib/keepia/kek", "-mode", "init-ipc", "-dir-mode", "0700")
+	seed(keepia, "65532:65532", replica, "/var/lib/keepia/kek", "-mode", "init-ipc", "-dir-mode", "0700")
 	publish := func(generation string, extra ...string) {
 		t.Helper()
 		t.Log(must(append([]string{"run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m", "--pids-limit", "32", "--user", "65532:65532", "-v", fixture + ":/fixture-probe:ro", "-v", replica + ":/var/lib/keepia/kek", "--entrypoint", "/fixture-probe", keepia, "-mode", "init-local", "-dir", "/var/lib/keepia/kek", "-generation", generation}, extra...)...))
@@ -130,9 +147,9 @@ func TestPostfixIntegration(t *testing.T) {
 			_, _ = docker(t, "rm", "-f", "-v", name)
 		})
 	}
-	edgeName, postName := prefix+"-edge", prefix+"-postfix"
-	start(edgeName, "--memory", "384m", "--cpus", "2", "--pids-limit", "128", "--user", "65532:65532", "--group-add", "2525", "-e", "GOMAXPROCS=2", "-e", "GOMEMLIMIT=256MiB",
-		"-v", edge+":/keepia-mail:ro", "-v", fixture+":/fixture-probe:ro", "-v", replica+":/var/lib/keepia-edge:ro", "-v", maps+":/run/keepia-edge-maps", "-v", status+":/run/keepia-edge-status",
+	edgeName, doveName, postName := prefix+"-edge", prefix+"-dovecot", prefix+"-postfix"
+	start(edgeName, "--memory", "384m", "--cpus", "2", "--pids-limit", "128", "--user", "65532:65532", "--group-add", "2525", "--group-add", "2526", "-e", "GOMAXPROCS=2", "-e", "GOMEMLIMIT=256MiB",
+		"-v", edge+":/keepia-mail:ro", "-v", fixture+":/fixture-probe:ro", "-v", replica+":/var/lib/keepia-edge:ro", "-v", auth+":/run/keepia-edge-auth", "-v", maps+":/run/keepia-edge-maps", "-v", status+":/run/keepia-edge-status",
 		"--entrypoint", "/keepia-mail", keepia, "edge", "--edge-gate-ip", "172.30.1.2")
 	edgeCheck := func(mode, phase, generation string) {
 		t.Helper()
@@ -140,11 +157,16 @@ func TestPostfixIntegration(t *testing.T) {
 	}
 	edgeCheck("health", "waiting", "0")
 	edgeCheck("status", "waiting", "0")
+	start(doveName, "--memory", "128m", "--pids-limit", "64", "--cap-add", "SYS_CHROOT", "--user", "1000:1000", "--group-add", "2525", "--group-add", "2526",
+		"--tmpfs", "/run/dovecot:uid=1000,gid=1000,mode=0700,size=16m", "--tmpfs", "/tmp:rw,noexec,nosuid,size=8m,mode=1777", "--tmpfs", "/srv/vmail:rw,noexec,nosuid,size=1m,uid=1000,gid=1000,mode=0700",
+		"-v", probe+":/probe:ro", "-v", fixture+":/fixture-probe:ro", "-v", dir+":/fixture:ro", "-v", dir+"/group:/etc/group:ro", "-v", auth+":/run/keepia-edge-auth:ro", "-v", sasl+":/run/keepia-sasl",
+		"--entrypoint", "dovecot", dovecot, "-F", "-c", "/fixture/dovecot.conf")
 	start(postName, "--memory", "128m", "--pids-limit", "128", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--cap-add", "SETUID", "--cap-add", "SETGID",
 		"--tmpfs", "/var/spool/postfix:rw,nosuid,size=16m", "--tmpfs", "/var/lib/postfix:rw,nosuid,size=8m,uid=10025,gid=10025", "--tmpfs", "/run:rw,nosuid,size=8m",
-		"-v", dir+"/main.cf:/etc/postfix/main.cf:ro", "-v", dir+"/master.cf:/etc/postfix/master.cf:ro", "-v", probe+":/probe:ro", "-v", maps+":/run/keepia-edge-maps:ro",
+		"-v", dir+"/main.cf:/etc/postfix/main.cf:ro", "-v", dir+"/master.cf:/etc/postfix/master.cf:ro", "-v", probe+":/probe:ro", "-v", maps+":/run/keepia-edge-maps:ro", "-v", sasl+":/run/keepia-sasl:ro",
 		"--entrypoint", "/usr/bin/tini", postfix, "--", "/bin/sh", "-c", "postfix check && exec /usr/lib/postfix/sbin/master -d")
 	t.Log(must("exec", postName, "/probe", "-mode", "ready"))
+	t.Log(must("exec", doveName, "/probe", "-mode", "socket"))
 	if id := must("exec", postName, "id", "postfix"); !strings.Contains(id, "uid=10025(") || !strings.Contains(id, "2525(") {
 		t.Fatalf("Postfix caller identity: %s", id)
 	}
@@ -176,8 +198,16 @@ func TestPostfixIntegration(t *testing.T) {
 		queryTemp("sender_logins", "send@example.test")
 		t.Log(must("exec", postName, "/probe", "-mode", "unavailable"))
 	}
+	// Without the service's replica Dovecot's SASL answer is temporary
+	// (code=temp_fail); Postfix shows it as 535 (main.go, sasl-unavailable).
+	saslUnavailable := func() {
+		t.Helper()
+		t.Log(must("exec", doveName, "/fixture-probe", "-mode", "sasl", "-phase", "tempfail"))
+		t.Log(must("exec", postName, "/probe", "-mode", "sasl-unavailable"))
+	}
 	// Plan test 1: no identity and no replica.
 	tempAll()
+	saslUnavailable()
 	publish("1")
 	edgeCheck("health", "ready", "1")
 	edgeCheck("status", "ready", "1")
@@ -198,6 +228,7 @@ func TestPostfixIntegration(t *testing.T) {
 	query("sender_logins", "list@example.test", "")
 	query("sender_logins", "one@alias.test", "one@example.test")
 	t.Log(must("exec", postName, "/probe", "-mode", "recipients"))
+	t.Log(must("exec", postName, "/probe", "-mode", "senders"))
 	publish("2", "-partial-route")
 	edgeCheck("health", "ready", "2")
 	t.Log(must("exec", postName, "/probe", "-mode", "partial"))
@@ -206,19 +237,22 @@ func TestPostfixIntegration(t *testing.T) {
 	edgeCheck("health", "expired", "3")
 	edgeCheck("status", "expired", "3")
 	tempAll()
+	saslUnavailable()
 	publish("4")
 	edgeCheck("health", "ready", "4")
 	edgeCheck("status", "ready", "4")
 	t.Log(must("exec", postName, "/probe", "-mode", "recipients"))
 	must("stop", edgeName)
 	t.Log(must("exec", postName, "/probe", "-mode", "unavailable"))
+	saslUnavailable()
 	must("start", edgeName)
 	edgeCheck("health", "ready", "4")
 	t.Log(must("exec", postName, "/probe", "-mode", "recipients"))
-	for _, name := range []string{edgeName, postName} {
+	t.Log(must("exec", postName, "/probe", "-mode", "senders"))
+	for _, name := range []string{edgeName, doveName, postName} {
 		if got := must("inspect", "--format", "{{.State.OOMKilled}} {{.RestartCount}}", name); got != "false 0" {
 			t.Fatalf("fixture OOM/restart %s: %s", name, got)
 		}
 	}
-	t.Log("Postfix maps, RCPT and relay checks passed against the real edge service. No DATA sent.")
+	t.Log("Postfix maps, RCPT, relay, SASL and sender checks passed against the real edge service. No DATA sent.")
 }
