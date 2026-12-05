@@ -8,7 +8,6 @@ import (
 	"net"
 	"net/http"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -45,8 +44,8 @@ type Status struct {
 }
 
 // Counters is the closed key set of schema 1. Every key is always present.
-// The authentication counters are fed by the auth socket (keepia/mail#34);
-// until then they stay 0.
+// They count events of the auth socket only: never a user, password,
+// payload or route (edge-service.md, "Status socket").
 type Counters struct {
 	AuthRequests      uint64 `json:"auth_requests"`
 	AuthOK            uint64 `json:"auth_ok"`
@@ -55,18 +54,6 @@ type Counters struct {
 	ClosesClientFirst uint64 `json:"closes_client_first"`
 	ClosesServerIdle  uint64 `json:"closes_server_idle"`
 	QueueFull         uint64 `json:"queue_full"`
-}
-
-type counters struct {
-	authRequests, authOK, authFailed, authTempfail atomic.Uint64
-	closesClientFirst, closesServerIdle, queueFull atomic.Uint64
-}
-
-func (c *counters) snapshot() Counters {
-	return Counters{
-		AuthRequests: c.authRequests.Load(), AuthOK: c.authOK.Load(), AuthFailed: c.authFailed.Load(), AuthTempfail: c.authTempfail.Load(),
-		ClosesClientFirst: c.closesClientFirst.Load(), ClosesServerIdle: c.closesServerIdle.Load(), QueueFull: c.queueFull.Load(),
-	}
 }
 
 // status builds one observation and checks time on every read (Receipt

@@ -226,7 +226,7 @@ func TestStatusExpiredWaitingAndStopped(t *testing.T) {
 	if st := f.s.status(); st.Ready || st.RefusalCode != refusalStopped {
 		t.Fatalf("stopped: %+v", st)
 	}
-	fresh := newService(f.clock)
+	fresh := newService(f.clock, f.id.EdgeGateIP)
 	if st := fresh.status(); st.Ready || st.RefusalCode != refusalWaiting || st.AppliedGeneration != nil {
 		t.Fatalf("no identity: %+v", st)
 	}
