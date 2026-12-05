@@ -363,12 +363,33 @@ jobs:
       - id: dovecot
         run: BAKE_METADATA=$(cat "$RUNNER_TEMP/images/image-dovecot-${{ matrix.arch }}/metadata.json") GOENV=off GOFLAGS=-mod=readonly GOWORK=off go run ./tools/check-image-pins -verify-built
       # Real Postfix against the edge service built from this checkout
-      # (keepia/mail#33): postmap and unauthenticated RCPT and relay checks.
-      - name: Native Postfix recipient and relay checks (edge service)
+      # (keepia/mail#33): postmap and unauthenticated RCPT and relay checks;
+      # with the pinned Dovecot as SASL server over the edge auth socket
+      # (keepia/mail#34): SMTP SASL, sender ownership, cross-group 553, null
+      # sender and authenticated external deferral.
+      - name: Native Postfix recipient, relay, SASL and sender checks (edge service)
         env:
           KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
           KEEPIA_POSTFIX_TEST_IMAGE: ${{ steps.postfix.outputs.image }}
         run: sh scripts/edge-postfix-test.sh
+      # The pinned Dovecot with the shipped Lua passdb against the edge
+      # service built from this checkout (keepia/mail#34): the adapter and
+      # service matrices, the configuration and include hardening, the idle
+      # close order regression test (#4 step 0) and the short soak, 5 rounds
+      # with a distinct rip per operation.
+      - name: Native Dovecot authentication, idle close order and soak (edge service)
+        env:
+          KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
+          KEEPIA_EDGE_SOAK: "5"
+        run: sh scripts/edge-test.sh
+      # Login throughput in keepia-edge's budget (384 MiB, 2 CPUs, pids
+      # 128), one fresh container per variant (workers, memory release,
+      # GOMEMLIMIT): the production variant must pass, the others are the
+      # figures for edge-service.md, "Throughput tuning".
+      - name: Native edge login throughput (384 MiB, 2 CPUs)
+        env:
+          KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
+        run: bash scripts/edge-throughput-test.sh
       - name: Compose template (tests 6, 8-14)
         env:
           KEEPIA_IMAGE: ${{ steps.keepia.outputs.image }}
