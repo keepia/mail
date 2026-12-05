@@ -307,7 +307,9 @@ jobs:
         arch: [amd64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
     # About 21 minutes with the edge tests of keepia/mail#34 (CI run
-    # 47558544915: 20.5 on amd64, 21.2 on arm64; 9 before them).
+    # 47558544915: 20.5 on amd64, 21.2 on arm64; 9 before them);
+    # keepia/mail#35's workload, Dovecot pair and tests 12 and 22 add
+    # about 3 minutes locally (arm64: workload 71 s, Dovecot pair 43 s).
     timeout-minutes: 40
     # The template's variables for the run (.env.example). Placeholders:
     # the edge addresses are RFC 5737 and RFC 3849 documentation
@@ -377,9 +379,10 @@ jobs:
       # The pinned Dovecot with the shipped Lua passdb against the edge
       # service built from this checkout (keepia/mail#34): the adapter and
       # service matrices, the configuration and include hardening, the idle
-      # close order regression test (#4 step 0) and the short soak, 5 rounds
-      # with a distinct rip per operation.
-      - name: Native Dovecot authentication, idle close order and soak (edge service)
+      # close order regression test (#4 step 0), the edge pair under load
+      # with real IMAP connections and LMTP latency (keepia/mail#35) and the
+      # short soak, 5 rounds with a distinct rip per operation.
+      - name: Native Dovecot authentication, idle close order, workload and soak (edge service)
         env:
           KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
           KEEPIA_EDGE_SOAK: "5"
@@ -392,7 +395,15 @@ jobs:
         env:
           KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
         run: bash scripts/edge-throughput-test.sh
-      - name: Compose template (tests 6, 8-14)
+      # keepia-edge's workload in its Compose budget (keepia/mail#35): the
+      # largest replica, a login flood, six reloads, slow and idle clients
+      # at every connection bound; the gc strategy alone and with a CPU
+      # competitor must pass, the os fallback is reported.
+      - name: Native edge workload (384 MiB, 2 CPUs, reloads, slow clients)
+        env:
+          KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
+        run: bash scripts/edge-workload-test.sh
+      - name: Compose template (tests 6, 8-14, 22)
         env:
           KEEPIA_IMAGE: ${{ steps.keepia.outputs.image }}
           KEEPIA_POSTFIX_IMAGE: ${{ steps.postfix.outputs.image }}
@@ -483,7 +494,10 @@ jobs:
       # Test 15b (#27): the release bundle starts healthy, in its own
       # project after the template is down. release-bundle.sh pins
       # placeholder digests; the KEEPIA_*_IMAGE overrides give Compose the
-      # verified image IDs, so nothing is pulled or built.
+      # verified image IDs, so nothing is pulled or built. keepia-edge is
+      # healthy only with a replica, which the agent (keepia/mail#2) will
+      # write: the test-only bootstrap from the checkout provisions a
+      # synthetic one, then starts the bundle with --wait.
       - name: The release bundle starts (test 15b)
         env:
           KEEPIA_IMAGE: ${{ steps.keepia.outputs.image }}
@@ -498,8 +512,9 @@ jobs:
           done >"$digests"
           sh scripts/release-bundle.sh 99.0.0 "$RUNNER_TEMP/bundle" "$digests"
           tar -xzf "$RUNNER_TEMP/bundle/keepia-mail-99.0.0.tar.gz" -C "$RUNNER_TEMP/bundle"
+          edge_bootstrap=$PWD/scripts/edge-bootstrap-test.sh
           cd "$RUNNER_TEMP/bundle/keepia-mail"
-          docker compose -p keepia-bundle up -d --wait --wait-timeout 300 --no-build --pull never
+          bash "$edge_bootstrap" keepia-bundle
           docker compose -p keepia-bundle ps
       - name: Stop and remove the bundle
         if: always()

@@ -39,7 +39,9 @@
 # authentication, and no container reaches a host service through the
 # bridge (#61). Network 8 (mesh) is internal, isolated and gates-only;
 # the gates carry authenticated inter-role traffic. Every unbound refuses everything but its health
-# zone, so nothing resolves names outside the host.
+# zone, so nothing resolves names outside the host. keepia-edge has no
+# network at all (network_mode: none): it is reached only over its private
+# sockets in the volumes edge-auth-http, edge-socketmaps and edge-status.
 #
 # Subnets: KEEPIA_SUBNET4 is the first two octets of the IPv4 /24s
 # (<prefix>.<n>.0/24), KEEPIA_SUBNET6 the first three groups of the IPv6
@@ -262,6 +264,10 @@ services:
         target: /etc/keepia/check-edge-addresses.sh
     volumes:
       - postfix-spool:/var/spool/postfix
+      # keepia-edge's map socket (65532:2525 0660 in a 0750 parent);
+      # Postfix's user is in group 2525 (images/postfix/Dockerfile). The
+      # production map wiring in main.cf comes with keepia/mail#5.
+      - edge-socketmaps:/run/keepia-edge-maps:ro
     # Only to the edge addresses. Unset, they are documentation addresses
     # (RFC 5737, RFC 3849) that no host has, so nothing is published by
     # accident. A wildcard is refused on `up` by edge-addresses before
@@ -271,6 +277,10 @@ services:
     depends_on:
       edge-addresses:
         condition: service_completed_successfully
+      # Started, not healthy: keepia-edge's health is readiness (below), and
+      # without it Postfix defers, it does not stop.
+      keepia-edge:
+        condition: service_started
     ports:
       - "${EDGE_IPV4:-192.0.2.10}:25:25"
       - "[${EDGE_IPV6:-2001:db8::10}]:25:25"
@@ -283,6 +293,48 @@ services:
         ipv4_address: ${KEEPIA_SUBNET4:-172.29}.3.10
         ipv6_address: ${KEEPIA_SUBNET6:-fd7c:3b9e:5a21}:3::10
 
+  # The edge service (keepia-mail edge; docs/development/edge-service.md):
+  # Dovecot's passdb over edge-auth-http, Postfix's socketmaps over
+  # edge-socketmaps and the agent's status over edge-status, all from the
+  # replica the agent writes into edge-replica (keepia/mail#2). No network,
+  # no database, no capability. Its supplementary groups are the map
+  # socket's 2525 and the auth socket's 2526, which only edge Dovecot
+  # shares. The health is readiness: 503 until a valid, fresh replica is
+  # loaded, so the container shows unhealthy until the agent has provisioned
+  # it; nothing waits for it to be healthy and nothing restarts on it.
+  keepia-edge:
+    <<: *service
+    profiles: [edge]
+    image: ${KEEPIA_IMAGE:-${KEEPIA_REGISTRY:-ghcr.io/keepia}/mail:${KEEPIA_VERSION:-dev}}
+    build: .
+    user: "65532:65532"
+    group_add: ["2525", "2526"]
+    read_only: true
+    network_mode: none
+    # Two Argon2id verifications (64 MiB each) left to the garbage collector
+    # under the 256 MiB Go limit, plus the largest replica twice during a
+    # reload (edge-service.md, "Admission and resource limits").
+    mem_limit: 384m
+    # Logins may use both CPUs of an idle server; under contention the
+    # other roles (weight 1024) come first.
+    cpus: 2
+    cpu_shares: 256
+    pids_limit: 128
+    command: ["edge", "--edge-gate-ip", "${KEEPIA_SUBNET4:-172.29}.2.20"]
+    environment:
+      GOMAXPROCS: "2"
+      GOMEMLIMIT: 256MiB
+    volumes:
+      # Read-only here; the agent's read-write mount comes with keepia/mail#2.
+      - edge-replica:/var/lib/keepia-edge:ro
+      - edge-auth-http:/run/keepia-edge-auth
+      - edge-socketmaps:/run/keepia-edge-maps
+      # The agent's read-only mount comes with keepia/mail#2.
+      - edge-status:/run/keepia-edge-status
+    healthcheck:
+      <<: *health
+      test: ["CMD", "/usr/local/bin/keepia-mail", "healthcheck", "--listen", "127.0.0.1:8083"]
+
   edge-dovecot:
     <<: *service
     profiles: [edge]
@@ -291,14 +343,17 @@ services:
     # SYS_CHROOT in the bounding set their execv fails (C13, M13).
     cap_add: [SYS_CHROOT]
     user: "1000:1000"
+    # The auth socket's group, shared only with keepia-edge (not 1000, which
+    # will own the store-client key files of keepia/mail#2).
+    group_add: ["2526"]
     mem_limit: 256m
     pids_limit: 128
     configs:
       - source: edge-dovecot
         target: /etc/dovecot/dovecot.conf
-      # The Lua passdb (keepia/mail#34). Until keepia-edge and its auth
-      # socket join the template (keepia/mail#35) every lookup finds no
-      # socket and is a temporary failure.
+      # The Lua passdb (keepia/mail#34): keepia-edge over the auth socket;
+      # without keepia-edge or its replica every lookup is a temporary
+      # failure.
       - source: edge-dovecot-lua
         target: /etc/dovecot/keepia.lua
       - source: edge-dovecot-listen
@@ -306,6 +361,11 @@ services:
     volumes:
       # The image's VOLUME /srv/vmail; it stays empty (R-EDGE-NO-STORAGE).
       - edge-vmail:/srv/vmail
+      # keepia-edge's auth socket (65532:2526 0660 in a 0750 parent).
+      - edge-auth-http:/run/keepia-edge-auth:ro
+    depends_on:
+      keepia-edge:
+        condition: service_started
     healthcheck:
       <<: *health
       # The IMAP and LMTP greetings, through the image's traditional
@@ -707,6 +767,12 @@ networks:
         - subnet: ${KEEPIA_SUBNET6:-fd7c:3b9e:5a21}:8::/64
 
 volumes:
+  # keepia-edge's (above); the first container that mounts a fresh one,
+  # keepia-edge, gives it its image's owner and mode (Dockerfile).
+  edge-replica:
+  edge-auth-http:
+  edge-socketmaps:
+  edge-status:
   control-gate-status:
   store-gate-status:
   edge-gate-status:

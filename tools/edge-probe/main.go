@@ -23,20 +23,23 @@ import (
 	"time"
 
 	"github.com/keepia/mail/internal/edgereplica"
+	"github.com/keepia/mail/internal/password"
 	"github.com/keepia/mail/internal/pki"
 	"github.com/keepia/mail/internal/privatefile"
 )
 
 type settings struct {
 	mode, dir, edgeIP, storeIP, phase, dirMode string
-	user, password64, protocol                 string
+	user, password64, protocol, service        string
 	generation                                 uint64
-	stale, partialRoute                        bool
+	stale, partialRoute, argon2id              bool
+	count                                      int
+	hold                                       time.Duration
 }
 
 func main() {
 	var s settings
-	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health, status, counters, sasl or cgroup (synthetic fixtures only)")
+	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health, status, counters, sasl, cgroup, boundary, imap-hold or lmtp-latency (synthetic fixtures only)")
 	flag.StringVar(&s.dir, "dir", "/var/lib/keepia-edge", "owned private directory (replica or socket parent)")
 	flag.StringVar(&s.dirMode, "dir-mode", "0750", "init-ipc: socket parent mode, 0750 (auth, maps) or 0700 (status)")
 	flag.StringVar(&s.edgeIP, "edge-gate-ip", "172.30.1.2", "configured private edge-gate IPv4")
@@ -44,10 +47,14 @@ func main() {
 	flag.Uint64Var(&s.generation, "generation", 1, "fixture publication generation")
 	flag.BoolVar(&s.stale, "stale", false, "init-local: material already past its store deadline")
 	flag.BoolVar(&s.partialRoute, "partial-route", false, "init-local: an alias with an eligible but unroutable target")
+	flag.BoolVar(&s.argon2id, "argon2id", false, "init-local: production-cost Argon2id hashes instead of the cheap fixture hash")
+	flag.IntVar(&s.count, "count", 40, "imap-hold: connections")
+	flag.DurationVar(&s.hold, "hold", 30*time.Second, "imap-hold: how long the connections stay open; lmtp-latency: how long to probe")
 	flag.StringVar(&s.phase, "phase", "ready", "health or status phase (waiting, ready, expired) or SASL verdict (ok, failed, tempfail)")
 	flag.StringVar(&s.user, "user", "one@example.test", "sasl: synthetic login")
 	flag.StringVar(&s.password64, "password-b64", "c2hvcnQ=", "sasl: synthetic password bytes, base64")
 	flag.StringVar(&s.protocol, "protocol", "smtp", "sasl: service")
+	flag.StringVar(&s.service, "service", "", "boundary: the template service this runs in (keepia-edge, edge-dovecot, edge-postfix or other)")
 	flag.Parse()
 	if err := run(s); err != nil {
 		fmt.Fprintln(os.Stderr, "FAIL edge-probe:", err)
@@ -71,6 +78,12 @@ func run(s settings) error {
 		return saslProbe(s)
 	case "cgroup":
 		return cgroupMemory()
+	case "boundary":
+		return boundary(s)
+	case "imap-hold":
+		return imapHold(s)
+	case "lmtp-latency":
+		return lmtpLatency(s)
 	}
 	return errors.New("unknown fixture mode")
 }
@@ -108,12 +121,8 @@ func cgroupMemory() error {
 // protocol-disabled mailboxes, explicit, inactive and all-disabled aliases,
 // an active catch-all, a second group with an inactive catch-all, send-as.
 // Passwords: "short" for every mailbox except unicode@ ("päss🔐") and
-// maximum@ (1024 bytes of "x").
-func fixturePayload(ip, storeIP string) edgereplica.Payload {
-	hash := func(pw string) string {
-		sum := sha256.Sum256([]byte(pw + "synthetic-salt"))
-		return "{SSHA256}" + base64.StdEncoding.EncodeToString(append(sum[:], []byte("synthetic-salt")...))
-	}
+// maximum@ (1024 bytes of "x"), stored with hash.
+func fixturePayload(ip, storeIP string, hash func(string) (string, error)) (edgereplica.Payload, error) {
 	p := edgereplica.Payload{
 		Groups:       []edgereplica.Group{{ID: 1, Name: "fixture"}, {ID: 2, Name: "other"}},
 		Domains:      []edgereplica.Domain{{ID: 1, GroupID: 1, Name: "example.test", Active: true}, {ID: 2, GroupID: 1, Name: "inactive.test"}, {ID: 3, GroupID: 2, Name: "other.test", Active: true}},
@@ -138,7 +147,11 @@ func fixturePayload(ip, storeIP string) edgereplica.Payload {
 		{"disabled", "short", 1}, {"noimap", "short", 1}, {"nopop3", "short", 1}, {"nosmtp", "short", 1},
 		{"one", "short", 2}, {"other", "short", 3},
 	} {
-		m := edgereplica.Mailbox{ID: int64(i + 1), DomainID: item.domain, LocalPart: item.name, StoreID: 1, PasswordHash: hash(item.pw), IMAP: true, POP3: true, SMTP: true, State: "active"}
+		stored, err := hash(item.pw)
+		if err != nil {
+			return p, err
+		}
+		m := edgereplica.Mailbox{ID: int64(i + 1), DomainID: item.domain, LocalPart: item.name, StoreID: 1, PasswordHash: stored, IMAP: true, POP3: true, SMTP: true, State: "active"}
 		switch item.name {
 		case "disabled":
 			m.State = "disabled"
@@ -151,7 +164,13 @@ func fixturePayload(ip, storeIP string) edgereplica.Payload {
 		}
 		p.Mailboxes = append(p.Mailboxes, m)
 	}
-	return p
+	return p, nil
+}
+
+// fixtureHash is the cheap salted SHA-256 the matrices use.
+func fixtureHash(pw string) (string, error) {
+	sum := sha256.Sum256([]byte(pw + "synthetic-salt"))
+	return "{SSHA256}" + base64.StdEncoding.EncodeToString(append(sum[:], []byte("synthetic-salt")...)), nil
 }
 
 // initLocal writes identity.json and replica.json (owner-only 0400) with a
@@ -160,7 +179,14 @@ func fixturePayload(ip, storeIP string) edgereplica.Payload {
 func initLocal(s settings) error {
 	now := time.Now()
 	id := edgereplica.Identity{DeploymentID: strings.Repeat("07", 16), EdgeServerID: 2, EdgeGateIP: s.edgeIP}
-	p := fixturePayload(s.edgeIP, s.storeIP)
+	hash := fixtureHash
+	if s.argon2id {
+		hash = password.Hash
+	}
+	p, err := fixturePayload(s.edgeIP, s.storeIP, hash)
+	if err != nil {
+		return err
+	}
 	if s.partialRoute {
 		p.Stores = append(p.Stores, edgereplica.Store{ID: 2, ServerID: 3, GateName: "s2.store.keepia.internal", State: "joining"})
 		p.Mailboxes = append(p.Mailboxes, edgereplica.Mailbox{ID: 10, DomainID: 1, LocalPart: "unavailable", StoreID: 2, PasswordHash: p.Mailboxes[0].PasswordHash, IMAP: true, POP3: true, SMTP: true, State: "active"})

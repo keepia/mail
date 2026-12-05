@@ -1,0 +1,167 @@
+#!/bin/bash
+# Sourced by compose-test.sh: keepia-edge in the template (keepia/mail#35),
+# tests 12 and 22. Needs compose-test.sh's config, project, container,
+# client, smtp_talk, imap_login, pass and fail. All records are synthetic.
+#
+# 12  edge tempfail, before provisioning: keepia-edge runs and waits (status
+#     `waiting`; its healthcheck exits 1, health is readiness); LMTP RCPT to
+#     edge-dovecot gets 451 4.3.0 and IMAP LOGIN NO [UNAVAILABLE]. Then the
+#     test-only provisioning (scripts/edge-bootstrap-test.sh) makes it ready.
+# 22  keepia-edge's boundary: which containers mount edge-replica,
+#     edge-auth-http, edge-socketmaps and edge-status, where and how
+#     (exactly keepia-edge, and edge Dovecot and Postfix read-only for
+#     their one socket; no other container mounts any of them, and with
+#     network_mode none and no shared namespace (test 10) a volume is the
+#     only way in); keepia-edge's runtime (uid, groups 2525 and 2526, no
+#     network, read-only, no capability, 384 MiB, 2 CPUs at weight 256,
+#     pids 128, GOMAXPROCS, GOMEMLIMIT); inside keepia-edge, edge Dovecot
+#     and edge Postfix (as root, as postfix and as nobody), with each
+#     container's own uid, groups, capabilities and mounts, which sockets
+#     connect, their owners and modes, read-only consumer mounts, and that
+#     every edge Dovecot process keeps group 2526; a wrong password through
+#     edge Dovecot is refused by keepia-edge (AUTHENTICATIONFAILED) and a
+#     valid one verified there; Postfix's user reads the maps; a replica
+#     past its store deadline turns health red, a fresh one green again.
+#
+# The probe (tools/edge-probe -mode boundary) is bind-mounted read-only into
+# keepia-edge, edge-dovecot and edge-postfix only, by a test-only Compose
+# file (COMPOSE_FILE); no other setting of the template changes.
+
+source scripts/edge-bootstrap-test.sh
+
+# edge_prepare builds the probe and adds the test-only Compose file.
+edge_prepare() {
+	trap edge_bootstrap_cleanup EXIT
+	edge_bootstrap_prepare "$PWD" "$project" || return 1
+	jq -n --arg probe "$edge_tmp/edge-probe" '{services: ({} |
+		.["keepia-edge"] = {volumes: [{type: "bind", source: $probe, target: "/edge-probe", read_only: true}]} |
+		.["edge-dovecot"] = .["keepia-edge"] | .["edge-postfix"] = .["keepia-edge"])}' >"$edge_tmp/probe.json"
+	export COMPOSE_FILE="docker-compose.yml:$edge_tmp/probe.json"
+}
+
+# edge_health_exit: the exit status of keepia-edge's own healthcheck command.
+edge_health_exit() {
+	local rc=0
+	timeout 20 docker exec "$(container keepia-edge)" /usr/local/bin/keepia-mail healthcheck --listen 127.0.0.1:8083 >/dev/null 2>&1 || rc=$?
+	echo "$rc"
+}
+
+# edge_unprovisioned: test 12 and the provisioning, after `up -d` and
+# before `up --wait`.
+edge_unprovisioned() {
+	local edge_addr out rcpt login rc
+	echo "---- test 12: edge tempfail before provisioning"
+	edge_status waiting 0 || fail "test 12: keepia-edge does not report waiting"
+	rc=$(edge_health_exit)
+	[ "$rc" = 1 ] && pass "test 12: keepia-edge waits; its healthcheck exits 1 (health is readiness)" ||
+		fail "test 12: keepia-edge's healthcheck exits $rc without a replica, want 1"
+	edge_healthy "$(container edge-dovecot)" || fail "test 12: edge-dovecot did not become healthy"
+	edge_addr=$(jq -r '.services["edge-dovecot"].networks["edge-private"].ipv4_address' <<<"$config")
+	out=$(client edge-private smtp_talk "$edge_addr" 24 "LHLO probe.example.org" \
+		"MAIL FROM:<sender@example.org>" "RCPT TO:<probe@example.org>" "QUIT") || true
+	if rcpt=$(grep -m1 '^451 4\.3\.0' <<<"$out"); then
+		pass "test 12: LMTP RCPT to edge-dovecot: $rcpt"
+	else
+		fail "test 12: LMTP RCPT to edge-dovecot did not get 451 4.3.0: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"
+	fi
+	out=$(client edge-private imap_login "$edge_addr" 143 probe@example.org compose-test) || true
+	if login=$(grep -m1 '^a NO \[UNAVAILABLE\]' <<<"$out"); then
+		pass "test 12: IMAP LOGIN to edge-dovecot: $login"
+	else
+		fail "test 12: IMAP LOGIN to edge-dovecot did not get NO [UNAVAILABLE]: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"
+	fi
+	edge_provision 1 && edge_status ready 1 && edge_healthy "$(container keepia-edge)" ||
+		fail "test 12: the test-only provisioning did not make keepia-edge ready and healthy"
+}
+
+# edge_counter <name>: one status counter, read with the agent's access.
+edge_counter() {
+	echo | edge_agent -i -mode counters | jq -r --arg k "$1" '.[$k]'
+}
+
+edge_checks() {
+	local v s c got want mounts before edge_addr out ok failed_before=$failed
+	echo "---- test 22: keepia-edge's boundary"
+	declare -A want_mounts=(
+		[edge-replica]="keepia-edge:/var/lib/keepia-edge:false"
+		[edge-auth-http]="edge-dovecot:/run/keepia-edge-auth:false keepia-edge:/run/keepia-edge-auth:true"
+		[edge-socketmaps]="edge-postfix:/run/keepia-edge-maps:false keepia-edge:/run/keepia-edge-maps:true"
+		[edge-status]="keepia-edge:/run/keepia-edge-status:true"
+	)
+	for v in edge-replica edge-auth-http edge-socketmaps edge-status; do
+		mounts=""
+		for s in "${expected_services[@]}" "${oneshot_services[@]}"; do
+			c=$(container "$s")
+			[ -n "$c" ] || continue
+			mounts+=$(docker inspect "$c" | jq -r --arg v "${project}_$v" --arg s "$s" '.[0].Mounts[] | select(.Name == $v) | "\($s):\(.Destination):\(.RW)"')$'\n'
+		done
+		got=$(sort <<<"$mounts" | xargs)
+		[ "$got" = "${want_mounts[$v]}" ] && pass "test 22: $v is mounted only as [$got]" ||
+			fail "test 22: $v is mounted as [$got], want [${want_mounts[$v]}]"
+	done
+	# keepia-edge mounts nothing else (never the store-client key of
+	# keepia/mail#2), apart from the test's probe.
+	c=$(container keepia-edge)
+	got=$(docker inspect "$c" | jq -r '[.[0].Mounts[] | select(.Destination != "/edge-probe") | .Destination] | sort | join(" ")')
+	want="/run/keepia-edge-auth /run/keepia-edge-maps /run/keepia-edge-status /var/lib/keepia-edge"
+	[ "$got" = "$want" ] && pass "test 22: keepia-edge mounts exactly [$got]" || fail "test 22: keepia-edge mounts [$got], want [$want]"
+	got=$(docker inspect "$c" | jq -c '.[0] | [.Config.User, (.HostConfig.GroupAdd | sort), .HostConfig.NetworkMode, (.NetworkSettings.Networks | keys),
+		.HostConfig.ReadonlyRootfs, .HostConfig.CapDrop, .HostConfig.CapAdd, .HostConfig.SecurityOpt, .HostConfig.Memory,
+		.HostConfig.NanoCpus, .HostConfig.CpuShares, .HostConfig.PidsLimit, ([.Config.Env[] | select(startswith("GOMAXPROCS=") or startswith("GOMEMLIMIT="))] | sort)]')
+	want='["65532:65532",["2525","2526"],"none",["none"],true,["ALL"],null,["no-new-privileges:true"],402653184,2000000000,256,128,["GOMAXPROCS=2","GOMEMLIMIT=256MiB"]]'
+	[ "$got" = "$want" ] && pass "test 22: keepia-edge runtime $got" || fail "test 22: keepia-edge runtime $got, want $want"
+	got=$(docker inspect "$(container edge-dovecot)" | jq -c '.[0].HostConfig.GroupAdd')
+	[ "$got" = '["2526"]' ] && pass "test 22: edge-dovecot has the auth group only: $got" || fail "test 22: edge-dovecot GroupAdd $got, want [\"2526\"]"
+	# Through the real chain first, so edge Dovecot's auth workers exist for
+	# the group check below.
+	edge_addr=$(jq -r '.services["edge-dovecot"].networks["edge-private"].ipv4_address' <<<"$config")
+	before=$(edge_counter auth_failed)
+	out=$(client edge-private imap_login "$edge_addr" 143 one@example.test wrong-password) || true
+	if grep -q '^a NO \[AUTHENTICATIONFAILED\]' <<<"$out" && [ "$(edge_counter auth_failed)" = $((before + 1)) ]; then
+		pass "test 22: a wrong password through edge-dovecot is refused by keepia-edge: $(grep -m1 '^a ' <<<"$out")"
+	else
+		fail "test 22: a wrong password through edge-dovecot: $(tr '\n' ' ' <<<"$out" | cut -c1-300) (auth_failed $before -> $(edge_counter auth_failed))"
+	fi
+	before=$(edge_counter auth_ok)
+	out=$(client edge-private imap_login "$edge_addr" 143 one@example.test short) || true
+	# Verified at the edge; the store-client TLS material of keepia/mail#2 is
+	# missing, so the proxy to the gate cannot be completed and the login
+	# ends as a temporary failure, never as OK.
+	if [ "$(edge_counter auth_ok)" = $((before + 1)) ] && grep -q '^a NO ' <<<"$out"; then
+		pass "test 22: a valid password through edge-dovecot is verified by keepia-edge: $(grep -m1 '^a ' <<<"$out")"
+	else
+		fail "test 22: a valid password through edge-dovecot: $(tr '\n' ' ' <<<"$out" | cut -c1-300) (auth_ok $before -> $(edge_counter auth_ok))"
+	fi
+	out=$(timeout 20 docker exec -u postfix "$(container edge-postfix)" postmap -q one@example.test socketmap:unix:/run/keepia-edge-maps/maps.sock:mailboxes 2>&1) || true
+	[ "$out" = 1 ] && pass "test 22: Postfix's user reads the maps (mailboxes one@example.test: $out)" || fail "test 22: postmap as postfix: [$out]"
+	# Inside the real containers, each with its own credentials.
+	for s in keepia-edge edge-dovecot edge-postfix "edge-postfix -u postfix" "edge-postfix -u 65534:65534"; do
+		read -r c want <<<"$s"
+		case $want in
+		"") want=$c ;;
+		"-u postfix") want=edge-postfix ;;
+		*) want=other ;;
+		esac
+		# shellcheck disable=SC2086 # the optional -u and its user
+		if out=$(timeout 20 docker exec ${s#"$c"} "$(container "$c")" /edge-probe -mode boundary -service "$want" 2>&1); then
+			pass "test 22: $s: $out"
+		else
+			fail "test 22: $s: $out"
+		fi
+	done
+	[[ $out == *"maps=EACCES"* ]] || fail "test 22: nobody in edge-postfix was not refused the map socket by its group: $out"
+	# Readiness: past the store deadline health is red, a fresh replica
+	# makes it green again.
+	ok=true
+	edge_provision 2 -stale >/dev/null && edge_status expired 2 >/dev/null || ok=false
+	[ "$(edge_health_exit)" = 1 ] || ok=false
+	edge_provision 3 >/dev/null && edge_status ready 3 >/dev/null || ok=false
+	[ "$(edge_health_exit)" = 0 ] || ok=false
+	$ok && pass "test 22: a stale replica turns keepia-edge's healthcheck red, a fresh one green" || fail "test 22: stale and fresh replica readiness"
+	for s in keepia-edge edge-dovecot edge-postfix; do
+		got=$(docker inspect -f '{{.RestartCount}} {{.State.OOMKilled}} {{.State.Running}}' "$(container "$s")")
+		[ "$got" = "0 false true" ] || fail "test 22: $s restarted, was OOM-killed or stopped: $got"
+	done
+	[ "$failed" = "$failed_before" ] && pass "test 22: keepia-edge's sockets reach only their consumers"
+	return 0
+}
