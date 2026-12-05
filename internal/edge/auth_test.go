@@ -13,6 +13,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"reflect"
 	"runtime/debug"
 	"strings"
 	"sync"
@@ -546,17 +547,34 @@ func TestHTTPActiveRequestAdmission(t *testing.T) {
 
 // Without GOMEMLIMIT the edge sets its measured 256 MiB limit, which bounds
 // the verifications' arrays left to the garbage collector; a limit from the
-// environment is kept.
+// environment, and an explicit GOMEMLIMIT=off, are kept.
 func TestEnsureMemoryLimit(t *testing.T) {
 	previous := debug.SetMemoryLimit(math.MaxInt64)
 	defer debug.SetMemoryLimit(previous)
+	t.Setenv("GOMEMLIMIT", "")
 	ensureMemoryLimit()
 	if got := debug.SetMemoryLimit(-1); got != 256<<20 || memoryLimit != 256<<20 {
 		t.Fatalf("memory limit without GOMEMLIMIT: %d", got)
 	}
+	t.Setenv("GOMEMLIMIT", "320MiB")
 	debug.SetMemoryLimit(320 << 20)
 	ensureMemoryLimit()
 	if got := debug.SetMemoryLimit(-1); got != 320<<20 {
 		t.Fatalf("memory limit from the environment replaced: %d", got)
+	}
+	t.Setenv("GOMEMLIMIT", "off")
+	debug.SetMemoryLimit(math.MaxInt64)
+	ensureMemoryLimit()
+	if got := debug.SetMemoryLimit(-1); got != math.MaxInt64 {
+		t.Fatalf("explicit GOMEMLIMIT=off replaced: %d", got)
+	}
+}
+
+// The measured strategy: the service leaves the verifications' arrays to
+// the garbage collector and does not call debug.FreeOSMemory.
+func TestPasswordAdmissionFreeStrategy(t *testing.T) {
+	free := reflect.ValueOf(defaultPasswordAdmission().free).Pointer()
+	if free != reflect.ValueOf(leaveToGC).Pointer() || free == reflect.ValueOf(debug.FreeOSMemory).Pointer() {
+		t.Fatal("the service's free strategy is not the measured garbage-collector strategy")
 	}
 }

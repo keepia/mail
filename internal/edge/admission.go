@@ -3,6 +3,7 @@ package edge
 import (
 	"context"
 	"math"
+	"os"
 	"runtime/debug"
 	"time"
 )
@@ -56,13 +57,18 @@ func newPasswordAdmission(workers int, free func()) *passwordAdmission {
 }
 
 func defaultPasswordAdmission() *passwordAdmission {
-	return newPasswordAdmission(cryptoWorkers, func() {})
+	return newPasswordAdmission(cryptoWorkers, leaveToGC)
 }
 
-// ensureMemoryLimit sets memoryLimit when GOMEMLIMIT sets no limit; a limit
-// the environment sets is kept.
+// leaveToGC is the service's free function: the garbage collector reclaims
+// the verifications' arrays under the Go memory limit.
+func leaveToGC() {}
+
+// ensureMemoryLimit sets memoryLimit when GOMEMLIMIT is unset. A limit the
+// environment sets is kept, and so is an explicit GOMEMLIMIT=off: the
+// operator then takes over bounding the heap.
 func ensureMemoryLimit() {
-	if debug.SetMemoryLimit(-1) == math.MaxInt64 {
+	if os.Getenv("GOMEMLIMIT") == "" && debug.SetMemoryLimit(-1) == math.MaxInt64 {
 		debug.SetMemoryLimit(memoryLimit)
 	}
 }
