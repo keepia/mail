@@ -16,7 +16,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -36,7 +35,7 @@ func main() {
 	var s settings
 	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health or status (synthetic fixtures only)")
 	flag.StringVar(&s.dir, "dir", "/var/lib/keepia-edge", "owned private directory (replica or socket parent)")
-	flag.StringVar(&s.dirMode, "dir-mode", "0770", "init-ipc: socket parent mode, 0770 (maps) or 0700 (status)")
+	flag.StringVar(&s.dirMode, "dir-mode", "0750", "init-ipc: socket parent mode, 0750 (maps) or 0700 (status)")
 	flag.StringVar(&s.edgeIP, "edge-gate-ip", "172.30.1.2", "configured private edge-gate IPv4")
 	flag.StringVar(&s.storeIP, "store-gate-ip", "10.20.0.1", "fixture store-gate IPv4")
 	flag.Uint64Var(&s.generation, "generation", 1, "fixture publication generation")
@@ -68,8 +67,8 @@ func run(s settings) error {
 // point) the socket parent's group and mode. It never makes it world-accessible.
 func initIPC(s settings) error {
 	mode, err := strconv.ParseUint(s.dirMode, 8, 32)
-	if err != nil || (mode != 0o770 && mode != 0o700) {
-		return errors.New("socket parent mode must be 0770 or 0700")
+	if err != nil || (mode != 0o750 && mode != 0o700) {
+		return errors.New("socket parent mode must be 0750 or 0700")
 	}
 	if err := os.Chown(s.dir, -1, os.Getgid()); err != nil {
 		return fmt.Errorf("socket parent group: %w", err)
@@ -186,10 +185,21 @@ func poll(what string, read func(context.Context) (string, error), check func(st
 				return nil
 			}
 		}
-		if ctx.Err() != nil {
+		if !pause(ctx) {
 			return fmt.Errorf("%s not reached, last %q", what, last)
 		}
-		runtime.Gosched()
+	}
+}
+
+// pause waits a short backoff between polls; false once ctx is done.
+func pause(ctx context.Context) bool {
+	t := time.NewTimer(50 * time.Millisecond)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
 	}
 }
 

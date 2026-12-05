@@ -31,7 +31,7 @@ func testMapPolicy() socketPolicy {
 
 func TestPrivateSocketOwnershipAndStaleCleanup(t *testing.T) {
 	dir := shortDir(t)
-	if err := os.Chmod(dir, 0770); err != nil {
+	if err := os.Chmod(dir, 0750); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "maps.sock")
@@ -82,7 +82,7 @@ func TestPrivateSocketOwnershipAndStaleCleanup(t *testing.T) {
 		_ = l.Close()
 		t.Fatal("world-writable socket parent accepted")
 	}
-	if err = os.Chmod(dir, 0770); err != nil {
+	if err = os.Chmod(dir, 0750); err != nil {
 		t.Fatal(err)
 	}
 	link := filepath.Join(shortDir(t), "link")
@@ -92,6 +92,118 @@ func TestPrivateSocketOwnershipAndStaleCleanup(t *testing.T) {
 	if l, err := privateListener(filepath.Join(link, "maps.sock"), testMapPolicy()); err == nil {
 		_ = l.Close()
 		t.Fatal("symlink socket parent accepted")
+	}
+}
+
+// staleSocket leaves an owned socket at path that nothing listens on.
+func staleSocket(t *testing.T, path string) uint64 {
+	t.Helper()
+	l, err := net.ListenUnix("unix", &net.UnixAddr{Name: path, Net: "unix"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.SetUnlinkOnClose(false)
+	_ = l.Close()
+	var st unix.Stat_t
+	if err = unix.Lstat(path, &st); err != nil {
+		t.Fatal(err)
+	}
+	return st.Ino
+}
+
+// sameInode reports whether path still names the given socket inode.
+func sameInode(path string, inode uint64) bool {
+	var st unix.Stat_t
+	return unix.Lstat(path, &st) == nil && st.Ino == inode && st.Mode&unix.S_IFMT == unix.S_IFSOCK
+}
+
+// The three lifecycle guards of privateListener: the parent lock, removal only
+// after ECONNREFUSED, and cleanup only of the inode we bound. (The owner check
+// on an existing socket needs a second uid and is not tested here.)
+func TestPrivateSocketLockProbeAndOwnedCleanup(t *testing.T) {
+	setup := func(t *testing.T) (string, string) {
+		t.Helper()
+		dir := shortDir(t)
+		if err := os.Chmod(dir, 0750); err != nil {
+			t.Fatal(err)
+		}
+		return dir, filepath.Join(dir, "maps.sock")
+	}
+	t.Run("locked parent", func(t *testing.T) {
+		dir, path := setup(t)
+		inode := staleSocket(t, path)
+		// Another edge daemon holds the parent's lock: nothing is probed or removed.
+		lock, err := unix.Open(dir, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = unix.Close(lock) }()
+		if err = unix.Flock(lock, unix.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+		if l, err := privateListener(path, testMapPolicy()); err == nil {
+			_ = l.Close()
+			t.Fatal("listener bound under another holder's parent lock")
+		}
+		if !sameInode(path, inode) {
+			t.Fatal("socket removed under another holder's parent lock")
+		}
+	})
+	t.Run("stale socket refusing with EACCES", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses the socket's mode, so the dial cannot fail with EACCES")
+		}
+		_, path := setup(t)
+		inode := staleSocket(t, path)
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := net.Dial("unix", path); !errors.Is(err, unix.EACCES) {
+			t.Fatalf("fixture dial: %v, want EACCES", err)
+		}
+		if l, err := privateListener(path, testMapPolicy()); err == nil {
+			_ = l.Close()
+			t.Fatal("socket refusing with EACCES was replaced")
+		}
+		if !sameInode(path, inode) {
+			t.Fatal("socket refusing with EACCES was removed")
+		}
+	})
+	t.Run("replaced after bind", func(t *testing.T) {
+		_, path := setup(t)
+		l, err := privateListener(path, testMapPolicy())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		inode := staleSocket(t, path)
+		if err = l.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if !sameInode(path, inode) {
+			t.Fatal("close removed a socket it did not bind")
+		}
+	})
+}
+
+// exactObject refuses what encoding/json would silently accept: a repeated
+// member (last one wins) and a null member (field left at its zero value).
+func TestExactObjectRefusesDuplicateAndNullMembers(t *testing.T) {
+	fields := []string{"deployment_id", "edge_server_id"}
+	if err := exactObject([]byte(`{"deployment_id":"ab","edge_server_id":1}`), fields...); err != nil {
+		t.Fatalf("valid object refused: %v", err)
+	}
+	for _, c := range []string{
+		`{"deployment_id":"ab","deployment_id":"cd","edge_server_id":1}`,
+		`{"deployment_id":"ab","edge_server_id":1,"edge_server_id":2}`,
+		`{"deployment_id":null,"edge_server_id":1}`,
+		`{"deployment_id":"ab","edge_server_id":null}`,
+	} {
+		if exactObject([]byte(c), fields...) == nil {
+			t.Fatalf("accepted %s", c)
+		}
 	}
 }
 
@@ -207,10 +319,10 @@ func TestConnectionAdmissionBeforeAccept(t *testing.T) {
 }
 
 // Socket modes of plan test 4 for the two part-1 sockets: maps 0660 in an
-// owner+group 0770 parent of the map group, status 0600 in an owner-only 0700
+// owner+group 0750 parent of the map group, status 0600 in an owner-only 0700
 // parent. Any other parent mode or group is refused before binding.
 func TestMapAndStatusSocketModes(t *testing.T) {
-	if mapPolicy != (socketPolicy{gid: 2525, dirMode: 0o770, sockMode: 0o660}) || statusPolicy != (socketPolicy{gid: -1, dirMode: 0o700, sockMode: 0o600}) {
+	if mapPolicy != (socketPolicy{gid: 2525, dirMode: 0o750, sockMode: 0o660}) || statusPolicy != (socketPolicy{gid: -1, dirMode: 0o700, sockMode: 0o600}) {
 		t.Fatalf("production socket policies changed: %+v %+v", mapPolicy, statusPolicy)
 	}
 	bind := func(dirMode os.FileMode, name string, p socketPolicy) (string, error) {
@@ -226,7 +338,7 @@ func TestMapAndStatusSocketModes(t *testing.T) {
 		}
 		return path, err
 	}
-	path, err := bind(0o770, "maps.sock", testMapPolicy())
+	path, err := bind(0o750, "maps.sock", testMapPolicy())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,8 +361,8 @@ func TestMapAndStatusSocketModes(t *testing.T) {
 		dirMode os.FileMode
 		policy  socketPolicy
 	}{
-		{"map parent 0700", 0o700, testMapPolicy()}, {"map parent 0750", 0o750, testMapPolicy()}, {"map parent 0775", 0o775, testMapPolicy()},
-		{"map parent of another group", 0o770, otherGroup},
+		{"map parent 0700", 0o700, testMapPolicy()}, {"map parent 0770", 0o770, testMapPolicy()}, {"map parent 0755", 0o755, testMapPolicy()}, {"map parent 0775", 0o775, testMapPolicy()},
+		{"map parent of another group", 0o750, otherGroup},
 		{"status parent 0770", 0o770, status}, {"status parent 0750", 0o750, status}, {"status parent 0711", 0o711, status},
 	} {
 		if _, err := bind(c.dirMode, "x.sock", c.policy); err == nil {
@@ -322,7 +434,7 @@ func TestIdentityWaitingAndFreshnessHealth(t *testing.T) {
 func TestRunWaitingWithoutDatabaseAndConfiguration(t *testing.T) {
 	dir := shortDir(t)
 	cfg := Config{ReplicaDir: filepath.Join(dir, "replica"), IdentityFile: filepath.Join(dir, "replica", "identity.json"), EdgeGateIP: "172.30.1.2", MapSocket: filepath.Join(dir, "maps", "maps.sock"), StatusSocket: filepath.Join(dir, "status", "status.sock"), HealthListen: "127.0.0.1:0"}
-	for p, mode := range map[string]os.FileMode{cfg.ReplicaDir: 0o700, filepath.Dir(cfg.MapSocket): 0o770, filepath.Dir(cfg.StatusSocket): 0o700} {
+	for p, mode := range map[string]os.FileMode{cfg.ReplicaDir: 0o700, filepath.Dir(cfg.MapSocket): 0o750, filepath.Dir(cfg.StatusSocket): 0o700} {
 		if err := os.Mkdir(p, mode); err != nil {
 			t.Fatal(err)
 		}

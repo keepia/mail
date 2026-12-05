@@ -21,11 +21,11 @@ import (
 func mapSocket(t *testing.T, s *service) string {
 	t.Helper()
 	dir := shortDir(t)
-	if err := os.Chmod(dir, 0770); err != nil {
+	if err := os.Chmod(dir, 0750); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(dir, "maps.sock")
-	l, err := privateListener(path, socketPolicy{gid: os.Getegid(), dirMode: 0o770, sockMode: 0o660})
+	l, err := privateListener(path, socketPolicy{gid: os.Getegid(), dirMode: 0o750, sockMode: 0o660})
 	if err != nil {
 		t.Fatal(err)
 	}

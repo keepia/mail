@@ -13,7 +13,6 @@ import (
 	"net"
 	"net/textproto"
 	"os"
-	"runtime"
 	"strings"
 	"time"
 )
@@ -155,10 +154,9 @@ func probe(ctx context.Context, mode string) error {
 				fmt.Println("Postfix SMTP ready")
 				return nil
 			}
-			if ctx.Err() != nil {
+			if !pause(ctx) {
 				return errors.New("fixture SMTP startup deadline")
 			}
-			runtime.Gosched()
 		}
 	case "recipients":
 		return recipients(ctx)
@@ -184,4 +182,16 @@ func probe(ctx context.Context, mode string) error {
 		return errors.New("unknown fixture mode")
 	}
 	return nil
+}
+
+// pause waits a short backoff between startup probes; false once ctx is done.
+func pause(ctx context.Context) bool {
+	t := time.NewTimer(50 * time.Millisecond)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }

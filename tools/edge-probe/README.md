@@ -57,7 +57,7 @@ The Go command is a **test-only** helper, built with `CGO_ENABLED=0 go build
 `tools/edge-postfix-probe`. It is never shipped in an image and never stands in
 for the agent's authenticated replica delivery. All records are synthetic.
 
-- `-mode init-ipc -dir <volume> -dir-mode 0770|0700` gives a fresh volume the
+- `-mode init-ipc -dir <volume> -dir-mode 0750|0700` gives a fresh volume the
   caller's group and the socket parent's mode, never world access.
 - `-mode init-local -dir <volume> -generation N [-partial-route] [-stale]`
   writes `identity.json` and a signed `replica.json` (both 0400) with a locally

@@ -56,7 +56,7 @@ type socketPolicy struct {
 }
 
 var (
-	mapPolicy    = socketPolicy{gid: mapGroup, dirMode: 0o770, sockMode: 0o660}
+	mapPolicy    = socketPolicy{gid: mapGroup, dirMode: 0o750, sockMode: 0o660}
 	statusPolicy = socketPolicy{gid: -1, dirMode: 0o700, sockMode: 0o600}
 )
 

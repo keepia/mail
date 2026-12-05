@@ -32,7 +32,7 @@ A configuration outside these rules is refused before anything is bound.
 
 | Socket | Parent | Socket mode | Group |
 |---|---|---|---|
-| maps | owner 65532, group 2525, mode 0770 | 0660 | 2525 (Postfix's supplementary group) |
+| maps | owner 65532, group 2525, mode 0750 | 0660 | 2525 (Postfix's supplementary group) |
 | status | owner 65532, mode 0700 | 0600 | unchanged (owner only) |
 
 The service runs with the supplementary group 2525. Binding walks the
@@ -40,8 +40,11 @@ parent without following symlinks, checks owner, group and mode on the
 directory descriptor, takes a lock on it and binds relative to that
 descriptor. A second edge process, a live listener, a regular file, a
 foreign socket or a symlink is never removed to force a start; an owned
-stale socket is replaced only after a connection to it is refused. On
-exit the service removes only the socket inode it bound.
+stale socket is replaced only after a connection to it is refused
+(`ECONNREFUSED`; any other dial error, such as `EACCES`, keeps it). The
+socket's inode is recorded right after binding; on exit the service removes
+only that inode. The owner check on an existing socket is not tested: it
+needs a second uid.
 
 The identity file is a closed JSON object with exactly `deployment_id`
 (32 lowercase hex characters) and `edge_server_id` (a positive 64-bit
@@ -110,7 +113,8 @@ The agent reads the edge's applied state from the status socket
 socket's: `GET /status` only (no query, body or other path), no keep-alive,
 at most 4 raw connections (a fifth is closed at accept), 2 handlers at a
 time, a 1 s header deadline and an absolute 2 s deadline per connection,
-4 KiB of headers and at most 4 KiB of response.
+headers bounded by `MaxHeaderBytes: 4096` (net/http allows about 4 KiB
+of slack on top, so roughly 8 KiB in practice) and at most 4 KiB of response.
 
 Schema 1 has exactly these fields; it carries no credentials, routes or
 user data:
@@ -165,7 +169,8 @@ go test -race -count=1 -run '^TestEdgeCommand' ./cmd/keepia-mail
 ```
 
 They cover configuration refusal, socket modes and groups, stale-socket
-recovery, identity sources, the identity wait, connection admission,
+recovery, the parent lock, the refused-only removal and the owned-inode
+cleanup, identity sources and duplicate or null identity members, the identity wait, connection admission,
 netstring framing, the map semantics, the store deadline, status schema 1
 with every refusal code and its admission bounds. Tests wait for signals
 or a fake clock, never for time.

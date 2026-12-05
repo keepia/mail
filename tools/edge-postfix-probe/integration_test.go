@@ -103,13 +103,13 @@ func TestPostfixIntegration(t *testing.T) {
 	// A fresh volume first mounted on the image's /var/lib/keepia/kek takes
 	// its owner 65532 and mode 0700 (part 3 gives the real mount points
 	// these owners). The replica and status parents stay 65532 0700; the map
-	// parent becomes 65532:2525 0770.
+	// parent becomes 65532:2525 0750.
 	seed := func(user, volume string, args ...string) {
 		t.Helper()
 		cmd := []string{"run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m", "--pids-limit", "32", "--user", user, "-v", fixture + ":/fixture-probe:ro", "-v", volume + ":/var/lib/keepia/kek", "--entrypoint", "/fixture-probe", keepia}
 		must(append(cmd, append(args, "-dir", "/var/lib/keepia/kek")...)...)
 	}
-	seed("65532:2525", maps, "-mode", "init-ipc", "-dir-mode", "0770")
+	seed("65532:2525", maps, "-mode", "init-ipc", "-dir-mode", "0750")
 	seed("65532:65532", status, "-mode", "init-ipc", "-dir-mode", "0700")
 	seed("65532:65532", replica, "-mode", "init-ipc", "-dir-mode", "0700")
 	publish := func(generation string, extra ...string) {

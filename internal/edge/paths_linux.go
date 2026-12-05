@@ -120,6 +120,9 @@ func privateListener(path string, p socketPolicy) (net.Listener, error) {
 	}
 	address := fmt.Sprintf("/proc/self/fd/%d/%s", fd, name)
 	if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err == nil {
+		// The owner check has no test: a socket of another uid needs a second
+		// uid, and the tests run unprivileged. A foreign socket is never probed
+		// or removed.
 		if st.Mode&unix.S_IFMT != unix.S_IFSOCK || st.Uid != uint32(os.Geteuid()) {
 			return nil, errPrivatePath
 		} // #nosec G115 -- OS uid
@@ -142,12 +145,19 @@ func privateListener(path string, p socketPolicy) (net.Listener, error) {
 		return nil, errPrivatePath
 	}
 	l.SetUnlinkOnClose(false)
-	// A negative gid keeps the creating process's group (owner-only sockets).
-	if unix.Fchownat(fd, name, os.Geteuid(), p.gid, unix.AT_SYMLINK_NOFOLLOW) != nil || unix.Fchmodat(fd, name, p.sockMode, 0) != nil || unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil {
+	// Record the inode we bound before anything else can touch the name, so
+	// cleanup and the checks below refer to our socket only.
+	if unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK {
 		_ = l.Close()
-		_ = unix.Unlinkat(fd, name, 0)
 		return nil, errPrivatePath
 	}
 	keep = true
-	return &ownedListener{UnixListener: l, fd: fd, name: name, inode: st.Ino}, nil
+	owned := &ownedListener{UnixListener: l, fd: fd, name: name, inode: st.Ino}
+	// A negative gid keeps the creating process's group (owner-only sockets).
+	// After chown and chmod the name must still be the inode we bound.
+	if unix.Fchownat(fd, name, os.Geteuid(), p.gid, unix.AT_SYMLINK_NOFOLLOW) != nil || unix.Fchmodat(fd, name, p.sockMode, 0) != nil || unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW) != nil || st.Ino != owned.inode {
+		_ = owned.Close()
+		return nil, errPrivatePath
+	}
+	return owned, nil
 }
