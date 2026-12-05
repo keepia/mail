@@ -71,6 +71,8 @@ for the agent's authenticated replica delivery. All records are synthetic.
 - `-mode sasl -user U -password-b64 P -phase ok|failed` runs one SASL PLAIN
   exchange on Dovecot's `/run/dovecot/auth-client` inside the Dovecot
   container, with exact password bytes.
+- `-mode cgroup` prints the container's `memory.peak` and `memory.max` (the
+  Dovecot image has no `cat`).
 
 Passwords are `short` for every mailbox except `unicode@` (`päss🔐`) and
 `maximum@` (1024 times `x`).
@@ -86,6 +88,9 @@ capabilities except `SYS_CHROOT`. The Lua script is always
 `deploy/edge/dovecot/keepia.lua`; fixture-only suffixes wrap its functions
 to feed exact password bytes and to report whether the LMTP lookup's
 password field is `{PLAIN}<pass>` (doveadm does not print that field).
+`TestDovecotLoginFlood` runs the production `dovecot.conf` instead, with
+edge Dovecot's Compose limits, against a stand-in for the edge that holds
+its admission's 10 verifications.
 `TestDovecotSoak` is opt-in (`KEEPIA_EDGE_SOAK=<rounds>`); its factor arms
 (`KEEPIA_EDGE_SOAK_ARM`) and the per-operation record
 (`KEEPIA_EDGE_SOAK_OUT`) are step 0's investigation of #4.

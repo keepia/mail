@@ -17,6 +17,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -35,7 +36,7 @@ type settings struct {
 
 func main() {
 	var s settings
-	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health, status, counters or sasl (synthetic fixtures only)")
+	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health, status, counters, sasl or cgroup (synthetic fixtures only)")
 	flag.StringVar(&s.dir, "dir", "/var/lib/keepia-edge", "owned private directory (replica or socket parent)")
 	flag.StringVar(&s.dirMode, "dir-mode", "0750", "init-ipc: socket parent mode, 0750 (auth, maps) or 0700 (status)")
 	flag.StringVar(&s.edgeIP, "edge-gate-ip", "172.30.1.2", "configured private edge-gate IPv4")
@@ -68,6 +69,8 @@ func run(s settings) error {
 		return countersStream()
 	case "sasl":
 		return saslProbe(s)
+	case "cgroup":
+		return cgroupMemory()
 	}
 	return errors.New("unknown fixture mode")
 }
@@ -86,6 +89,20 @@ func initIPC(s settings) error {
 }
 
 func pointer[T any](v T) *T { return &v }
+
+// cgroupMemory prints the container's memory peak and limit in bytes (the
+// fixture images have no cat).
+func cgroupMemory() error {
+	for _, name := range []string{"/sys/fs/cgroup/memory.peak", "/sys/fs/cgroup/memory.max"} {
+		raw, err := os.ReadFile(name) // #nosec G304 -- one of two fixed cgroup files.
+		name = filepath.Base(name)
+		if err != nil {
+			return fmt.Errorf("%s unreadable", name)
+		}
+		fmt.Printf("%s=%s\n", name, strings.TrimSpace(string(raw)))
+	}
+	return nil
+}
 
 // fixturePayload: canonical, alias and inactive domains, disabled and
 // protocol-disabled mailboxes, explicit, inactive and all-disabled aliases,

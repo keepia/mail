@@ -57,12 +57,12 @@ func TestDovecotConfiguration(t *testing.T) {
 	if !strings.Contains(base, "lua_file = /etc/dovecot/keepia.lua") || strings.Contains(base, "keepia-tempfail.lua") || strings.Count(base, "passdb ") != 1 {
 		t.Fatalf("production passdb contract: %s", base)
 	}
-	keys := []string{"auth_cache_size", "ssl_client_require_valid_cert", "service/auth-worker/process_limit"}
+	keys := []string{"auth_cache_size", "ssl_client_require_valid_cert", "auth_failure_delay", "service/auth-worker/process_limit"}
 	want := strings.Fields(doveconf(t, "", append([]string{"-h"}, keys...)...))
-	if strings.Join(want, " ") != "0 yes 8" {
+	if strings.Join(want, " ") != "0 yes 2 secs 16" {
 		t.Fatalf("hardening values: %q", want)
 	}
-	weaker := "ssl_client_require_valid_cert = no\nauth_cache_size = 10M\nservice auth-worker {\n  process_limit = 64\n}\n"
+	weaker := "ssl_client_require_valid_cert = no\nauth_cache_size = 10M\nauth_failure_delay = 0\nservice auth-worker {\n  process_limit = 64\n}\n"
 	got := strings.Fields(doveconf(t, weaker, append([]string{"-h"}, keys...)...))
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("a weaker keepia.conf changed the hardening: %q, want %q", got, want)
