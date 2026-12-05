@@ -1,0 +1,224 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/keepia/mail/internal/testwait"
+)
+
+func docker(t *testing.T, args ...string) (string, int) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Limit(t))
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "docker", args...).CombinedOutput()
+	if ctx.Err() != nil {
+		t.Fatal("bounded Docker operation timed out")
+	}
+	if err == nil {
+		return string(out), 0
+	}
+	var e *exec.ExitError
+	if errors.As(err, &e) {
+		return string(out), e.ExitCode()
+	}
+	t.Fatal(err)
+	return "", -1
+}
+
+// build compiles a static binary from the source under test.
+func build(t *testing.T, dir, name, pkg string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Limit(t))
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "build", "-o", path, pkg)
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("static build of %s: %v %s", pkg, err, out)
+	}
+	if err := os.Chmod(path, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// TestPostfixIntegration runs real Postfix against the real edge service
+// (`keepia-mail edge` built from this source) over the private map socket:
+// postmap for all four maps and unauthenticated RCPT and relay checks
+// (plan tests 1 and 3, part-1 cases). Synthetic signed fixtures only; no
+// DATA, no network (every container is network none), no database.
+func TestPostfixIntegration(t *testing.T) {
+	keepia, postfix := os.Getenv("KEEPIA_EDGE_TEST_IMAGE"), os.Getenv("KEEPIA_POSTFIX_TEST_IMAGE")
+	if keepia == "" || postfix == "" {
+		t.Skip("scripts/edge-postfix-test.sh supplies the verified images")
+	}
+	for _, id := range []string{keepia, postfix} {
+		if !strings.HasPrefix(id, "sha256:") || len(id) != 71 {
+			t.Fatal("verified immutable image IDs required")
+		}
+	}
+	bin := t.TempDir()
+	probe := build(t, bin, "edge-postfix-probe", ".")
+	fixture := build(t, bin, "edge-probe", "../edge-probe")
+	edge := build(t, bin, "keepia-mail", "../../cmd/keepia-mail")
+	dir := t.TempDir()
+	if err := os.Chmod(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"main.cf", "master.cf"} {
+		data, err := os.ReadFile(filepath.Join("testdata", name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil { // #nosec G306 -- public fixture configuration
+			t.Fatal(err)
+		}
+	}
+	prefix := fmt.Sprintf("keepia-edge-postfix-%d-%d", os.Getpid(), time.Now().UnixNano())
+	replica, maps, status := prefix+"-replica", prefix+"-maps", prefix+"-status"
+	must := func(args ...string) string {
+		t.Helper()
+		out, code := docker(t, args...)
+		if code != 0 {
+			t.Fatalf("docker %s: exit %d %s", args[0], code, out)
+		}
+		return strings.TrimSpace(out)
+	}
+	for _, volume := range []string{replica, maps, status} {
+		must("volume", "create", volume)
+		t.Cleanup(func() {
+			if out, code := docker(t, "volume", "rm", volume); code != 0 {
+				t.Error(out)
+			}
+		})
+	}
+	// A fresh volume first mounted on the image's /var/lib/keepia/kek takes
+	// its owner 65532 and mode 0700 (part 3 gives the real mount points
+	// these owners). The replica and status parents stay 65532 0700; the map
+	// parent becomes 65532:2525 0750.
+	seed := func(user, volume string, args ...string) {
+		t.Helper()
+		cmd := []string{"run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m", "--pids-limit", "32", "--user", user, "-v", fixture + ":/fixture-probe:ro", "-v", volume + ":/var/lib/keepia/kek", "--entrypoint", "/fixture-probe", keepia}
+		must(append(cmd, append(args, "-dir", "/var/lib/keepia/kek")...)...)
+	}
+	seed("65532:2525", maps, "-mode", "init-ipc", "-dir-mode", "0750")
+	seed("65532:65532", status, "-mode", "init-ipc", "-dir-mode", "0700")
+	seed("65532:65532", replica, "-mode", "init-ipc", "-dir-mode", "0700")
+	publish := func(generation string, extra ...string) {
+		t.Helper()
+		t.Log(must(append([]string{"run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m", "--pids-limit", "32", "--user", "65532:65532", "-v", fixture + ":/fixture-probe:ro", "-v", replica + ":/var/lib/keepia/kek", "--entrypoint", "/fixture-probe", keepia, "-mode", "init-local", "-dir", "/var/lib/keepia/kek", "-generation", generation}, extra...)...))
+	}
+	start := func(name string, args ...string) {
+		t.Helper()
+		cmd := []string{"run", "-d", "--pull", "never", "--name", name, "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"}
+		must(append(cmd, args...)...)
+		t.Cleanup(func() {
+			if t.Failed() {
+				state, _ := docker(t, "inspect", "--format", "{{json .State}}", name)
+				t.Log(state)
+				out, _ := docker(t, "logs", name)
+				t.Log(out)
+			}
+			_, _ = docker(t, "rm", "-f", "-v", name)
+		})
+	}
+	edgeName, postName := prefix+"-edge", prefix+"-postfix"
+	start(edgeName, "--memory", "384m", "--cpus", "2", "--pids-limit", "128", "--user", "65532:65532", "--group-add", "2525", "-e", "GOMAXPROCS=2", "-e", "GOMEMLIMIT=256MiB",
+		"-v", edge+":/keepia-mail:ro", "-v", fixture+":/fixture-probe:ro", "-v", replica+":/var/lib/keepia-edge:ro", "-v", maps+":/run/keepia-edge-maps", "-v", status+":/run/keepia-edge-status",
+		"--entrypoint", "/keepia-mail", keepia, "edge", "--edge-gate-ip", "172.30.1.2")
+	edgeCheck := func(mode, phase, generation string) {
+		t.Helper()
+		t.Log(must("exec", edgeName, "/fixture-probe", "-mode", mode, "-phase", phase, "-generation", generation))
+	}
+	edgeCheck("health", "waiting", "0")
+	edgeCheck("status", "waiting", "0")
+	start(postName, "--memory", "128m", "--pids-limit", "128", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE", "--cap-add", "FOWNER", "--cap-add", "SETUID", "--cap-add", "SETGID",
+		"--tmpfs", "/var/spool/postfix:rw,nosuid,size=16m", "--tmpfs", "/var/lib/postfix:rw,nosuid,size=8m,uid=10025,gid=10025", "--tmpfs", "/run:rw,nosuid,size=8m",
+		"-v", dir+"/main.cf:/etc/postfix/main.cf:ro", "-v", dir+"/master.cf:/etc/postfix/master.cf:ro", "-v", probe+":/probe:ro", "-v", maps+":/run/keepia-edge-maps:ro",
+		"--entrypoint", "/usr/bin/tini", postfix, "--", "/bin/sh", "-c", "postfix check && exec /usr/lib/postfix/sbin/master -d")
+	t.Log(must("exec", postName, "/probe", "-mode", "ready"))
+	if id := must("exec", postName, "id", "postfix"); !strings.Contains(id, "uid=10025(") || !strings.Contains(id, "2525(") {
+		t.Fatalf("Postfix caller identity: %s", id)
+	}
+	query := func(table, key, want string) {
+		t.Helper()
+		out, code := docker(t, "exec", postName, "postmap", "-q", key, "socketmap:unix:/run/keepia-edge-maps/maps.sock:"+table)
+		exit := 0
+		if want == "" {
+			exit = 1
+		}
+		if code != exit || strings.TrimSpace(out) != want {
+			t.Fatalf("postmap %s %s: exit %d output %q, want exit %d %q", table, key, code, out, exit, want)
+		}
+	}
+	// A temporary map failure is an error, never a silent NOTFOUND.
+	queryTemp := func(table, key string) {
+		t.Helper()
+		out, code := docker(t, "exec", postName, "postmap", "-q", key, "socketmap:unix:/run/keepia-edge-maps/maps.sock:"+table)
+		if code == 0 || !strings.Contains(out, "fatal") {
+			t.Fatalf("postmap %s %s: exit %d output %q, want a temporary failure", table, key, code, out)
+		}
+	}
+	tempAll := func() {
+		t.Helper()
+		queryTemp("domains", "example.test")
+		queryTemp("domains", "foreign.test")
+		queryTemp("mailboxes", "one@example.test")
+		queryTemp("aliases", "list@example.test")
+		queryTemp("sender_logins", "send@example.test")
+		t.Log(must("exec", postName, "/probe", "-mode", "unavailable"))
+	}
+	// Plan test 1: no identity and no replica.
+	tempAll()
+	publish("1")
+	edgeCheck("health", "ready", "1")
+	edgeCheck("status", "ready", "1")
+	query("domains", "example.test", "1")
+	query("domains", "alias.test", "1")
+	query("domains", "inactive.test", "1")
+	query("domains", "foreign.test", "")
+	query("mailboxes", "one@example.test", "1")
+	query("mailboxes", "disabled@example.test", "")
+	query("mailboxes", "one@inactive.test", "")
+	query("aliases", "list@example.test", "one@example.test")
+	query("aliases", "inactive@example.test", "one@example.test")
+	query("aliases", "empty@example.test", "")
+	query("aliases", "disabled@example.test", "")
+	query("aliases", "@example.test", "")
+	query("aliases", "missing@other.test", "")
+	query("sender_logins", "send@example.test", "one@example.test")
+	query("sender_logins", "list@example.test", "")
+	query("sender_logins", "one@alias.test", "one@example.test")
+	t.Log(must("exec", postName, "/probe", "-mode", "recipients"))
+	publish("2", "-partial-route")
+	edgeCheck("health", "ready", "2")
+	t.Log(must("exec", postName, "/probe", "-mode", "partial"))
+	// Plan test 1: past the store deadline every map tempfails and status says expired.
+	publish("3", "-stale")
+	edgeCheck("health", "expired", "3")
+	edgeCheck("status", "expired", "3")
+	tempAll()
+	publish("4")
+	edgeCheck("health", "ready", "4")
+	edgeCheck("status", "ready", "4")
+	t.Log(must("exec", postName, "/probe", "-mode", "recipients"))
+	must("stop", edgeName)
+	t.Log(must("exec", postName, "/probe", "-mode", "unavailable"))
+	must("start", edgeName)
+	edgeCheck("health", "ready", "4")
+	t.Log(must("exec", postName, "/probe", "-mode", "recipients"))
+	for _, name := range []string{edgeName, postName} {
+		if got := must("inspect", "--format", "{{.State.OOMKilled}} {{.RestartCount}}", name); got != "false 0" {
+			t.Fatalf("fixture OOM/restart %s: %s", name, got)
+		}
+	}
+	t.Log("Postfix maps, RCPT and relay checks passed against the real edge service. No DATA sent.")
+}

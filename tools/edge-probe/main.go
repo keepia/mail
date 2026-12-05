@@ -1,0 +1,267 @@
+// Command edge-probe writes and checks bounded synthetic edge fixtures for
+// integration tests. It is never copied into a production image and never
+// stands in for the agent's authenticated replica delivery.
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/keepia/mail/internal/edgereplica"
+	"github.com/keepia/mail/internal/pki"
+	"github.com/keepia/mail/internal/privatefile"
+)
+
+type settings struct {
+	mode, dir, edgeIP, storeIP, phase, dirMode string
+	generation                                 uint64
+	stale, partialRoute                        bool
+}
+
+func main() {
+	var s settings
+	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health or status (synthetic fixtures only)")
+	flag.StringVar(&s.dir, "dir", "/var/lib/keepia-edge", "owned private directory (replica or socket parent)")
+	flag.StringVar(&s.dirMode, "dir-mode", "0750", "init-ipc: socket parent mode, 0750 (maps) or 0700 (status)")
+	flag.StringVar(&s.edgeIP, "edge-gate-ip", "172.30.1.2", "configured private edge-gate IPv4")
+	flag.StringVar(&s.storeIP, "store-gate-ip", "10.20.0.1", "fixture store-gate IPv4")
+	flag.Uint64Var(&s.generation, "generation", 1, "fixture publication generation")
+	flag.BoolVar(&s.stale, "stale", false, "init-local: material already past its store deadline")
+	flag.BoolVar(&s.partialRoute, "partial-route", false, "init-local: an alias with an eligible but unroutable target")
+	flag.StringVar(&s.phase, "phase", "ready", "health or status phase: waiting, ready or expired")
+	flag.Parse()
+	if err := run(s); err != nil {
+		fmt.Fprintln(os.Stderr, "FAIL edge-probe:", err)
+		os.Exit(1)
+	}
+}
+
+func run(s settings) error {
+	switch s.mode {
+	case "init-ipc":
+		return initIPC(s)
+	case "init-local":
+		return initLocal(s)
+	case "health":
+		return waitHealth(s)
+	case "status":
+		return waitStatus(s)
+	}
+	return errors.New("unknown fixture mode")
+}
+
+// initIPC gives a fresh volume (owner 65532, 0700 from the image's mount
+// point) the socket parent's group and mode. It never makes it world-accessible.
+func initIPC(s settings) error {
+	mode, err := strconv.ParseUint(s.dirMode, 8, 32)
+	if err != nil || (mode != 0o750 && mode != 0o700) {
+		return errors.New("socket parent mode must be 0750 or 0700")
+	}
+	if err := os.Chown(s.dir, -1, os.Getgid()); err != nil {
+		return fmt.Errorf("socket parent group: %w", err)
+	}
+	return os.Chmod(s.dir, os.FileMode(mode)) // #nosec G302 -- owner and group only, never world.
+}
+
+func pointer[T any](v T) *T { return &v }
+
+// fixturePayload: canonical, alias and inactive domains, disabled and
+// protocol-disabled mailboxes, explicit, inactive and all-disabled aliases,
+// an active catch-all, a second group with an inactive catch-all, send-as.
+func fixturePayload(ip, storeIP string) edgereplica.Payload {
+	sum := sha256.Sum256([]byte("synthetic" + "synthetic-salt"))
+	hash := "{SSHA256}" + base64.StdEncoding.EncodeToString(append(sum[:], []byte("synthetic-salt")...))
+	p := edgereplica.Payload{
+		Groups:       []edgereplica.Group{{ID: 1, Name: "fixture"}, {ID: 2, Name: "other"}},
+		Domains:      []edgereplica.Domain{{ID: 1, GroupID: 1, Name: "example.test", Active: true}, {ID: 2, GroupID: 1, Name: "inactive.test"}, {ID: 3, GroupID: 2, Name: "other.test", Active: true}},
+		AliasDomains: []edgereplica.AliasDomain{{ID: 1, DomainID: 1, Name: "alias.test", Active: true}},
+		Stores:       []edgereplica.Store{{ID: 1, ServerID: 1, GateName: "s1.store.keepia.internal", GateIPv4: pointer(storeIP), EgressPort: pointer(20000), State: "active"}},
+		Mailboxes:    []edgereplica.Mailbox{},
+		Aliases: []edgereplica.Alias{
+			{ID: 1, DomainID: 1, LocalPart: pointer("list"), Active: true, Targets: []int64{1}},
+			{ID: 2, DomainID: 1, LocalPart: pointer("inactive"), Targets: []int64{1}},
+			{ID: 3, DomainID: 1, LocalPart: pointer("empty"), Active: true, Targets: []int64{4}},
+			{ID: 4, DomainID: 1, Active: true, Targets: []int64{1}},
+			{ID: 5, DomainID: 3, Targets: []int64{9}},
+		},
+		SendAs: []edgereplica.SendAs{{ID: 1, MailboxID: 1, DomainID: 1, LocalPart: pointer("send"), Active: true}},
+		Role:   edgereplica.Role{EdgeGateIPv4: ip, MasterUser: "keepia-master", MasterPassword: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))},
+	}
+	for i, item := range []struct {
+		name   string
+		domain int64
+	}{{"one", 1}, {"unicode", 1}, {"maximum", 1}, {"disabled", 1}, {"noimap", 1}, {"nopop3", 1}, {"nosmtp", 1}, {"one", 2}, {"other", 3}} {
+		m := edgereplica.Mailbox{ID: int64(i + 1), DomainID: item.domain, LocalPart: item.name, StoreID: 1, PasswordHash: hash, IMAP: true, POP3: true, SMTP: true, State: "active"}
+		switch item.name {
+		case "disabled":
+			m.State = "disabled"
+		case "noimap":
+			m.IMAP = false
+		case "nopop3":
+			m.POP3 = false
+		case "nosmtp":
+			m.SMTP = false
+		}
+		p.Mailboxes = append(p.Mailboxes, m)
+	}
+	return p
+}
+
+// initLocal writes identity.json and replica.json (owner-only 0400) with a
+// locally created store-client anchor. -stale backdates the material so the
+// publication loads past its store deadline.
+func initLocal(s settings) error {
+	now := time.Now()
+	id := edgereplica.Identity{DeploymentID: strings.Repeat("07", 16), EdgeServerID: 2, EdgeGateIP: s.edgeIP}
+	p := fixturePayload(s.edgeIP, s.storeIP)
+	if s.partialRoute {
+		p.Stores = append(p.Stores, edgereplica.Store{ID: 2, ServerID: 3, GateName: "s2.store.keepia.internal", State: "joining"})
+		p.Mailboxes = append(p.Mailboxes, edgereplica.Mailbox{ID: 10, DomainID: 1, LocalPart: "unavailable", StoreID: 2, PasswordHash: p.Mailboxes[0].PasswordHash, IMAP: true, POP3: true, SMTP: true, State: "active"})
+		p.Aliases = append(p.Aliases, edgereplica.Alias{ID: 6, DomainID: 1, LocalPart: pointer("partial"), Active: true, Targets: []int64{1, 10}})
+	}
+	stamp := now
+	if s.stale {
+		stamp = now.Add(-6*24*time.Hour - time.Minute)
+	}
+	a, err := pki.NewAnchor(pki.AnchorStoreClient, bytes.Repeat([]byte{7}, 16), stamp)
+	if err != nil {
+		return err
+	}
+	crl, err := pki.CreateCRL(a, 1, nil, stamp)
+	if err != nil {
+		return err
+	}
+	p.Role.StoreClientMaterial = edgereplica.Material{Generation: s.generation, AnchorDER: base64.StdEncoding.EncodeToString(a.Cert.Raw), CRLDER: base64.StdEncoding.EncodeToString(crl)}
+	raw, err := edgereplica.Encode(id, s.generation, p, now)
+	if err != nil {
+		return err
+	}
+	d, err := privatefile.Open(s.dir)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	if err = d.Lock(); err != nil {
+		return err
+	}
+	identity, _ := json.Marshal(struct {
+		DeploymentID string `json:"deployment_id"`
+		EdgeServerID int64  `json:"edge_server_id"`
+	}{id.DeploymentID, id.EdgeServerID})
+	if err = d.Write("identity.json", identity, 0o400); err != nil {
+		return err
+	}
+	if err = d.Write("replica.json", raw, 0o400); err != nil {
+		return err
+	}
+	fmt.Printf("fixture generation=%d bytes=%d sha256=%x stale=%t partial=%t (not agent delivery)\n", s.generation, len(raw), sha256.Sum256(raw), s.stale, s.partialRoute)
+	return nil
+}
+
+// poll repeats one bounded local read until check accepts it or 20 s pass.
+func poll(what string, read func(context.Context) (string, error), check func(string) bool) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	last := ""
+	for {
+		got, err := read(ctx)
+		if err == nil {
+			last = got
+			if check(got) {
+				fmt.Println(what+":", got)
+				return nil
+			}
+		}
+		if !pause(ctx) {
+			return fmt.Errorf("%s not reached, last %q", what, last)
+		}
+	}
+}
+
+// pause waits a short backoff between polls; false once ctx is done.
+func pause(ctx context.Context) bool {
+	t := time.NewTimer(50 * time.Millisecond)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+func get(ctx context.Context, client *http.Client, url string) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 4097))
+	if err != nil || len(b) > 4096 {
+		return "", errors.New("bounded body")
+	}
+	return strconv.Itoa(resp.StatusCode) + " " + strings.TrimSpace(string(b)), nil
+}
+
+// waitHealth reads the loopback /healthz inside the edge container.
+func waitHealth(s settings) error {
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	defer client.CloseIdleConnections()
+	g := strconv.FormatUint(s.generation, 10)
+	want := map[string]func(string) bool{
+		"waiting": func(b string) bool { return strings.HasPrefix(b, "503 ") && strings.Contains(b, `"Loaded":false`) },
+		"ready":   func(b string) bool { return strings.HasPrefix(b, "200 ") && strings.Contains(b, `"Generation":`+g+",") },
+		"expired": func(b string) bool {
+			return strings.HasPrefix(b, "503 ") && strings.Contains(b, `"Generation":`+g+",") && strings.Contains(b, `"StoreReady":false`)
+		},
+	}[s.phase]
+	if want == nil {
+		return errors.New("invalid health phase")
+	}
+	return poll("health "+s.phase, func(ctx context.Context) (string, error) { return get(ctx, client, "http://127.0.0.1:8083/healthz") }, want)
+}
+
+// waitStatus reads the status socket (schema 1) inside the edge container.
+func waitStatus(s settings) error {
+	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", "/run/keepia-edge-status/status.sock")
+		}}}
+	g := strconv.FormatUint(s.generation, 10)
+	want := map[string]func(string) bool{
+		"waiting": func(b string) bool {
+			return strings.Contains(b, `"ready":false,"applied_generation":null,`) && strings.Contains(b, `"refusal_code":"waiting"`)
+		},
+		"ready": func(b string) bool {
+			return strings.Contains(b, `"ready":true,"applied_generation":`+g+",") && strings.Contains(b, `"refusal_code":""`)
+		},
+		"expired": func(b string) bool {
+			return strings.Contains(b, `"ready":false,"applied_generation":`+g+",") && strings.Contains(b, `"refusal_code":"expired"`)
+		},
+	}[s.phase]
+	if want == nil {
+		return errors.New("invalid status phase")
+	}
+	return poll("status "+s.phase, func(ctx context.Context) (string, error) {
+		return get(ctx, client, "http://keepia-edge.invalid/status")
+	}, func(b string) bool {
+		return strings.HasPrefix(b, "200 ") && want(b)
+	})
+}

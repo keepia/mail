@@ -39,7 +39,11 @@ type Loader struct {
 	timer       Timer
 	expired     bool
 	reloadError string
-	closed      bool
+	// refused is set by a refused candidate (invalid, rollback, mixed bytes at
+	// one generation, empty after nonempty, unreadable file) and cleared only
+	// by a candidate that is applied or equals the applied one.
+	refused bool
+	closed  bool
 }
 
 // NewLoader pins a local identity and clock for this process lifetime.
@@ -65,7 +69,7 @@ func (l *Loader) load(data []byte) error {
 	next, err := decode(data, l.id, l.clock.Now())
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	fail := func() error { l.reloadError = "replica reload refused"; return errInvalid }
+	fail := func() error { l.reloadError = "replica reload refused"; l.refused = true; return errInvalid }
 	if l.closed || err != nil {
 		return fail()
 	}
@@ -78,6 +82,7 @@ func (l *Loader) load(data []byte) error {
 				return fail()
 			}
 			l.reloadError = ""
+			l.refused = false
 			return nil
 		}
 		if len(old.mailboxes) > 0 && len(next.mailboxes) == 0 {
@@ -94,6 +99,7 @@ func (l *Loader) load(data []byte) error {
 	l.current = next
 	l.expired = false
 	l.reloadError = ""
+	l.refused = false
 	l.latchLocked()
 	if !l.expired {
 		deadline := minTime(next.material.readyUntil, next.material.anchor.NotAfter)
@@ -157,6 +163,37 @@ func (l *Loader) Health() Health {
 	return h
 }
 
+// Receipt is the applied-state view the edge status socket reports. SHA256 is
+// the digest of the applied replica.json bytes; a refused candidate leaves the
+// applied generation, digest and deadline unchanged and only sets Refused.
+type Receipt struct {
+	Loaded        bool
+	Generation    uint64
+	SHA256        [32]byte
+	StoreDeadline time.Time
+	StoreReady    bool
+	Expired       bool
+	Refused       bool
+}
+
+// Receipt checks time on every call, like Health, and latches the expiry.
+func (l *Loader) Receipt() Receipt {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.latchLocked()
+	r := Receipt{Refused: l.refused}
+	if l.current != nil && !l.closed {
+		m := l.current.material
+		r.Loaded = true
+		r.Generation = l.current.generation
+		r.SHA256 = l.current.digest
+		r.StoreDeadline = minTime(m.readyUntil, m.anchor.NotAfter)
+		r.StoreReady = l.readyLocked()
+		r.Expired = l.expired
+	}
+	return r
+}
+
 // Close stops the owned timer and retires its snapshot. It is safe to repeat.
 func (l *Loader) Close() {
 	l.mu.Lock()
@@ -178,6 +215,10 @@ func (l *Loader) Reload(dir string) error {
 	if err != nil {
 		l.mu.Lock()
 		l.reloadError = "replica file unavailable"
+		// An absent file is no candidate; anything else present is refused.
+		if !errors.Is(err, errAbsent) {
+			l.refused = true
+		}
 		l.mu.Unlock()
 		return errors.New("replica file unavailable")
 	}

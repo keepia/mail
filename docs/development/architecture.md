@@ -514,8 +514,11 @@ a documented fallback only if a later image drops the Lua module; the 2.4.5
 image has it (review 1, measured).
 
 The bounded version1 replica and read-only lookup primitives are specified in
-[Edge contracts](edge-contracts.md) (#99 part1). The service, real agent
-publication and production role configuration remain separate acceptance work.
+[Edge contracts](edge-contracts.md) (#99 part1). The service is
+`keepia-mail edge` ([Edge service](edge-service.md), keepia/mail#4): its core,
+socketmaps and status socket are part 1 (keepia/mail#33); Dovecot
+authentication, the Compose role, real agent publication (keepia/mail#2) and
+production Postfix wiring (keepia/mail#5) remain separate acceptance work.
 
 ## 4. Authentication: who verifies passwords
 

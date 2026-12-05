@@ -1,0 +1,30 @@
+# Synthetic edge-postfix-probe fixture only (keepia/mail#33). No DATA is
+# sent and no production role is configured: production map wiring is
+# keepia/mail#5. Every listener stays inside a network-none container.
+compatibility_level = 3.6
+myhostname = edge-fixture.invalid
+myorigin = edge-fixture.invalid
+mydestination = localhost
+inet_interfaces = loopback-only
+inet_protocols = ipv4
+mynetworks =
+relay_domains =
+maillog_file = /dev/stdout
+default_process_limit = 16
+smtp_dns_support_level = disabled
+smtp_host_lookup = native
+default_transport = retry:4.3.2 fixture does not deliver mail
+relay_transport = retry:4.3.2 fixture does not deliver mail
+virtual_transport = lmtp:unix:/run/fixture-no-delivery
+virtual_mailbox_domains = socketmap:unix:/run/keepia-edge-maps/maps.sock:domains
+virtual_mailbox_maps = socketmap:unix:/run/keepia-edge-maps/maps.sock:mailboxes
+virtual_alias_maps = socketmap:unix:/run/keepia-edge-maps/maps.sock:aliases
+smtpd_sender_login_maps = socketmap:unix:/run/keepia-edge-maps/maps.sock:sender_logins
+smtpd_delay_reject = no
+smtpd_relay_restrictions = reject_unauth_destination
+smtpd_recipient_restrictions = reject_unlisted_recipient
+smtpd_sasl_auth_enable = no
+smtpd_tls_security_level = none
+strict_rfc821_envelopes = yes
+disable_vrfy_command = yes
+smtpd_helo_required = yes
