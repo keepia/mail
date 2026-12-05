@@ -4,6 +4,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -27,21 +28,25 @@ import (
 
 type settings struct {
 	mode, dir, edgeIP, storeIP, phase, dirMode string
+	user, password64, protocol                 string
 	generation                                 uint64
 	stale, partialRoute                        bool
 }
 
 func main() {
 	var s settings
-	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health or status (synthetic fixtures only)")
+	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health, status, counters or sasl (synthetic fixtures only)")
 	flag.StringVar(&s.dir, "dir", "/var/lib/keepia-edge", "owned private directory (replica or socket parent)")
-	flag.StringVar(&s.dirMode, "dir-mode", "0750", "init-ipc: socket parent mode, 0750 (maps) or 0700 (status)")
+	flag.StringVar(&s.dirMode, "dir-mode", "0750", "init-ipc: socket parent mode, 0750 (auth, maps) or 0700 (status)")
 	flag.StringVar(&s.edgeIP, "edge-gate-ip", "172.30.1.2", "configured private edge-gate IPv4")
 	flag.StringVar(&s.storeIP, "store-gate-ip", "10.20.0.1", "fixture store-gate IPv4")
 	flag.Uint64Var(&s.generation, "generation", 1, "fixture publication generation")
 	flag.BoolVar(&s.stale, "stale", false, "init-local: material already past its store deadline")
 	flag.BoolVar(&s.partialRoute, "partial-route", false, "init-local: an alias with an eligible but unroutable target")
-	flag.StringVar(&s.phase, "phase", "ready", "health or status phase: waiting, ready or expired")
+	flag.StringVar(&s.phase, "phase", "ready", "health or status phase (waiting, ready, expired) or SASL verdict (ok, failed, tempfail)")
+	flag.StringVar(&s.user, "user", "one@example.test", "sasl: synthetic login")
+	flag.StringVar(&s.password64, "password-b64", "c2hvcnQ=", "sasl: synthetic password bytes, base64")
+	flag.StringVar(&s.protocol, "protocol", "smtp", "sasl: service")
 	flag.Parse()
 	if err := run(s); err != nil {
 		fmt.Fprintln(os.Stderr, "FAIL edge-probe:", err)
@@ -59,6 +64,10 @@ func run(s settings) error {
 		return waitHealth(s)
 	case "status":
 		return waitStatus(s)
+	case "counters":
+		return countersStream()
+	case "sasl":
+		return saslProbe(s)
 	}
 	return errors.New("unknown fixture mode")
 }
@@ -81,9 +90,13 @@ func pointer[T any](v T) *T { return &v }
 // fixturePayload: canonical, alias and inactive domains, disabled and
 // protocol-disabled mailboxes, explicit, inactive and all-disabled aliases,
 // an active catch-all, a second group with an inactive catch-all, send-as.
+// Passwords: "short" for every mailbox except unicode@ ("päss🔐") and
+// maximum@ (1024 bytes of "x").
 func fixturePayload(ip, storeIP string) edgereplica.Payload {
-	sum := sha256.Sum256([]byte("synthetic" + "synthetic-salt"))
-	hash := "{SSHA256}" + base64.StdEncoding.EncodeToString(append(sum[:], []byte("synthetic-salt")...))
+	hash := func(pw string) string {
+		sum := sha256.Sum256([]byte(pw + "synthetic-salt"))
+		return "{SSHA256}" + base64.StdEncoding.EncodeToString(append(sum[:], []byte("synthetic-salt")...))
+	}
 	p := edgereplica.Payload{
 		Groups:       []edgereplica.Group{{ID: 1, Name: "fixture"}, {ID: 2, Name: "other"}},
 		Domains:      []edgereplica.Domain{{ID: 1, GroupID: 1, Name: "example.test", Active: true}, {ID: 2, GroupID: 1, Name: "inactive.test"}, {ID: 3, GroupID: 2, Name: "other.test", Active: true}},
@@ -101,10 +114,14 @@ func fixturePayload(ip, storeIP string) edgereplica.Payload {
 		Role:   edgereplica.Role{EdgeGateIPv4: ip, MasterUser: "keepia-master", MasterPassword: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))},
 	}
 	for i, item := range []struct {
-		name   string
-		domain int64
-	}{{"one", 1}, {"unicode", 1}, {"maximum", 1}, {"disabled", 1}, {"noimap", 1}, {"nopop3", 1}, {"nosmtp", 1}, {"one", 2}, {"other", 3}} {
-		m := edgereplica.Mailbox{ID: int64(i + 1), DomainID: item.domain, LocalPart: item.name, StoreID: 1, PasswordHash: hash, IMAP: true, POP3: true, SMTP: true, State: "active"}
+		name, pw string
+		domain   int64
+	}{
+		{"one", "short", 1}, {"unicode", "päss🔐", 1}, {"maximum", strings.Repeat("x", 1024), 1},
+		{"disabled", "short", 1}, {"noimap", "short", 1}, {"nopop3", "short", 1}, {"nosmtp", "short", 1},
+		{"one", "short", 2}, {"other", "short", 3},
+	} {
+		m := edgereplica.Mailbox{ID: int64(i + 1), DomainID: item.domain, LocalPart: item.name, StoreID: 1, PasswordHash: hash(item.pw), IMAP: true, POP3: true, SMTP: true, State: "active"}
 		switch item.name {
 		case "disabled":
 			m.State = "disabled"
@@ -238,12 +255,16 @@ func waitHealth(s settings) error {
 	return poll("health "+s.phase, func(ctx context.Context) (string, error) { return get(ctx, client, "http://127.0.0.1:8083/healthz") }, want)
 }
 
-// waitStatus reads the status socket (schema 1) inside the edge container.
-func waitStatus(s settings) error {
-	client := &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true,
+func statusClient() *http.Client {
+	return &http.Client{Timeout: 2 * time.Second, Transport: &http.Transport{Proxy: nil, DisableKeepAlives: true,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", "/run/keepia-edge-status/status.sock")
 		}}}
+}
+
+// waitStatus reads the status socket (schema 1) inside the edge container.
+func waitStatus(s settings) error {
+	client := statusClient()
 	g := strconv.FormatUint(s.generation, 10)
 	want := map[string]func(string) bool{
 		"waiting": func(b string) bool {
@@ -264,4 +285,26 @@ func waitStatus(s settings) error {
 	}, func(b string) bool {
 		return strings.HasPrefix(b, "200 ") && want(b)
 	})
+}
+
+// countersStream answers each stdin line with one line holding the status
+// socket's counters object, so a test can read counter deltas around every
+// operation without starting a process per read.
+func countersStream() error {
+	client := statusClient()
+	in := bufio.NewScanner(os.Stdin)
+	for in.Scan() {
+		body, err := get(context.Background(), client, "http://keepia-edge.invalid/status")
+		code, raw, _ := strings.Cut(body, " ")
+		var st struct {
+			Counters json.RawMessage `json:"counters"`
+		}
+		if err != nil || code != "200" || json.Unmarshal([]byte(raw), &st) != nil || len(st.Counters) == 0 {
+			return errors.New("invalid status response")
+		}
+		if _, err = fmt.Printf("%s\n", st.Counters); err != nil {
+			return err
+		}
+	}
+	return in.Err()
 }

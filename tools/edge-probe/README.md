@@ -50,11 +50,11 @@ synthetic `a` bytes, using the same network-none invocation as
 `scripts/edge-password-test.sh`. These independently reproduced both original
 upstream Go checker panics before the repair.
 
-## Edge service fixtures (keepia/mail#33)
+## Edge service fixtures (keepia/mail#33, #34)
 
 The Go command is a **test-only** helper, built with `CGO_ENABLED=0 go build
 -o <owned-output> ./tools/edge-probe` and mounted into verified images by
-`tools/edge-postfix-probe`. It is never shipped in an image and never stands in
+this package's Dovecot tests and `tools/edge-postfix-probe`. It is never shipped in an image and never stands in
 for the agent's authenticated replica delivery. All records are synthetic.
 
 - `-mode init-ipc -dir <volume> -dir-mode 0750|0700` gives a fresh volume the
@@ -66,3 +66,26 @@ for the agent's authenticated replica delivery. All records are synthetic.
 - `-mode health|status -phase waiting|ready|expired -generation N` waits,
   bounded to 20 s, for that state on the loopback health endpoint or the
   status socket inside the edge container.
+- `-mode counters` prints the status socket's counters as one JSON line for
+  every line read from stdin (the tests' long-lived counter reader).
+- `-mode sasl -user U -password-b64 P -phase ok|failed` runs one SASL PLAIN
+  exchange on Dovecot's `/run/dovecot/auth-client` inside the Dovecot
+  container, with exact password bytes.
+
+Passwords are `short` for every mailbox except `unicode@` (`päss🔐`) and
+`maximum@` (1024 times `x`).
+
+## Dovecot tests (keepia/mail#34)
+
+`scripts/edge-test.sh` runs the `TestDovecot*` tests with the Dovecot image
+Compose pins (`docker-compose.yml`) and the verified Keepia image as runtime
+root for the `keepia-mail` binary built from the checkout. The Dovecot
+container runs as 1000 with only the auth socket's group (2526, or the
+test's own group against the fake peer), read-only, `network=none`, without
+capabilities except `SYS_CHROOT`. The Lua script is always
+`deploy/edge/dovecot/keepia.lua`; fixture-only suffixes wrap its functions
+to feed exact password bytes and to report whether the LMTP lookup's
+password field is `{PLAIN}<pass>` (doveadm does not print that field).
+`TestDovecotSoak` is opt-in (`KEEPIA_EDGE_SOAK=<rounds>`); its factor arms
+(`KEEPIA_EDGE_SOAK_ARM`) and the per-operation record
+(`KEEPIA_EDGE_SOAK_OUT`) are step 0's investigation of #4.
