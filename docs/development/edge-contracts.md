@@ -4,7 +4,9 @@ This is the v1 contract implemented by `internal/edgereplica` and
 `internal/password` for #99 part 1. It has no listener, role activation,
 production agent/control mutation or selected password-upgrade protocol.
 #98 owns the producer and authenticated delivery; #100 owns service
-configuration. Their integration acceptance remains separate.
+configuration. Their integration acceptance remains separate. The consumer
+of these contracts is the edge service, `keepia-mail edge`
+([Edge service](edge-service.md), keepia/mail#4).
 
 ## Publication and trust
 
@@ -247,7 +249,10 @@ sender: own canonical address, active alias-domain equivalents, and active
 explicit same-group address/domain grants. Active SMTP-enabled mailboxes
 in active domains only. Alias targets acquire no implicit send-as grant.
 An empty reverse path has no ownership identity and confers no relay right.
-Domain/sender metadata remains available after the store CRL margin.
+Domain/sender metadata remains available after the store CRL margin in this
+library. The edge service's socketmaps go further: from the store deadline
+every map, `domains` and `sender_logins` included, answers `TEMP`
+([Edge service](edge-service.md), "Postfix socketmaps").
 
 Authentication is **canonical-mailbox only**. `BeginAuth` never runs
 recipient expansion: alias-domain addresses, explicit aliases and names

@@ -71,8 +71,10 @@ CI runs the jobs `test` (against a `postgres:18` service), `lint` and
 
 The shared edge replica, lookup and password-verifier contracts, including the
 focused native benchmarks and pinned-Dovecot interoperability harness, are in
-[Edge contracts](edge-contracts.md). They do not yet activate the edge service
-or select a production rehash write-back protocol.
+[Edge contracts](edge-contracts.md). They select no production rehash
+write-back protocol. The local edge service, `keepia-mail edge`, with its
+socketmaps, status socket and real-Postfix test, is in
+[Edge service](edge-service.md).
 
 The source publication and operator-addressing foundation is described in
 [Desired-state publication](desired-state-publication.md). Its acceptance is still
