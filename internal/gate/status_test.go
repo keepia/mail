@@ -11,8 +11,10 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -92,6 +94,21 @@ func TestStatusSnapshotDuringSwap(t *testing.T) {
 		t.Fatal("snapshot not advanced")
 	}
 }
+
+// statusSocketPath returns a client path to dir/status.sock that does not depend
+// on the length of dir: Unix socket paths are bounded (108 bytes on Linux, 104
+// on macOS) and t.TempDir() can exceed that under a long TMPDIR. The directory
+// descriptor stays open until the test ends.
+func statusSocketPath(t *testing.T, dir string) string {
+	t.Helper()
+	d, e := os.Open(dir)
+	if e != nil {
+		t.Fatal(e)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	return "/proc/self/fd/" + strconv.Itoa(int(d.Fd())) + "/status.sock"
+}
+
 func TestStatusUnixBoundsAndRequests(t *testing.T) {
 	h := newHarness(t, RoleEdge)
 	p := t.TempDir()
@@ -104,10 +121,13 @@ func TestStatusUnixBoundsAndRequests(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer func() { stop(); h.g.wg.Wait() }()
-	path := filepath.Join(p, "status.sock")
+	path := statusSocketPath(t, p)
 	fi, e := os.Stat(path)
-	if e != nil || fi.Mode().Perm() != 0600 {
+	if e != nil || fi.Mode().Type() != os.ModeSocket || fi.Mode().Perm() != 0600 {
 		t.Fatalf("socket mode: %v %v", fi, e)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); !ok || int(st.Uid) != os.Geteuid() {
+		t.Fatalf("socket owner: %v", fi.Sys())
 	}
 	request := func(raw string) (int, []byte) {
 		t.Helper()
@@ -306,6 +326,7 @@ func TestStatusStallsDoNotBlockForwarding(t *testing.T) {
 	}
 	h.g.cfg.StatusDir = p
 	h.startWith()
+	sock := statusSocketPath(t, p)
 	var held []net.Conn
 	defer func() {
 		for _, c := range held {
@@ -313,7 +334,7 @@ func TestStatusStallsDoNotBlockForwarding(t *testing.T) {
 		}
 	}()
 	for range 4 {
-		c, e := net.DialTimeout("unix", filepath.Join(p, "status.sock"), testwait.Limit(t))
+		c, e := net.DialTimeout("unix", sock, testwait.Limit(t))
 		if e != nil {
 			t.Fatal(e)
 		}
