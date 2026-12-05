@@ -1,0 +1,71 @@
+#!/bin/bash
+# The native workload of keepia-edge (keepia/mail#35): internal/edge's
+# TestEdgeWorkload, compiled from this checkout, in a fresh container per
+# variant with keepia-edge's Compose budget (384 MiB without swap, 2 CPUs
+# at weight 256, pids 128, GOMAXPROCS=2, read-only, uid 65532, no network),
+# run in the verified Keepia image (an ID; nothing is pulled or built).
+#
+# Variants:
+#   gc      the service's strategy (GOMEMLIMIT 256 MiB, arrays left to the
+#           garbage collector); gated
+#   gc-cpu  the same with a CPU competitor at weight 1024 on the same two
+#           CPUs (TestEdgeCPUCompetitor, standing in for edge Dovecot and
+#           Postfix); gated
+#   os      the fallback (debug.FreeOSMemory around each verification);
+#           reported, not gated
+# Prints one edge_workload line per variant.
+set -euo pipefail
+: "${KEEPIA_EDGE_TEST_IMAGE:?set the verified Keepia image ID}"
+[[ $KEEPIA_EDGE_TEST_IMAGE =~ ^sha256:[0-9a-f]{64}$ ]] || { echo 'verified image ID required' >&2; exit 1; }
+gated=" gc gc-cpu "
+variants=${KEEPIA_EDGE_WORKLOAD_VARIANTS:-"gc gc-cpu os"}
+flood=${KEEPIA_EDGE_WORKLOAD:-10}
+cd "$(dirname "$0")/.."
+tmp=$(mktemp -d)
+name="keepia-edge-workload-$$"
+cleanup() {
+  docker rm -f "$name" "$name-cpu" >/dev/null 2>&1 || true
+  rm -rf "$tmp"
+}
+trap cleanup EXIT
+chmod 755 "$tmp"
+CGO_ENABLED=0 GOOS=linux go test -c -trimpath -o "$tmp/edge-test" ./internal/edge
+chmod 555 "$tmp/edge-test"
+budget=(--pull never --network none --cap-drop ALL --security-opt no-new-privileges
+  --user 65532:65532 --read-only --memory 384m --memory-swap 384m --cpus 2 --pids-limit 128
+  --tmpfs /tmp:rw,noexec,nosuid,size=16m,mode=1777 -e GOMAXPROCS=2
+  -v "$tmp/edge-test:/edge-test:ro" --entrypoint /edge-test)
+echo "edge workload: host=$(uname -m) go=$(go env GOARCH) nproc=$(nproc) flood=${flood}s"
+failed=0
+for variant in $variants; do
+  free=${variant%%-*}
+  pin=()
+  if [ "$variant" = gc-cpu ]; then
+    pin=(--cpuset-cpus 0,1)
+    docker run -d --name "$name-cpu" "${budget[@]}" "${pin[@]}" --cpu-shares 1024 -e KEEPIA_EDGE_SPIN=300 \
+      "$KEEPIA_EDGE_TEST_IMAGE" -test.run '^TestEdgeCPUCompetitor$' -test.count=1 -test.timeout=330s >/dev/null
+  fi
+  rc=0
+  docker run --name "$name" "${budget[@]}" "${pin[@]}" --cpu-shares 256 -e GOMEMLIMIT=256MiB \
+    -e "KEEPIA_EDGE_WORKLOAD=$flood" -e "KEEPIA_EDGE_FREE=$free" "$KEEPIA_EDGE_TEST_IMAGE" \
+    -test.run '^TestEdgeWorkload$' -test.count=1 -test.timeout=300s -test.v >"$tmp/result.log" 2>&1 || rc=$?
+  state=$(docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}}' "$name")
+  docker rm -f "$name" >/dev/null
+  competitor=
+  if [ "$variant" = gc-cpu ]; then
+    competitor=$(docker inspect -f '{{.State.Running}}' "$name-cpu")
+    docker rm -f "$name-cpu" >/dev/null
+  fi
+  line=$(grep -o 'edge_workload .*' "$tmp/result.log" || true)
+  # The memory gate ran only if the test read the container's cgroup; the
+  # competitor must still have been spinning at the end.
+  if [ "$rc" = 0 ] && [ "$state" = 'false 0' ] && [ -n "$line" ] && grep -q '^--- PASS: TestEdgeWorkload ' "$tmp/result.log" &&
+    [[ $line =~ \ limit_mib=384\.0\  ]] && [[ $line =~ \ peak_mib=[1-9][0-9]*\.[0-9]\  ]] && [ "$competitor" != false ]; then
+    echo "PASS $variant $line"
+  else
+    echo "FAIL $variant exit=$rc oom/restarts=[$state] competitor=[${competitor:-none}] ${line:-no result line}"
+    grep -E '_test.go:[0-9]+: ' "$tmp/result.log" | sed 's/: edge_workload arch=.*//' | head -8 || true
+    if [[ $gated == *" $variant "* ]]; then failed=1; fi
+  fi
+done
+exit "$failed"

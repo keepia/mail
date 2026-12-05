@@ -50,7 +50,7 @@ synthetic `a` bytes, using the same network-none invocation as
 `scripts/edge-password-test.sh`. These independently reproduced both original
 upstream Go checker panics before the repair.
 
-## Edge service fixtures (keepia/mail#33, #34)
+## Edge service fixtures (keepia/mail#33, #34, #35)
 
 The Go command is a **test-only** helper, built with `CGO_ENABLED=0 go build
 -o <owned-output> ./tools/edge-probe` and mounted into verified images by
@@ -59,10 +59,12 @@ for the agent's authenticated replica delivery. All records are synthetic.
 
 - `-mode init-ipc -dir <volume> -dir-mode 0750|0700` gives a fresh volume the
   caller's group and the socket parent's mode, never world access.
-- `-mode init-local -dir <volume> -generation N [-partial-route] [-stale]`
+- `-mode init-local -dir <volume> -generation N [-partial-route] [-stale] [-argon2id]`
   writes `identity.json` and a signed `replica.json` (both 0400) with a locally
   created store-client anchor. `-partial-route` adds an alias with an
-  unroutable target; `-stale` backdates the material past its store deadline.
+  unroutable target; `-stale` backdates the material past its store deadline;
+  `-argon2id` stores production-cost Argon2id hashes instead of the cheap
+  salted SHA-256 (it needs about 64 MiB per hash while writing).
 - `-mode health|status -phase waiting|ready|expired -generation N` waits,
   bounded to 20 s, for that state on the loopback health endpoint or the
   status socket inside the edge container.
@@ -73,6 +75,18 @@ for the agent's authenticated replica delivery. All records are synthetic.
   container, with exact password bytes.
 - `-mode cgroup` prints the container's `memory.peak` and `memory.max` (the
   Dovecot image has no `cat`).
+- `-mode boundary -service keepia-edge|edge-dovecot|edge-postfix|other` runs
+  inside a container of the Compose template with that container's
+  credentials and mounts: the intended sockets connect with their owners and
+  modes, every other is refused with `ENOENT` or `EACCES`, consumers' socket
+  directories are read-only; in `keepia-edge` the replica directory is
+  read-only and `lo` the only interface, in edge Dovecot every process keeps
+  group 2526 (`scripts/compose-edge-test.sh`, test 22).
+- `-mode imap-hold -count N -hold D -user U -password-b64 P` opens N IMAP
+  connections to `127.0.0.1:143` inside the Dovecot container, logs each in,
+  keeps them open for D and requires a `NOOP` answer afterwards.
+- `-mode lmtp-latency -hold D -user U` times `RCPT TO` in one LMTP session
+  after another on `127.0.0.1:24` for D and fails on `451 4.3.0`.
 
 Passwords are `short` for every mailbox except `unicode@` (`päss🔐`) and
 `maximum@` (1024 times `x`).
@@ -90,7 +104,9 @@ to feed exact password bytes and to report whether the LMTP lookup's
 password field is `{PLAIN}<pass>` (doveadm does not print that field).
 `TestDovecotLoginFlood` runs the production `dovecot.conf` instead, with
 edge Dovecot's Compose limits, against a stand-in for the edge that holds
-its admission's 10 verifications.
+its admission's 10 verifications. `TestDovecotWorkload` runs it against the
+real service with Argon2id hashes under a login flood, 40 held IMAP
+connections and LMTP probes (keepia/mail#35).
 `TestDovecotSoak` is opt-in (`KEEPIA_EDGE_SOAK=<rounds>`); its factor arms
 (`KEEPIA_EDGE_SOAK_ARM`) and the per-operation record
 (`KEEPIA_EDGE_SOAK_OUT`) are step 0's investigation of #4.

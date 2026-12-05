@@ -50,6 +50,7 @@ PYWAIT
 }
 
 gate_cleanup() {
+ edge_bootstrap_cleanup
  local name
  for name in "${project}-gate-hold" "${project}-gate-load" "${project}-gate-backend" "${project}-crl-probe" "${project}-gate-state-init" "${project}-gate-crl-init"; do
   docker rm -f "$name" >/dev/null 2>&1 || true
