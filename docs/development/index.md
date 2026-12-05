@@ -6,6 +6,9 @@ status socket, durable counter reservations and journal/file recovery contract.
 The [agent command](agent.md) and [operator provisioning guide](../operations/agent.md)
 describe private bootstrap, role publication and the remaining activation boundary.
 
+The [stock Dovecot reload measurement](dovecot-reload.md) records how a
+`doveadm reload` behaves within the container limits (#37).
+
 This page grows with the code. It describes the setup, the tests, the
 database migrations, the `km` wrapper and the checks that run on every pull
 request.
