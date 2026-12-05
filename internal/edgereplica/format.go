@@ -155,6 +155,9 @@ type Material struct {
 
 var errInvalid = errors.New("invalid edge replica")
 
+// errAbsent is a missing replica.json in a valid private directory: no candidate.
+var errAbsent = errors.New("edge replica absent")
+
 // Encode serializes a complete publication and applies the consumer's validator.
 // Callers supply sorted arrays and the signed material of that same publication.
 // It does not write a file, allocate a generation or fetch material independently.

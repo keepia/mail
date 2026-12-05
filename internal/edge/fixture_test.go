@@ -1,0 +1,157 @@
+package edge
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"os"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/keepia/mail/internal/edgereplica"
+	"github.com/keepia/mail/internal/pki"
+	"github.com/keepia/mail/internal/testwait"
+)
+
+func pointer[T any](v T) *T { return &v }
+
+type testClock struct {
+	signal testwait.Signal
+	mu     sync.Mutex
+	now    time.Time
+	timers []*testTimer
+}
+type testTimer struct {
+	c       *testClock
+	due     time.Time
+	f       func()
+	stopped bool
+}
+
+func (c *testClock) Now() time.Time { c.mu.Lock(); defer c.mu.Unlock(); return c.now }
+func (c *testClock) AfterFunc(d time.Duration, f func()) edgereplica.Timer {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := &testTimer{c: c, due: c.now.Add(d), f: f}
+	c.timers = append(c.timers, t)
+	c.signal.Notify()
+	return t
+}
+func (t *testTimer) Stop() bool {
+	t.c.mu.Lock()
+	defer t.c.mu.Unlock()
+	was := !t.stopped
+	t.stopped = true
+	return was
+}
+func (c *testClock) set(now time.Time) {
+	c.mu.Lock()
+	c.now = now
+	var callbacks []func()
+	for _, t := range c.timers {
+		if !t.stopped && !now.Before(t.due) {
+			t.stopped = true
+			callbacks = append(callbacks, t.f)
+		}
+	}
+	c.mu.Unlock()
+	for _, f := range callbacks {
+		f()
+	}
+}
+
+type edgeFixture struct {
+	s      *service
+	l      *edgereplica.Loader
+	id     edgereplica.Identity
+	p      edgereplica.Payload
+	anchor *pki.Anchor
+	clock  *testClock
+}
+
+func newFixture(t *testing.T) *edgeFixture {
+	t.Helper()
+	now := time.Date(2026, 11, 18, 12, 0, 0, 0, time.UTC)
+	id := edgereplica.Identity{DeploymentID: strings.Repeat("ab", 16), EdgeServerID: 1, EdgeGateIP: "172.30.1.2"}
+	deployment, _ := hex.DecodeString(id.DeploymentID)
+	a, err := pki.NewAnchor(pki.AnchorStoreClient, deployment, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash := func(pw string) string {
+		digest := sha256.Sum256([]byte(pw + "salt"))
+		return "{SSHA256}" + base64.StdEncoding.EncodeToString(append(digest[:], []byte("salt")...))
+	}
+	p := edgereplica.Payload{
+		Groups:       []edgereplica.Group{{ID: 1, Name: "one"}, {ID: 2, Name: "two"}},
+		Domains:      []edgereplica.Domain{{ID: 1, GroupID: 1, Name: "example.test", Active: true}, {ID: 2, GroupID: 2, Name: "other.test", Active: true}},
+		AliasDomains: []edgereplica.AliasDomain{{ID: 1, Name: "alias.test", DomainID: 1, Active: true}},
+		Stores:       []edgereplica.Store{{ID: 1, ServerID: 1, GateName: "store-one", GateIPv4: pointer("10.20.0.1"), EgressPort: pointer(20000), State: "active"}},
+		Mailboxes: []edgereplica.Mailbox{
+			{ID: 1, DomainID: 1, LocalPart: "one", StoreID: 1, PasswordHash: hash("päss"), IMAP: true, POP3: true, SMTP: true, State: "active"},
+			{ID: 2, DomainID: 1, LocalPart: "disabled", StoreID: 1, PasswordHash: hash("päss"), IMAP: true, POP3: true, SMTP: true, State: "disabled"},
+			{ID: 3, DomainID: 2, LocalPart: "other", StoreID: 1, PasswordHash: hash("päss"), IMAP: true, POP3: true, SMTP: true, State: "active"},
+		},
+		Aliases: []edgereplica.Alias{{ID: 1, DomainID: 1, LocalPart: pointer("list"), Active: true, Targets: []int64{1}}, {ID: 2, DomainID: 1, LocalPart: pointer("inactive"), Active: false, Targets: []int64{2}}, {ID: 3, DomainID: 1, LocalPart: pointer("empty"), Active: true, Targets: []int64{2}}, {ID: 4, DomainID: 1, Active: true, Targets: []int64{1}}},
+		SendAs:  []edgereplica.SendAs{{ID: 1, MailboxID: 1, DomainID: 1, LocalPart: pointer("send"), Active: true}},
+		Role:    edgereplica.Role{EdgeGateIPv4: id.EdgeGateIP, MasterUser: "keepia-master", MasterPassword: base64.RawURLEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32))},
+	}
+	c := &testClock{now: now}
+	l, err := edgereplica.NewLoader(id, c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(l.Close)
+	s := newService(c)
+	s.loader.Store(l)
+	s.identity.Store(int32(identityPinned))
+	f := &edgeFixture{s: s, l: l, id: id, p: p, anchor: a, clock: c}
+	f.publish(t, 1, now)
+	return f
+}
+func (f *edgeFixture) wire(t *testing.T, g uint64, now time.Time) []byte {
+	t.Helper()
+	der, err := pki.CreateCRL(f.anchor, int64(g), nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.p.Role.StoreClientMaterial = edgereplica.Material{Generation: g, AnchorDER: base64.StdEncoding.EncodeToString(f.anchor.Cert.Raw), CRLDER: base64.StdEncoding.EncodeToString(der)}
+	data, err := edgereplica.Encode(f.id, g, f.p, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+func (f *edgeFixture) publish(t *testing.T, g uint64, now time.Time) {
+	t.Helper()
+	if err := f.l.Load(f.wire(t, g, now)); err != nil {
+		t.Fatal(err)
+	}
+}
+func shortDir(t *testing.T) string {
+	t.Helper()
+	p, err := os.MkdirTemp("", "e-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.RemoveAll(p); err != nil {
+			t.Error(err)
+		}
+	})
+	return p
+}
+func receive[T any](t *testing.T, c <-chan T) T {
+	t.Helper()
+	select {
+	case v := <-c:
+		return v
+	case <-time.After(testwait.Limit(t)):
+		t.Fatal("bounded signal not received")
+		var zero T
+		return zero
+	}
+}

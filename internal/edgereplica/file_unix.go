@@ -3,6 +3,7 @@
 package edgereplica
 
 import (
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -49,6 +50,9 @@ func readReplica(dir string) ([]byte, error) {
 		return nil, errInvalid
 	} // #nosec G115 -- process uid
 	fileFD, err := unix.Openat(fd, "replica.json", unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	if errors.Is(err, unix.ENOENT) {
+		return nil, errAbsent
+	}
 	if err != nil {
 		return nil, errInvalid
 	}

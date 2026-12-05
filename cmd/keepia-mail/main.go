@@ -14,6 +14,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/keepia/mail/internal/edge"
 	"github.com/keepia/mail/internal/gate"
 	"github.com/keepia/mail/internal/store"
 )
@@ -34,6 +35,8 @@ func main() {
 
 // options are hooks for tests; main passes the zero value.
 type options struct {
+	// edgeOptions changes only the edge service's clock and ready hook.
+	edgeOptions edge.Options
 	// gateOptions changes only runtime dependencies in command tests;
 	// the command always uses the real generation and bundle readers.
 	gateOptions gate.Options
@@ -74,6 +77,7 @@ func newRootCmd(o options) *cobra.Command {
 		newSecretsCmd(o),
 		newTLSCmd(o),
 		newGateCmd(o),
+		newEdgeCmd(o),
 		newAgentCmd(),
 	)
 	setUsageErrors(root)
