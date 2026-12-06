@@ -6,28 +6,36 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"testing"
 
 	"github.com/keepia/mail/internal/testwait"
 )
 
-// TestDovecotInterop runs only in the explicit pinned-image harness. Ordinary
-// unit tests have no Docker dependency; CI calls scripts/edge-password-test.sh.
-// Every invocation is network-none with synthetic inputs and bounded memory.
+// verifiedImageID is an image ID as tools/check-image-pins -verify-built puts
+// it out: never a tag that could name another image.
+var verifiedImageID = regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+
+// TestDovecotInterop runs only in the explicit image harness: the source-built
+// mail-dovecot that Compose runs, by its verified image ID. Ordinary unit tests
+// have no Docker dependency; CI calls scripts/edge-password-test.sh. Every
+// invocation is network-none with synthetic inputs and bounded memory.
 func TestDovecotInterop(t *testing.T) {
 	image := os.Getenv("KEEPIA_DOVECOT_TEST_IMAGE")
 	if image == "" {
-		t.Skip("run scripts/edge-password-test.sh for pinned-image interoperability")
+		t.Skip("run scripts/edge-password-test.sh for mail-dovecot interoperability")
 	}
-	if !strings.HasPrefix(image, "dovecot/dovecot:") || !strings.Contains(image, "@sha256:") {
-		t.Fatal("pinned Dovecot image required")
+	if !verifiedImageID.MatchString(image) {
+		t.Fatal("the verified mail-dovecot image ID (sha256:<64 hex>) is required")
 	}
+	// mail-dovecot ships no dovecot.conf (the roles mount theirs): -O runs
+	// doveadm on the built-in defaults instead of a configuration file.
 	run := func(t *testing.T, args ...string) (string, error) {
 		t.Helper()
 		ctx, cancel := context.WithTimeout(context.Background(), testwait.Limit(t))
 		defer cancel()
-		cmdArgs := []string{"run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m", "--pids-limit", "32", "--tmpfs", "/tmp:rw,noexec,nosuid,size=8m,mode=1777", "--user", "1000:1000", "--entrypoint", "doveadm", image, "pw"}
+		cmdArgs := []string{"run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m", "--pids-limit", "32", "--tmpfs", "/tmp:rw,noexec,nosuid,size=8m,mode=1777", "--user", "1000:1000", "--entrypoint", "doveadm", image, "-O", "pw"}
 		out, err := exec.CommandContext(ctx, "docker", append(cmdArgs, args...)...).CombinedOutput()
 		if ctx.Err() != nil {
 			t.Fatal("bounded Dovecot invocation timed out")
@@ -46,7 +54,7 @@ func TestDovecotInterop(t *testing.T) {
 					t.Fatalf("Dovecot fixture generation failed: %v", err)
 				}
 				if good, err := Verify(stored, []byte(pw)); err != nil || !good {
-					t.Fatalf("actual pinned-image hash mismatch: %v", err)
+					t.Fatalf("actual mail-dovecot hash mismatch: %v", err)
 				}
 				if good, err := Verify(stored, []byte("wrong")); err != nil || good {
 					t.Fatal("wrong password accepted")

@@ -590,7 +590,7 @@ release (#5):
 | `ghcr.io/keepia/mail-unbound` | [`images/unbound/Dockerfile`](../../images/unbound/Dockerfile) | 10053, no capabilities | `unbound-control status` |
 | `ghcr.io/keepia/mail-olefy` | [`images/olefy/Dockerfile`](../../images/olefy/Dockerfile) | 10055, no capabilities | olefy's `PING` answered by `PONG` |
 | `ghcr.io/keepia/mail-sogo` | [`images/sogo/Dockerfile`](../../images/sogo/Dockerfile) | 10060, no capabilities | `GET /SOGo/` answered by an HTTP status line |
-| `ghcr.io/keepia/mail-dovecot` (isolated foundation; production switch in #158) | [`images/dovecot/Dockerfile`](../../images/dovecot/Dockerfile) | 1000:1000, `SYS_CHROOT` ceiling | IMAP `* OK ` and LMTP `220 ` greetings |
+| `ghcr.io/keepia/mail-dovecot` (edge and store Dovecot, `edge-addresses`; keepia/mail#38) | [`images/dovecot/Dockerfile`](../../images/dovecot/Dockerfile) | 1000:1000, `SYS_CHROOT` ceiling | IMAP `* OK ` and LMTP `220 ` greetings |
 
 Each Debian-based image lists its installed packages in
 `/usr/share/keepia/packages.txt`; the Keepia image has none, because it is
@@ -635,9 +635,9 @@ sha256sum olefy.tar.gz                                   # the ADD --checksum
 bash <repo>/scripts/source-listing.sh olefy.git <c>      # the manifest's lines, after its comments
 ```
 
-The isolated [Dovecot source foundation](dovecot-source.md) uses exact commit
-archives, independent Git-tree manifests and a closed released auxiliary-data
-manifest. Production Dovecot consumers remain on their existing pin until #158.
+The [Dovecot source build](dovecot-source.md) uses exact commit archives,
+independent Git-tree manifests and a closed released auxiliary-data manifest.
+Every Dovecot consumer runs it (keepia/mail#38).
 
 For SOPE and SOGo at a new release `<v>`, for each of `sope SOPE` and
 `sogo SOGo` (shown for SOGo), also in a scratch directory:
@@ -903,9 +903,11 @@ ruleset requires `docker`, `compose` and `compose (arm64)`.
   with that build's `metadata.json` checks the loaded image and puts out
   its ID; the later steps give Compose these IDs (`KEEPIA_IMAGE`,
   `KEEPIA_POSTFIX_IMAGE`, `KEEPIA_UNBOUND_IMAGE`, `KEEPIA_OLEFY_IMAGE`,
-  `KEEPIA_SOGO_IMAGE`), so nothing after the verification goes by tag. The
-  sixth Dovecot artifact is verified and retained for the source foundation;
-  the three production Dovecot consumers keep the vendor pin until #158. Then
+  `KEEPIA_SOGO_IMAGE`, `KEEPIA_DOVECOT_IMAGE`), so nothing after the
+  verification goes by tag. The Dovecot tests take the verified
+  `mail-dovecot` ID too (`KEEPIA_DOVECOT_TEST_IMAGE`): the password
+  interoperability (`scripts/edge-password-test.sh`), the Postfix SASL
+  checks and the edge Dovecot matrix, workload and soak. Then
   `scripts/compose-test.sh` (tests 6 and 8–14), `./km migrate` and `./km
   migrate status` (test 7: version 1 applied), `scripts/km-cli-test.sh`
   (test 7b: the [operator CLI](#operator-cli) through `./km`, with a store
@@ -1046,7 +1048,12 @@ lives, also under a skipped path.
    So is a service's `pull_policy`, whatever its value (#66 item 9b): the
    template is started only with `--pull never`, but a plain `up` without
    it would honour the key, and `always` would pull an own image by tag
-   over the verified one;
+   over the verified one. Dovecot runs only from the source-built
+   `mail-dovecot` (keepia/mail#38): `edge-addresses`, `edge-dovecot` and
+   `store-dovecot` must name `${KEEPIA_REGISTRY:-ghcr.io/keepia}/mail-dovecot`
+   (or `${KEEPIA_DOVECOT_IMAGE:-<that name>}`), and any other image that
+   names Dovecot, such as the vendor `dovecot/dovecot` pinned by digest,
+   is reported;
 5. the bake definition **exactly as each build resolves it**, never its HCL
    lines. In every resolved target:
    - only these keys may appear: `context`, `dockerfile`, `args`,

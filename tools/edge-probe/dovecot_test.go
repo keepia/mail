@@ -18,8 +18,8 @@ import (
 	"github.com/keepia/mail/internal/testwait"
 )
 
-// Real-Dovecot tests (scripts/edge-test.sh): the pinned vendor Dovecot image
-// that Compose uses, the shipped keepia.lua and, except in the adapter test,
+// Real-Dovecot tests (scripts/edge-test.sh): the source-built mail-dovecot
+// image that Compose uses, by its verified image ID, the shipped keepia.lua and, except in the adapter test,
 // the real `keepia-mail edge` built from this checkout. Every container is
 // network none; all records and passwords are synthetic.
 
@@ -104,10 +104,10 @@ func dovecotImage(t *testing.T) string {
 	t.Helper()
 	image := os.Getenv("KEEPIA_DOVECOT_TEST_IMAGE")
 	if image == "" {
-		t.Skip("scripts/edge-test.sh supplies the pinned Dovecot image")
+		t.Skip("scripts/edge-test.sh supplies the verified mail-dovecot image")
 	}
-	if !strings.HasPrefix(image, "dovecot/dovecot:") || !strings.Contains(image, "@sha256:") {
-		t.Fatal("pinned Dovecot image required")
+	if !strings.HasPrefix(image, "sha256:") || len(image) != 71 || strings.Trim(image[7:], "0123456789abcdef") != "" {
+		t.Fatal("the verified mail-dovecot image ID (sha256:<64 hex>) is required")
 	}
 	return image
 }
@@ -144,7 +144,7 @@ function auth_passdb_lookup(req)
 end
 `
 
-// startDovecot runs the pinned Dovecot with the shipped Lua (plus optional
+// startDovecot runs mail-dovecot with the shipped Lua (plus optional
 // test-only suffixes and credentialCheck) and the adapter configuration; ipc is the volume or
 // directory holding auth.sock, mounted read-only at the production path.
 func startDovecot(t *testing.T, ipc string, suffix ...string) *dovecotProbe {
@@ -157,7 +157,7 @@ func startDovecot(t *testing.T, ipc string, suffix ...string) *dovecotProbe {
 	return startDovecotWith(t, ipc, raw, adapterConfig, "2526")
 }
 
-// startDovecotWith runs the pinned Dovecot image as its own user 1000 with
+// startDovecotWith runs the mail-dovecot image as its own user 1000 with
 // the given supplementary groups (the dedicated auth group 2526 against the
 // real service), Lua script and configuration.
 func startDovecotWith(t *testing.T, ipc string, lua []byte, config string, groups ...string) *dovecotProbe {

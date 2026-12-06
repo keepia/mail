@@ -2,19 +2,19 @@
 
 `TestPostfixIntegration` runs real Postfix against the real edge service
 (`keepia-mail edge`, built from the checkout under test) over the private map
-socket (keepia/mail#33), with the pinned Dovecot and the shipped `keepia.lua`
+socket (keepia/mail#33), with mail-dovecot and the shipped `keepia.lua`
 as its SASL server over the edge auth socket (keepia/mail#34). It is test tooling, never in a production image, and
 never sends `DATA`, so no mail is accepted or delivered.
 
 ```sh
 KEEPIA_EDGE_TEST_IMAGE=sha256:<verified keepia image ID> \
 KEEPIA_POSTFIX_TEST_IMAGE=sha256:<verified postfix image ID> \
+KEEPIA_DOVECOT_TEST_IMAGE=sha256:<verified mail-dovecot image ID> \
   sh scripts/edge-postfix-test.sh
 ```
 
-The caller verifies both image IDs first (`tools/check-image-pins
--verify-built`); the script takes the Dovecot image by the digest Compose
-pins. The test uses all three only with `--pull never`. Without the
+The caller verifies all three image IDs first (`tools/check-image-pins
+-verify-built`). The test uses them only with `--pull never`. Without the
 variables the ordinary Go suite skips it. The Keepia image is only the
 runtime root: the test mounts statically built `keepia-mail`, this probe and
 `tools/edge-probe`, so the service under test is always the current source.

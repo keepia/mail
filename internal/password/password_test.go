@@ -105,8 +105,10 @@ func TestArgon2IDVector(t *testing.T) {
 
 // accepted are stored hashes that ValidateStored accepts, one or more per
 // scheme, each with its source. The doveadm ones come from `doveadm pw -s
-// <scheme> -p placeholder-pass-1` in the pinned dovecot/dovecot:2.4.5
-// image (docker-compose.yml), without -r (its default) unless noted.
+// <scheme> -p placeholder-pass-1` in the vendor dovecot/dovecot:2.4.5
+// image that Compose pinned before keepia/mail#38 (core 0cbb641, the
+// commit mail-dovecot builds; TestDovecotInterop checks mail-dovecot
+// itself), without -r (its default) unless noted.
 var accepted = []struct{ source, scheme, hash string }{
 	{"doveadm pw -s ARGON2ID", SchemeArgon2ID,
 		"{ARGON2ID}$argon2id$v=19$m=65536,t=3,p=1$VXHwODjENRPzvF5vKaDyyw$JlomXtSbd0QKwrSlsr81wRpwP8OSnlVfK6mNNLzGxmw"},

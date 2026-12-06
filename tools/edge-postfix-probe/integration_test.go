@@ -52,7 +52,7 @@ func build(t *testing.T, dir, name, pkg string) string {
 
 // TestPostfixIntegration runs real Postfix against the real edge service
 // (`keepia-mail edge` built from this source) over the private map socket,
-// and with the pinned Dovecot as its SASL server over the edge auth socket
+// and with the source-built Dovecot (mail-dovecot) as its SASL server over the edge auth socket
 // and the shipped keepia.lua: postmap for all four maps, unauthenticated
 // RCPT and relay checks, SMTP SASL, sender ownership, cross-group 553, the
 // null sender and the deferral of authenticated external recipients (plan
@@ -63,13 +63,10 @@ func TestPostfixIntegration(t *testing.T) {
 	if keepia == "" || postfix == "" || dovecot == "" {
 		t.Skip("scripts/edge-postfix-test.sh supplies the verified images")
 	}
-	for _, id := range []string{keepia, postfix} {
+	for _, id := range []string{keepia, postfix, dovecot} {
 		if !strings.HasPrefix(id, "sha256:") || len(id) != 71 {
 			t.Fatal("verified immutable image IDs required")
 		}
-	}
-	if !strings.HasPrefix(dovecot, "dovecot/dovecot:") || !strings.Contains(dovecot, "@sha256:") {
-		t.Fatal("pinned Dovecot image required")
 	}
 	bin := t.TempDir()
 	probe := build(t, bin, "edge-postfix-probe", ".")

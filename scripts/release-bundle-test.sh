@@ -17,8 +17,7 @@ bundle=$here/release-bundle.sh
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 failed=0 passed=0
-production_names="mail mail-postfix mail-unbound mail-olefy mail-sogo"
-names="$production_names mail-dovecot"
+names="mail mail-postfix mail-unbound mail-olefy mail-sogo mail-dovecot"
 
 fail() {
 	echo "FAIL $1: $2"
@@ -65,7 +64,7 @@ b=$tmp/x/keepia-mail
 
 # Every own image by digest, every upstream image unchanged.
 images=$(compose_config "$b" --images | sort -u)
-for n in $production_names; do
+for n in $names; do
 	case $images in
 	*"ghcr.io/keepia/$n:99.0.0@$(digest "$n")"*) pass ;;
 	*) fail "image $n" "not pinned: $images" ;;
@@ -74,7 +73,7 @@ done
 upstream=$(COMPOSE_PROFILES=control,edge,store,filter,groupware KEEPIA_POSTGRES_PASSWORD=x \
 	docker compose --project-directory "$repo" -f "$repo/docker-compose.yml" --env-file "$repo/.env.example" config --images | grep '@sha256:' | sort -u)
 own=$(printf '%s\n' "$images" | grep -c '^ghcr.io/keepia/mail')
-if [ "$(printf '%s\n' "$images" | grep -v '^ghcr.io/keepia/mail' | sort -u)" = "$upstream" ] && [ "$own" -eq 5 ]; then
+if [ "$(printf '%s\n' "$images" | grep -v '^ghcr.io/keepia/mail' | sort -u)" = "$upstream" ] && [ "$own" -eq 6 ]; then
 	pass
 else
 	fail "upstream images" "bundle: $images; repository: $upstream"
@@ -91,13 +90,18 @@ else
 	fail "override" "KEEPIA_POSTFIX_IMAGE does not replace the image"
 fi
 
-# All six artifacts are recorded independently of production deployment.
+# All six artifacts are recorded, and the three Dovecot consumers run this
+# release's mail-dovecot (keepia/mail#38); no vendor Dovecot is left.
 if cmp -s "$b/images.txt" "$digests"; then pass; else fail "artifact inventory" "images.txt differs from the six exact index digests"; fi
-if printf '%s\n' "$images" | grep -q 'mail-dovecot'; then fail "isolated foundation" "Compose consumes mail-dovecot"; else pass; fi
-vendor=dovecot/dovecot:2.4.5@sha256:43c14def08a57f25107593cbcf64a0a6fbae84a7b9de7aa038513c9b21e91914
 for service in edge-addresses edge-dovecot store-dovecot; do
-	if [ "$(compose_config "$b" --format json | jq -r --arg s "$service" '.services[$s].image')" = "$vendor" ]; then pass; else fail "vendor $service" "changed"; fi
+	if [ "$(compose_config "$b" --format json | jq -r --arg s "$service" '.services[$s].image')" = "ghcr.io/keepia/mail-dovecot:99.0.0@$(digest mail-dovecot)" ]; then pass; else fail "mail-dovecot $service" "not this release's mail-dovecot"; fi
 done
+if printf '%s\n' "$images" | grep -v '^ghcr.io/keepia/' | grep -qi dovecot; then fail "vendor Dovecot" "$images"; else pass; fi
+if KEEPIA_DOVECOT_IMAGE=sha256:abc compose_config "$b" --images | grep -qx 'sha256:abc'; then
+	pass
+else
+	fail "override" "KEEPIA_DOVECOT_IMAGE does not replace the image"
+fi
 
 # The exact file list, owner 0/0, km executable, SHA256SUMS.
 want_files=$(
@@ -176,7 +180,7 @@ grep -v '^mail-olefy ' "$digests" > "$tmp/missing.txt"
 sed 's/^mail-sogo .*/mail-sogo sha256:abc/' "$digests" > "$tmp/short.txt"
 refused "missing digest" 99.0.0 "$tmp/r" "$tmp/missing.txt"
 grep -v '^mail-dovecot ' "$digests" > "$tmp/missing-dovecot.txt"
-refused "missing isolated digest" 99.0.0 "$tmp/r" "$tmp/missing-dovecot.txt"
+refused "missing mail-dovecot digest" 99.0.0 "$tmp/r" "$tmp/missing-dovecot.txt"
 refused "unknown name" 99.0.0 "$tmp/r" "$tmp/unknown.txt"
 refused "a name twice" 99.0.0 "$tmp/r" "$tmp/twice.txt"
 refused "malformed digest" 99.0.0 "$tmp/r" "$tmp/short.txt"
@@ -215,21 +219,35 @@ else
 	grep -q 'has no pinned mail-olefy' "$tmp/log" && pass || fail "counter-proof: own image without a digest" "$(cat "$tmp/log")"
 fi
 
-# Each production consumer must retain the exact vendor pin even if an
-# isolated artifact exists. Alter the real input, without a Docker runtime.
+# Each Dovecot consumer must run this release's mail-dovecot: a vendor
+# image (pinned by digest, so the other checks pass it) or an unpinned
+# mail-dovecot in any one of them is refused, as is a vendor Dovecot in
+# another service. Alter the real input, without a Docker runtime.
+vendor=dovecot/dovecot:2.4.5@sha256:43c14def08a57f25107593cbcf64a0a6fbae84a7b9de7aa038513c9b21e91914
 for service in edge-addresses edge-dovecot store-dovecot; do
-	s=$(source_copy "$service")
-	awk -v service="$service" '
-		$0 == "  " service ":" { change = 1 }
-		change && /^    image:/ { $0 = "    image: ghcr.io/keepia/mail-dovecot:99.0.0"; change = 0 }
-		{ print }
-	' "$repo/docker-compose.yml" > "$s/docker-compose.yml"
-	if KEEPIA_BUNDLE_SOURCE=$s sh "$bundle" 99.0.0 "$tmp/vendor-$service" "$digests" > "$tmp/log" 2>&1; then
-		fail "vendor guard $service" "accepted own image before #158"
-	else
-		grep -q 'must retain the accepted vendor image' "$tmp/log" && pass || fail "vendor guard $service" "$(cat "$tmp/log")"
-	fi
+	for image in "$vendor" '${KEEPIA_DOVECOT_IMAGE:-ghcr.io/keepia/mail-dovecot:latest}'; do
+		s=$(source_copy "$service")
+		awk -v service="$service" -v image="$image" '
+			$0 == "  " service ":" { change = 1 }
+			change && /^    image:/ { $0 = "    image: " image; change = 0 }
+			change && /^    build:/ { skip = 1; next }
+			skip && /^      / { next }
+			{ skip = 0; print }
+		' "$repo/docker-compose.yml" > "$s/docker-compose.yml"
+		if KEEPIA_BUNDLE_SOURCE=$s sh "$bundle" 99.0.0 "$tmp/guard-$service" "$digests" > "$tmp/log" 2>&1; then
+			fail "mail-dovecot guard $service" "accepted $image"
+		else
+			grep -q "must run this release's mail-dovecot" "$tmp/log" && pass || fail "mail-dovecot guard $service" "$(cat "$tmp/log")"
+		fi
+	done
 done
+s=$(source_copy other)
+printf '  extra:\n    image: %s\n' "$vendor" >> "$s/docker-compose.yml"
+if KEEPIA_BUNDLE_SOURCE=$s sh "$bundle" 99.0.0 "$tmp/guard-other" "$digests" > "$tmp/log" 2>&1; then
+	fail "mail-dovecot guard: vendor in another service" "accepted"
+else
+	grep -q "must run this release's mail-dovecot" "$tmp/log" && pass || fail "mail-dovecot guard: vendor in another service" "$(cat "$tmp/log")"
+fi
 
 # --- release-notes.sh (also test 15) ---------------------------------------
 
@@ -248,8 +266,8 @@ if out=$(KEEPIA_PREVIOUS_RELEASE_FILE=$none sh "$notes" 0.2.0 0.1.0 "$digests" "
 		*) fail "notes: $1" "'$2' missing" ;;
 		esac
 	}
-	contains "isolated image row" "| \`ghcr.io/keepia/mail-dovecot\` | \`0.2.0\`, \`latest\` | \`$(digest mail-dovecot)\` | linux/amd64, linux/arm64 |"
-	contains "isolated boundary" "is not used by production Compose"
+	contains "mail-dovecot image row" "| \`ghcr.io/keepia/mail-dovecot\` | \`0.2.0\`, \`latest\` | \`$(digest mail-dovecot)\` | linux/amd64, linux/arm64 |"
+	contains "Dovecot from source" "built from source"
 	contains "image row" "| \`ghcr.io/keepia/mail-postfix\` | \`0.2.0\`, \`latest\` | \`$(digest mail-postfix)\` | linux/amd64, linux/arm64 |"
 	contains "0.x" "0.2.0 is not a working mail server"
 	contains "latest before 1.0" "can include breaking changes**: pin \`0.2.0\` or a digest"
@@ -338,7 +356,7 @@ for args in "v0.2.0 0.1.0" "0.2.0 v0.1.0"; do
 done
 if sh "$notes" 0.2.0 0.1.0 "$tmp/missing.txt" "$lic" > /dev/null 2>&1; then fail "notes: missing digest" "accepted"; else pass; fi
 
-if sh "$notes" 0.2.0 0.1.0 "$tmp/missing-dovecot.txt" "$lic" > /dev/null 2>&1; then fail "notes: missing isolated digest" "accepted"; else pass; fi
+if sh "$notes" 0.2.0 0.1.0 "$tmp/missing-dovecot.txt" "$lic" > /dev/null 2>&1; then fail "notes: missing mail-dovecot digest" "accepted"; else pass; fi
 
 echo "release-bundle-test: $passed passed, $failed failed"
 [ "$failed" -eq 0 ]

@@ -21,8 +21,8 @@ import (
 )
 
 // Placeholders of the CLI tests: never a real password or a real user's
-// hash. The hashes come from `doveadm pw` in the pinned Dovecot image
-// (internal/password's tests name them).
+// hash. The hashes come from Dovecot 2.4.5's `doveadm pw` (internal/password's
+// tests name them).
 const (
 	cliPassword  = "testtesttesttest1"
 	cliPassword2 = "testtesttesttest2"

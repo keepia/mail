@@ -10,10 +10,11 @@
 #   - deploy/, km (mode 0755, unchanged), LICENSE, NOTICE, README.txt and,
 #     when given, SOURCES.md;
 #   - images.txt: canonical rows "<name> sha256:<index>", all six artifacts.
-#     mail-dovecot is isolated until #158; production retains vendor Dovecot.
-# It fails unless all six artifacts have digests, the five production own
-# images were rewritten, the three vendor Dovecot consumers stay pinned, and no build:,
-# KEEPIA_REGISTRY or KEEPIA_VERSION is left.
+# It fails unless all six artifacts have digests, all six own images were
+# rewritten (mail-dovecot in its three consumers, edge-addresses,
+# edge-dovecot and store-dovecot; keepia/mail#38), no image outside
+# ghcr.io/keepia names Dovecot, and no build:, KEEPIA_REGISTRY or
+# KEEPIA_VERSION is left.
 #
 # Usage: scripts/release-bundle.sh VERSION OUTDIR DIGESTS [SOURCES_MD]
 #   VERSION     X.Y.Z
@@ -51,8 +52,7 @@ if [ -n "$sources" ] && [ ! -f "$sources" ]; then
 	exit 2
 fi
 
-production_names="mail mail-postfix mail-unbound mail-olefy mail-sogo"
-names="$production_names mail-dovecot"
+names="mail mail-postfix mail-unbound mail-olefy mail-sogo mail-dovecot"
 # The digest of each artifact, checked: exactly the six names, once each.
 for n in $names; do
 	eval "digest_$(echo "$n" | tr - _)="
@@ -94,8 +94,7 @@ trap 'rm -rf "$stage"' EXIT
 dir=$stage/keepia-mail
 mkdir "$dir"
 
-# Canonical artifact inventory, including the isolated source image. This is
-# deliberately separate from the five production substitutions below (#156).
+# Canonical artifact inventory: the six own images.
 for n in $names; do
 	var=digest_$(echo "$n" | tr - _)
 	printf '%s %s\n' "$n" "$(eval "echo \"\$$var\"")"
@@ -105,7 +104,7 @@ done > "$dir/images.txt"
 # "build:" line and the lines indented deeper, and the comment before a
 # `build: .`); the header names the pull instead of `make images`.
 sed_args=
-for n in $production_names; do
+for n in $names; do
 	var=digest_$(echo "$n" | tr - _)
 	d=$(eval "echo \"\$$var\"")
 	sed_args="$sed_args -e s|\${KEEPIA_REGISTRY:-ghcr.io/keepia}/$n:\${KEEPIA_VERSION:-dev}}|ghcr.io/keepia/$n:$version@$d}|"
@@ -132,7 +131,7 @@ done
 		{ print }
 	' "$src/docker-compose.yml" | sed $sed_args
 } > "$dir/docker-compose.yml"
-for n in $production_names; do
+for n in $names; do
 	var=digest_$(echo "$n" | tr - _)
 	if ! grep -qF "ghcr.io/keepia/$n:$version@$(eval "echo \"\$$var\"")}" "$dir/docker-compose.yml"; then
 		echo "release-bundle: docker-compose.yml has no pinned $n" >&2
@@ -145,17 +144,20 @@ if grep -Eq '^[[:space:]]+build:|KEEPIA_REGISTRY|KEEPIA_VERSION|nothing here bui
 	exit 1
 fi
 
-# A is an isolated build foundation, not the #158 production switch. Hold
-# all three consumers to the accepted vendor image, independently of input.
-if ! awk '
+# The three Dovecot consumers run exactly this release's mail-dovecot
+# (keepia/mail#38), and no other service names a Dovecot image (a vendor
+# image would bypass the source build and its checks).
+dovecot_image="    image: \${KEEPIA_DOVECOT_IMAGE:-ghcr.io/keepia/mail-dovecot:$version@$digest_mail_dovecot}"
+if ! awk -v want="$dovecot_image" '
 	/^  [a-z][a-z0-9-]*:/ { service = $1; sub(/:$/, "", service) }
-	/^    image:/ && (service == "edge-addresses" || service == "edge-dovecot" || service == "store-dovecot") {
-		if ($0 != "    image: dovecot/dovecot:2.4.5@sha256:43c14def08a57f25107593cbcf64a0a6fbae84a7b9de7aa038513c9b21e91914") exit 1
-		seen[service]++
+	/^    image:/ {
+		consumer = service == "edge-addresses" || service == "edge-dovecot" || service == "store-dovecot"
+		if (consumer) { if ($0 != want) exit 1; seen[service]++ }
+		else if (tolower($0) ~ /dovecot/) exit 1
 	}
 	END { if (seen["edge-addresses"] != 1 || seen["edge-dovecot"] != 1 || seen["store-dovecot"] != 1) exit 1 }
 ' "$dir/docker-compose.yml"; then
-	echo "release-bundle: the three production Dovecot consumers must retain the accepted vendor image until they switch to mail-dovecot" >&2
+	echo "release-bundle: edge-addresses, edge-dovecot and store-dovecot must run this release's mail-dovecot, and no other service a Dovecot image" >&2
 	exit 1
 fi
 
@@ -164,8 +166,8 @@ awk '
 	/^# The own images: \$\{KEEPIA_REGISTRY\}/ {
 		print "# The own images are pinned by digest in docker-compose.yml. To run"
 		print "# another build of one, set KEEPIA_IMAGE, KEEPIA_POSTFIX_IMAGE,"
-		print "# KEEPIA_UNBOUND_IMAGE, KEEPIA_OLEFY_IMAGE or KEEPIA_SOGO_IMAGE to its"
-		print "# image name or ID."
+		print "# KEEPIA_UNBOUND_IMAGE, KEEPIA_OLEFY_IMAGE, KEEPIA_SOGO_IMAGE or"
+		print "# KEEPIA_DOVECOT_IMAGE to its image name or ID."
 		skip = 1
 		next
 	}
@@ -193,14 +195,10 @@ fi
 	cat << EOF
 Keepia Mail $version
 
-Images:  ghcr.io/keepia/mail, mail-postfix, mail-unbound, mail-olefy and
-         mail-sogo, $version (linux/amd64, linux/arm64), pinned by digest in
-         docker-compose.yml
-Artifacts: images.txt records all six own image index digests, including
-           isolated mail-dovecot. It is not installed by this Compose template.
-           Production Dovecot remains the accepted vendor image until a later
-           release switches it; native lifetime/FD capability is not provided
-           by this foundation.
+Images:  ghcr.io/keepia/mail, mail-postfix, mail-unbound, mail-olefy,
+         mail-sogo and mail-dovecot, $version (linux/amd64, linux/arm64),
+         pinned by digest in docker-compose.yml; images.txt lists their
+         index digests
 Release: https://github.com/keepia/mail/releases/tag/v$version
 Licence: the PolyForm Strict License 1.0.0 (LICENSE); third-party files
          and their licences: NOTICE.

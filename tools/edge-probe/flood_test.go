@@ -80,7 +80,7 @@ func (p *floodPeer) state() (held, refused, lookups, abandoned int) {
 	return p.held, p.refused, p.lookups, p.abandoned
 }
 
-// startProductionDovecot runs the pinned Dovecot with the production
+// startProductionDovecot runs mail-dovecot with the production
 // dovecot.conf and keepia.lua at /etc/dovecot, keepia-edge-dovecot's
 // Compose limits (256 MiB, pids 128) and the auth socket directory ipc.
 func startProductionDovecot(t *testing.T, ipc string, groups ...string) *dovecotProbe {

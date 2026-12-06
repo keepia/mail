@@ -208,14 +208,17 @@ services:
   # Refuses an edge address that means every interface (0.0.0.0, :: and
   # their other spellings; deploy/edge/check-edge-addresses.sh, #61). It
   # runs once on every `up`; there, edge-postfix starts, and publishes port
-  # 25, only after it exited 0. In the Dovecot image the edge role pulls
+  # 25, only after it exited 0. In the mail-dovecot image the edge role has
   # anyway, with no network. A start that skips the dependency (`restart`,
   # `docker start`, `up --no-deps`) does not run it; edge-postfix's own
   # first step does (below).
   edge-addresses:
     <<: *service
     profiles: [edge]
-    image: dovecot/dovecot:2.4.5@sha256:43c14def08a57f25107593cbcf64a0a6fbae84a7b9de7aa038513c9b21e91914
+    image: ${KEEPIA_DOVECOT_IMAGE:-${KEEPIA_REGISTRY:-ghcr.io/keepia}/mail-dovecot:${KEEPIA_VERSION:-dev}}
+    build:
+      context: images
+      dockerfile: dovecot/Dockerfile
     entrypoint: ["sh", "/etc/keepia/check-edge-addresses.sh"]
     user: "65534:65534"
     read_only: true
@@ -340,13 +343,19 @@ services:
   edge-dovecot:
     <<: *service
     profiles: [edge]
-    image: dovecot/dovecot:2.4.5@sha256:43c14def08a57f25107593cbcf64a0a6fbae84a7b9de7aa038513c9b21e91914
-    # The login, LMTP and anvil binaries carry cap_sys_chroot+ep: without
-    # SYS_CHROOT in the bounding set their execv fails (C13, M13).
+    image: ${KEEPIA_DOVECOT_IMAGE:-${KEEPIA_REGISTRY:-ghcr.io/keepia}/mail-dovecot:${KEEPIA_VERSION:-dev}}
+    build:
+      context: images
+      dockerfile: dovecot/Dockerfile
+    # SYS_CHROOT only in the bounding set, as mail-dovecot is built and
+    # tested (images/dovecot; no file capability, no chroot: C13).
     cap_add: [SYS_CHROOT]
     user: "1000:1000"
     # The auth socket's group, shared only with keepia-edge (not 1000, which
-    # will own the store-client key files of keepia/mail#2).
+    # will own the store-client key files of keepia/mail#2). Every Dovecot
+    # process has it, the login processes too: a rootless master cannot
+    # give them another uid or drop the group (architecture N18,
+    # keepia/mail#49).
     group_add: ["2526"]
     mem_limit: 256m
     pids_limit: 128
@@ -409,7 +418,10 @@ services:
   store-dovecot:
     <<: *service
     profiles: [store]
-    image: dovecot/dovecot:2.4.5@sha256:43c14def08a57f25107593cbcf64a0a6fbae84a7b9de7aa038513c9b21e91914
+    image: ${KEEPIA_DOVECOT_IMAGE:-${KEEPIA_REGISTRY:-ghcr.io/keepia}/mail-dovecot:${KEEPIA_VERSION:-dev}}
+    build:
+      context: images
+      dockerfile: dovecot/Dockerfile
     cap_add: [SYS_CHROOT]
     user: "1000:1000"
     mem_limit: 512m
