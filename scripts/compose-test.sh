@@ -19,11 +19,12 @@
 # 14b stop (at the very end): edge-postfix runs, and a stop of it must
 #     exit 0 and not be OOM-killed: its check must exec Postfix's
 #     launcher, so the stop signal reaches it (#66).
-#  6  containers and health: the project's containers are exactly the 17
+#  6  containers and health: the project's containers are exactly the 18
 #     expected services, one each, plus the one-shot guard edge-addresses,
-#     which exited 0; every one of the 17 has a healthcheck and is
-#     healthy. olefy also scans with its read-only root (its /tmp is a
-#     tmpfs; without it every scan fails while the probe stays green).
+#     which exited 0; every one of the 18 has a healthcheck and is
+#     healthy (keepia-edge after the test-only provisioning, test 12).
+#     olefy also scans with its read-only root (its /tmp is a tmpfs;
+#     without it every scan fails while the probe stays green).
 #  8  listeners (R-BIND-PRIVATE): every listening TCP socket and unconnected
 #     UDP socket of every container (/proc/net/{tcp,tcp6,udp,udp6}, read
 #     by a helper container in the container's network namespace; a
@@ -36,8 +37,9 @@
 #     mode isolated; the host has no address in their subnets and cannot
 #     reach rspamd, clamd, olefy or memcached, which a container on the
 #     same network can (#61); every container is on exactly its networks,
-#     with exactly its fixed addresses; only edge-postfix publishes, port
-#     25 on EDGE_IPV4 and EDGE_IPV6. The line in architecture section 7
+#     with exactly its fixed addresses (keepia-edge: network_mode none,
+#     no address); only edge-postfix publishes, port 25 on EDGE_IPV4 and
+#     EDGE_IPV6. The line in architecture section 7
 #     that lists the internal subnets, read from the document (one fixed
 #     form, checked before it runs) and run with no active profile, lists
 #     exactly the subnets this test checks (#66).
@@ -52,8 +54,10 @@
 # 11  volumes: a user line in store-users and a message over LMTP to
 #     store-dovecot land as a file in the named volume store-mail;
 #     edge-vmail stays empty; no container has an anonymous volume.
-# 12  edge tempfail: LMTP RCPT to edge-dovecot gets 451 4.3.0 and IMAP
-#     LOGIN gets NO [UNAVAILABLE].
+# 12  edge tempfail (scripts/compose-edge-test.sh, before the template is
+#     waited for): keepia-edge waits without a replica, LMTP RCPT to
+#     edge-dovecot gets 451 4.3.0 and IMAP LOGIN gets NO [UNAVAILABLE];
+#     then the test-only provisioning makes keepia-edge ready.
 # 13  edge NAT: SNAT of edge-public to EDGE_IPV4 (and EDGE_IPV6) and a DNAT
 #     of port 25 to edge-postfix, in iptables or nftables.
 # 15  the key-encryption key (#96, CD1): the volume keepia-kek is mounted
@@ -71,6 +75,8 @@
 #     /var/lib/keepia/control-gate; serve wrote bundle.pem (0400) and
 #     generation (0444), uid 65532, in a 0700 directory, and logged its
 #     first bundle (generation 1).
+# 18–21 the gates (scripts/compose-gate-test.sh).
+# 22  keepia-edge's boundary (scripts/compose-edge-test.sh).
 #
 # Every test runs, also after a failure, and names what failed; the exit
 # status is 1 if any failed. Every wait is `--wait` or bounded by a timeout.
@@ -102,10 +108,10 @@ die() {
 	exit 1
 }
 
-# The planned services: the 17 containers of the five roles, including three 0.2.0 gates.
+# The planned services: the 18 containers of the five roles, including three 0.2.0 gates.
 expected_services=(
 	keepia control-gate postgres valkey control-unbound
-	edge-postfix edge-dovecot edge-unbound edge-gate
+	keepia-edge edge-postfix edge-dovecot edge-unbound edge-gate
 	store-dovecot store-gate
 	filter-rspamd filter-clamd filter-olefy filter-unbound
 	groupware-sogo groupware-memcached
@@ -127,6 +133,7 @@ declare -A want_networks=(
 	[postgres]="control-private"
 	[valkey]="control-private"
 	[control-unbound]="control-private"
+	[keepia-edge]="none"
 	[edge-postfix]="edge-private edge-public"
 	[edge-dovecot]="edge-private"
 	[edge-unbound]="edge-private"
@@ -146,6 +153,7 @@ declare -A want_networks=(
 # filter-olefy), a UDP socket on a TCP port (memcached without -U 0), or
 # an Unbound that lost TCP 53 fails.
 declare -A want_listen=(
+	[keepia-edge]=""
 	[edge-gate]="tcp:edge-private:7400 tcp:edge-private/6:7400 tcp:edge-private:7401 tcp:edge-private/6:7401 tcp:edge-private:20000 tcp:edge-private/6:20000 tcp:edge-private:20001 tcp:edge-private/6:20001 tcp:edge-private:20002 tcp:edge-private/6:20002 tcp:edge-private:20004 tcp:edge-private/6:20004"
 	[store-gate]="tcp:mesh:7143 tcp:mesh/6:7143 tcp:mesh:7110 tcp:mesh/6:7110 tcp:mesh:7024 tcp:mesh/6:7024 tcp:store-private:7400 tcp:store-private/6:7400 tcp:store-private:7401 tcp:store-private/6:7401"
 	[control-gate]="tcp:control-private:7400 tcp:control-private/6:7400 tcp:control-private:7401 tcp:control-private/6:7401 tcp:mesh:7400 tcp:mesh/6:7400 tcp:mesh:7401 tcp:mesh/6:7401"
@@ -225,6 +233,10 @@ tcp_open() {
 # address must fail in the guard, and edge-postfix must never run; a
 # direct start of that edge-postfix must fail in its own check. Then the
 # partial start is removed.
+# keepia-edge's test-only probe mount and provisioning (test 12, test 22).
+. scripts/compose-edge-test.sh
+edge_prepare || die "keepia-edge test preparation failed"
+
 echo "---- test 14: wildcard edge addresses are refused"
 for wildcard in EDGE_IPV4=0.0.0.0 EDGE_IPV6=::; do
 	var=${wildcard%%=*}
@@ -262,9 +274,55 @@ for wildcard in EDGE_IPV4=0.0.0.0 EDGE_IPV6=::; do
 	timeout 120 docker compose down --volumes --timeout 10 2>&1 | tail -n 3 || true
 done
 
+# smtp_talk <host> <port> <line>...: an SMTP/LMTP client in bash. It reads
+# the greeting, then sends each line and prints the server's reply to it
+# (up to its last line, "<code> "). A line with CRLFs inside is a message
+# body ending in ".", which gets one reply.
+smtp_talk() {
+	local host=$1 port=$2 l cmd
+	shift 2
+	exec 3<>"/dev/tcp/$host/$port" || return 1
+	smtp_reply() {
+		while IFS= read -r -t 10 l <&3; do
+			l=${l%$'\r'}
+			echo "$l"
+			[[ $l =~ ^[0-9]{3}\  ]] && return 0
+		done
+		echo "(no complete reply within 10 s)"
+		return 1
+	}
+	smtp_reply || return 1
+	for cmd in "$@"; do
+		printf '%s\r\n' "$cmd" >&3
+		echo ">> ${cmd%%$'\r'*}"
+		smtp_reply || return 1
+	done
+}
+
+# imap_login <host> <port> <user> <password>: the greeting and the tagged
+# reply to LOGIN.
+imap_login() {
+	local l
+	exec 3<>"/dev/tcp/$1/$2" || return 1
+	IFS= read -r -t 10 l <&3 || return 1
+	echo "${l%$'\r'}"
+	printf 'a LOGIN %s %s\r\n' "$3" "$4" >&3
+	while IFS= read -r -t 10 l <&3; do
+		l=${l%$'\r'}
+		echo "$l"
+		[[ $l == "a "* ]] && break
+	done
+	printf 'b LOGOUT\r\n' >&3
+}
+
 # ---- start -------------------------------------------------------------
 
+# keepia-edge waits for the agent's replica (keepia/mail#2) and is unhealthy
+# until then: start without waiting, run test 12, provision it (test-only),
+# then wait for every service.
 echo "---- start: project $project"
+docker compose up -d --no-build --pull never || fail "start: up -d failed"
+edge_unprovisioned
 up_rc=0
 docker compose up -d --wait --wait-timeout 300 --no-build --pull never || up_rc=$?
 
@@ -611,6 +669,12 @@ for s in "${expected_services[@]}"; do
 		fail "test 9: $s is on [$got], want [${want_networks[$s]}]"
 		continue
 	fi
+	# network_mode none: no network, no address, nothing published.
+	if [ "$got" = none ]; then
+		mode=$(docker inspect -f '{{.HostConfig.NetworkMode}} {{len .HostConfig.PortBindings}}' "$c")
+		[ "$mode" = "none 0" ] && pass "test 9: $s has no network (network_mode none)" || fail "test 9: $s: network mode and port bindings [$mode], want [none 0]"
+		continue
+	fi
 	# Every address is the fixed one from the Compose file.
 	ok=true
 	for n in $got; do
@@ -753,48 +817,7 @@ fi
 
 # ---- test 11: volumes ---------------------------------------------------------
 
-# Tests 11 and 12 use the helpers (helper, client) defined at the top.
-
-# smtp_talk <host> <port> <line>...: an SMTP/LMTP client in bash. It reads
-# the greeting, then sends each line and prints the server's reply to it
-# (up to its last line, "<code> "). A line with CRLFs inside is a message
-# body ending in ".", which gets one reply.
-smtp_talk() {
-	local host=$1 port=$2 l cmd
-	shift 2
-	exec 3<>"/dev/tcp/$host/$port" || return 1
-	smtp_reply() {
-		while IFS= read -r -t 10 l <&3; do
-			l=${l%$'\r'}
-			echo "$l"
-			[[ $l =~ ^[0-9]{3}\  ]] && return 0
-		done
-		echo "(no complete reply within 10 s)"
-		return 1
-	}
-	smtp_reply || return 1
-	for cmd in "$@"; do
-		printf '%s\r\n' "$cmd" >&3
-		echo ">> ${cmd%%$'\r'*}"
-		smtp_reply || return 1
-	done
-}
-
-# imap_login <host> <port> <user> <password>: the greeting and the tagged
-# reply to LOGIN.
-imap_login() {
-	local l
-	exec 3<>"/dev/tcp/$1/$2" || return 1
-	IFS= read -r -t 10 l <&3 || return 1
-	echo "${l%$'\r'}"
-	printf 'a LOGIN %s %s\r\n' "$3" "$4" >&3
-	while IFS= read -r -t 10 l <&3; do
-		l=${l%$'\r'}
-		echo "$l"
-		[[ $l == "a "* ]] && break
-	done
-	printf 'b LOGOUT\r\n' >&3
-}
+# Test 11 uses the helpers (helper, client, smtp_talk) defined at the top.
 
 echo "---- test 11: volumes"
 named_volumes=$(jq -r '.volumes[].name' <<<"$config" | sort | xargs)
@@ -851,24 +874,6 @@ for s in "${expected_services[@]}" "${oneshot_services[@]}"; do
 	done < <(docker inspect "$c" | jq -r '.[0].Mounts[] | select(.Type == "volume") | "\(.Name) \(.Destination)"')
 done
 [ "$anon" = 0 ] && pass "test 11: every volume is one of the template's named volumes ($named_volumes)"
-
-# ---- test 12: edge tempfail -------------------------------------------------
-
-echo "---- test 12: edge tempfail"
-edge_addr=$(jq -r '.services["edge-dovecot"].networks["edge-private"].ipv4_address' <<<"$config")
-out=$(client edge-private smtp_talk "$edge_addr" 24 "LHLO probe.example.org" \
-	"MAIL FROM:<sender@example.org>" "RCPT TO:<probe@example.org>" "QUIT") || true
-if rcpt=$(grep -m1 '^451 4\.3\.0' <<<"$out"); then
-	pass "test 12: LMTP RCPT to edge-dovecot: $rcpt"
-else
-	fail "test 12: LMTP RCPT to edge-dovecot did not get 451 4.3.0: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"
-fi
-out=$(client edge-private imap_login "$edge_addr" 143 probe@example.org compose-test) || true
-if login=$(grep -m1 '^a NO \[UNAVAILABLE\]' <<<"$out"); then
-	pass "test 12: IMAP LOGIN to edge-dovecot: $login"
-else
-	fail "test 12: IMAP LOGIN to edge-dovecot did not get NO [UNAVAILABLE]: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"
-fi
 
 # ---- test 13: edge NAT --------------------------------------------------------
 
@@ -1049,6 +1054,8 @@ else
 	fail "test 17: keepia's log has no first bundle (generation 1): ${written:0:300}"
 fi
 
+edge_checks
+
 gate_checks
 
 AGENT_API_IMAGE=$(jq -r '.services.keepia.image' <<<"$config") \
@@ -1136,4 +1143,4 @@ if [ "$failed" != 0 ]; then
 	echo "FAIL compose-test: $failed failure(s)" >&2
 	exit 1
 fi
-echo "ok   compose-test: tests 6, 8-13, 14, 14b, 15–21 passed"
+echo "ok   compose-test: tests 6, 8-13, 14, 14b, 15–22 passed"

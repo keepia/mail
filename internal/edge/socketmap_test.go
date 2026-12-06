@@ -31,7 +31,7 @@ func mapSocket(t *testing.T, s *service) string {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- s.serveMaps(ctx, limitListener(l, maxMapConnections)) }()
+	go func() { done <- s.serveMaps(ctx, s.mapListener(l)) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := receive(t, done); err != nil {

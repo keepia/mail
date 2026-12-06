@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # Keepia: ghcr.io/keepia/mail, one Go image with modes (architecture
-# section 1): control's `serve`, `km`, the gate and the agent;
-# keepia-edge process integration remains a separate part.
+# section 1): control's `serve`, `km`, the gates, the agent and the edge
+# service (`edge`, keepia-edge).
 
 # The Go stage runs on the build platform and cross-compiles (CGO off), so
 # both platforms build without emulation. Keep the golang tag equal to the
@@ -34,7 +34,8 @@ RUN --network=none CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
       /out/keepia/agent-token /out/keepia/agent-proof /out/keepia/edge-replica \
       /out/keepia/store-gate /out/keepia/edge-gate \
       /out/keepia/store-gate-status /out/keepia/edge-gate-status \
-      /out/dovecot/store-dovecot /out/dovecot/edge-dovecot
+      /out/dovecot/store-dovecot /out/dovecot/edge-dovecot \
+ && mkdir -p /out/edge-replica /out/edge-auth /out/edge-maps /out/edge-status
 
 # distroless static, nonroot (65532): no shell, no package manager.
 FROM gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5
@@ -51,6 +52,16 @@ COPY --chmod=u=rwX,go=rX LICENSE NOTICE /usr/share/doc/keepia-mail/
 # KEK and the gate bundle there at its first start.
 COPY --from=build --chown=65532:65532 --chmod=0700 /out/keepia /var/lib/keepia
 COPY --from=build --chown=65532:1000 --chmod=0750 /out/dovecot /var/lib/keepia
+# keepia-edge's mount points (edge-service.md, "Compose service"): a fresh
+# named volume takes these owners and modes, which the edge service checks
+# before it binds. The replica 65532 0700 (the agent writes it); the auth
+# socket's parent 65532:2526 0750 (only edge Dovecot has group 2526); the
+# map socket's parent 65532:2525 0750 (Postfix's group); the status
+# socket's parent 65532 0700 (the agent reads it as 65532).
+COPY --from=build --chown=65532:65532 --chmod=0700 /out/edge-replica /var/lib/keepia-edge
+COPY --from=build --chown=65532:2526 --chmod=0750 /out/edge-auth /run/keepia-edge-auth
+COPY --from=build --chown=65532:2525 --chmod=0750 /out/edge-maps /run/keepia-edge-maps
+COPY --from=build --chown=65532:65532 --chmod=0700 /out/edge-status /run/keepia-edge-status
 USER 65532:65532
 ENTRYPOINT ["/usr/local/bin/keepia-mail"]
 CMD ["serve"]
