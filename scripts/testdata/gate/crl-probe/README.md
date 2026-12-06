@@ -1,7 +1,7 @@
 # Native Dovecot CRL probe
 
-The fixture runs the template's pinned Dovecot image through the real edge
-passthrough and store ingress. Keys, anchors, CRLs and user mail are generated
+The fixture runs the template's Dovecot image (`mail-dovecot`) through the
+real edge passthrough and store ingress. Keys, anchors, CRLs and user mail are generated
 at runtime. `ssl_client_require_valid_cert = yes` enables server certificate
 validation. Dovecot 2.4.5 has no client-specific CRL enforcement setting in
 `doveconf -d`; `ssl_server_require_crl` governs its server side.

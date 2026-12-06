@@ -136,9 +136,8 @@ target "sogo" {
   }
 }
 
-# Isolated coherent source image (#156). Production consumers switch only in
-# #158, after the lifetime implementation and its separate acceptance gates.
-# Their own licences apply to Dovecot, to rxi/json.lua and to the build
+# Coherent source image (#156): edge and store Dovecot and edge-addresses
+# run it (keepia/mail#38). Their own licences apply to Dovecot, to rxi/json.lua and to the build
 # patches in dovecot/patches/ (they modify Dovecot's files);
 # LicenseRef-PolyForm-Strict-1.0.0 to Keepia's own files (keepia-health,
 # loader.conf, json-adapter.lua and the recipe files).
@@ -149,7 +148,7 @@ target "dovecot" {
   tags       = ["${REGISTRY}/mail-dovecot:${VERSION}"]
   labels = {
     "org.opencontainers.image.title"       = "Keepia Mail Dovecot"
-    "org.opencontainers.image.description" = "Isolated Dovecot source-build foundation for Keepia Mail"
+    "org.opencontainers.image.description" = "Dovecot built from source for the Keepia Mail edge and store roles"
     "org.opencontainers.image.licenses"    = "LicenseRef-PolyForm-Strict-1.0.0 AND MIT AND LGPL-2.1-only AND BSD-3-Clause AND Unicode-3.0 AND LicenseRef-Public-Domain"
   }
 }

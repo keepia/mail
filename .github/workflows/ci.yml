@@ -340,9 +340,6 @@ jobs:
       # The upstream images by digest (scripts/ci-pull-images.sh reads the
       # image: lines of docker-compose.yml), with retries.
       - run: sh scripts/ci-pull-images.sh
-      # Accepted vendor-runtime regression; the own-image switch belongs #158.
-      - name: Native Dovecot password interoperability and bounds
-        run: sh scripts/edge-password-test.sh
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: image-*-${{ matrix.arch }}
@@ -365,21 +362,28 @@ jobs:
         run: BAKE_METADATA=$(cat "$RUNNER_TEMP/images/image-olefy-${{ matrix.arch }}/metadata.json") GOENV=off GOFLAGS=-mod=readonly GOWORK=off go run ./tools/check-image-pins -verify-built
       - id: sogo
         run: BAKE_METADATA=$(cat "$RUNNER_TEMP/images/image-sogo-${{ matrix.arch }}/metadata.json") GOENV=off GOFLAGS=-mod=readonly GOWORK=off go run ./tools/check-image-pins -verify-built
-      # Verify the isolated sixth artifact too; production keeps the vendor
-      # image until #158 and receives no KEEPIA_DOVECOT_IMAGE override here.
+      # mail-dovecot, which edge and store Dovecot and edge-addresses run
+      # (keepia/mail#38).
       - id: dovecot
         run: BAKE_METADATA=$(cat "$RUNNER_TEMP/images/image-dovecot-${{ matrix.arch }}/metadata.json") GOENV=off GOFLAGS=-mod=readonly GOWORK=off go run ./tools/check-image-pins -verify-built
+      # The Go verifier against mail-dovecot's doveadm pw, both ways, with
+      # the parameter and length bounds.
+      - name: Native Dovecot password interoperability and bounds
+        env:
+          KEEPIA_DOVECOT_TEST_IMAGE: ${{ steps.dovecot.outputs.image }}
+        run: sh scripts/edge-password-test.sh
       # Real Postfix against the edge service built from this checkout
       # (keepia/mail#33): postmap and unauthenticated RCPT and relay checks;
-      # with the pinned Dovecot as SASL server over the edge auth socket
+      # with mail-dovecot as SASL server over the edge auth socket
       # (keepia/mail#34): SMTP SASL, sender ownership, cross-group 553, null
       # sender and authenticated external deferral.
       - name: Native Postfix recipient, relay, SASL and sender checks (edge service)
         env:
           KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
           KEEPIA_POSTFIX_TEST_IMAGE: ${{ steps.postfix.outputs.image }}
+          KEEPIA_DOVECOT_TEST_IMAGE: ${{ steps.dovecot.outputs.image }}
         run: sh scripts/edge-postfix-test.sh
-      # The pinned Dovecot with the shipped Lua passdb against the edge
+      # mail-dovecot with the shipped Lua passdb against the edge
       # service built from this checkout (keepia/mail#34): the adapter and
       # service matrices, the configuration and include hardening, the idle
       # close order regression test (#4 step 0), the edge pair under load
@@ -388,6 +392,7 @@ jobs:
       - name: Native Dovecot authentication, idle close order, workload and soak (edge service)
         env:
           KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
+          KEEPIA_DOVECOT_TEST_IMAGE: ${{ steps.dovecot.outputs.image }}
           KEEPIA_EDGE_SOAK: "5"
         run: sh scripts/edge-test.sh
       # Login throughput in keepia-edge's budget (384 MiB, 2 CPUs, pids
@@ -424,6 +429,7 @@ jobs:
           KEEPIA_UNBOUND_IMAGE: ${{ steps.unbound.outputs.image }}
           KEEPIA_OLEFY_IMAGE: ${{ steps.olefy.outputs.image }}
           KEEPIA_SOGO_IMAGE: ${{ steps.sogo.outputs.image }}
+          KEEPIA_DOVECOT_IMAGE: ${{ steps.dovecot.outputs.image }}
         run: bash scripts/compose-test.sh
       # Test 7: km runs keepia-mail in the running template. serve has
       # applied the migrations at its start, so migrate finds none to
@@ -435,6 +441,7 @@ jobs:
           KEEPIA_UNBOUND_IMAGE: ${{ steps.unbound.outputs.image }}
           KEEPIA_OLEFY_IMAGE: ${{ steps.olefy.outputs.image }}
           KEEPIA_SOGO_IMAGE: ${{ steps.sogo.outputs.image }}
+          KEEPIA_DOVECOT_IMAGE: ${{ steps.dovecot.outputs.image }}
         run: |
           ./km migrate
           status=$(./km migrate status)
@@ -454,6 +461,7 @@ jobs:
           KEEPIA_UNBOUND_IMAGE: ${{ steps.unbound.outputs.image }}
           KEEPIA_OLEFY_IMAGE: ${{ steps.olefy.outputs.image }}
           KEEPIA_SOGO_IMAGE: ${{ steps.sogo.outputs.image }}
+          KEEPIA_DOVECOT_IMAGE: ${{ steps.dovecot.outputs.image }}
         run: bash scripts/km-cli-test.sh
       # Test 7's counter-case: with a wrong database password km must fail.
       # Compose recreates postgres (same volume, so the old password
@@ -472,6 +480,7 @@ jobs:
           KEEPIA_UNBOUND_IMAGE: ${{ steps.unbound.outputs.image }}
           KEEPIA_OLEFY_IMAGE: ${{ steps.olefy.outputs.image }}
           KEEPIA_SOGO_IMAGE: ${{ steps.sogo.outputs.image }}
+          KEEPIA_DOVECOT_IMAGE: ${{ steps.dovecot.outputs.image }}
           KEEPIA_POSTGRES_PASSWORD: wrong-password
         run: |
           since=$(date +%s)
@@ -519,6 +528,7 @@ jobs:
           KEEPIA_UNBOUND_IMAGE: ${{ steps.unbound.outputs.image }}
           KEEPIA_OLEFY_IMAGE: ${{ steps.olefy.outputs.image }}
           KEEPIA_SOGO_IMAGE: ${{ steps.sogo.outputs.image }}
+          KEEPIA_DOVECOT_IMAGE: ${{ steps.dovecot.outputs.image }}
         run: |
           digests=$RUNNER_TEMP/bundle-digests.txt
           for n in mail mail-postfix mail-unbound mail-olefy mail-sogo mail-dovecot; do

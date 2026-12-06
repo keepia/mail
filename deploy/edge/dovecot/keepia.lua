@@ -1,6 +1,11 @@
 -- Private edge IPC v1. Never log request/response data or return arbitrary
 -- passdb fields. The service owns verification, routing and signed freshness.
-local json = require "json"
+-- JSON comes from the mail-dovecot image (images/dovecot): rxi/json.lua behind
+-- Keepia's narrow adapter, which encodes only the request schema below and
+-- decodes only ASCII JSON strings. Loaded as text from fixed root-owned image
+-- paths, never through package.path (keepia/mail#38).
+local function image_lua(path) return assert(loadfile(path, "t")) end
+local json = image_lua("/usr/share/dovecot/keepia/json-adapter.lua")()(image_lua("/usr/share/dovecot/keepia/rxi-json.lua")())
 local client
 
 -- Every temporary failure names its class and nothing else (no user,
@@ -161,8 +166,10 @@ end
 local function exchange(req, pass, lookup)
   local body = {version=1, user=req.user, protocol=req.protocol}
   if not lookup then body.password_b64 = dovecot.base64.encode(pass) end
-  local payload = json.encode(body)
-  if #payload > 4096 then return unavailable("request") end
+  -- The adapter refuses any request outside the schema (an empty user, for
+  -- one): a local input guard like the size bound.
+  local encoded, payload = pcall(json.encode, body)
+  if not encoded or type(payload) ~= "string" or #payload > 4096 then return unavailable("request") end
   local request = client:request({url="http://keepia-edge.invalid/v1/" .. (lookup and "lookup" or "auth"), method="POST"})
   request:add_header("Content-Type", "application/json")
   request:set_payload(payload, true)

@@ -63,7 +63,7 @@ for n in $names; do
 done
 echo
 echo "\`$version\` never changes. The bundle records all six index digests in \`images.txt\`."
-echo "The isolated \`mail-dovecot\` foundation is not used by production Compose; its three Dovecot consumers retain the accepted vendor image until a later release switches them."
+echo "Edge and store Dovecot run \`mail-dovecot\`, Dovecot 2.4.5 built from source in this release; no vendor Dovecot image is used."
 if [ "${version%%.*}" = 0 ]; then
 	cat << EOF
 Before 1.0, \`latest\` follows every 0.x release and **can include breaking changes**: pin \`$version\` or a digest.

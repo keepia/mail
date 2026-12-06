@@ -11,7 +11,7 @@ import (
 
 // TestDovecotWorkload is the edge pair under load (keepia/mail#35): the real
 // keepia-edge (384 MiB, 2 CPUs, pids 128) with a replica of production-cost
-// Argon2id hashes, and the pinned Dovecot with the production dovecot.conf
+// Argon2id hashes, and mail-dovecot with the production dovecot.conf
 // in edge-dovecot's limits (256 MiB, pids 128, group 2526). For 30 s, 40
 // real IMAP connections log in and stay open (an imap-login process each),
 // one probe process floods Dovecot's auth-client socket with 16 concurrent

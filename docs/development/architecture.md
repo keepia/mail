@@ -607,7 +607,13 @@ These risks are accepted by the maintainer: M1 (comment
   filter; Postfix and Dovecot login processes on the edge) are inside their
   unit and can use its egress gate identity, for example a compromised clamd
   reaching Valkey and the quarantine intake (N18). Egress gates never hold
-  the `edge-dovecot` or front keys.
+  the `edge-dovecot` or front keys. On the edge, Dovecot's login processes
+  run as the same uid 1000, with the auth socket's group 2526, as its auth
+  workers, so a compromised login process can ask keepia-edge for any
+  mailbox's route and master credential: a rootless Dovecot master cannot
+  separate them, also with the source-built `mail-dovecot` (keepia/mail#38;
+  [edge service](edge-service.md#compose-service)). keepia/mail#49
+  gives them their own uid with a root master on the edge only.
 - Quarantined message bodies leave the stores and live in Postgres on
   control, encrypted under the quarantine key; control can read them.
 - If 0.5.0 shows that SOGo does not pass the token on to IMAP, the fallback is
