@@ -472,7 +472,8 @@ six replicas and the payload kept for them, so it is an upper bound:
 The live heap was 17.6 MiB before and 12.4 MiB after the reloads (a
 replica kept per reload, as a counter-proof: 25.4 and 67.1 MiB). The
 `gc` strategy stays below 90 % under the reloads, so it is kept (the
-margin to the 345.6 MiB gate is 17–37 MiB); the
+margin to the 345.6 MiB gate is 15–37 MiB locally, with a review run at
+330.9 MiB; GitHub's runners peaked at 302–303 MiB); the
 fallback would cost about a fifth of the logins. With a competitor at
 four times its weight on both CPUs, `keepia-edge` gets about a fifth of
 them: logins slow to under 2 per second, but every bound and every
@@ -515,16 +516,26 @@ instead of loosening the bound:
   counted against the 128 pids; that caused the 2.1 s RCPT outlier and
   CI's `imap-login` fork failure.
 - Dovecot's auth process learns the auth workers' process limit from its
-  first worker. A cold burst of more concurrent requests than the limit,
+  first worker. A burst of more concurrent requests than the limit,
   before any worker has answered, opens more worker connections than the
   limit. The master drops the excess (`process_limit (16) reached`), and
   the requests already queued on them are aborted as temporary failures
-  after 10–12 s ("Worker process died unexpectedly"). Seen in 2 of 6
-  local runs without the warm-up lookup (RCPT 5.1 s and 12.5 s), and in
-  none of 15 with it. In production this happens only on a cold start
-  under a burst (for example after a restart with many clients
-  reconnecting): those logins and lookups fail as temporary and are
-  retried, never refused.
+  after 10–12 s ("Worker process died unexpectedly"); lookups wait about
+  5 s. The window opens at every start **and every reload** of edge
+  Dovecot (`doveadm reload` makes the auth process new). Seen in 2 of 6
+  local runs without the warm-up lookup (RCPT 5.1 s and 12.5 s) and in
+  none of 15 with it; the review reproduced it in 3 of 3 runs without
+  the warm-up and in 3 of 3 runs with a reload after the warm-up (RCPT
+  5.0–5.2 s, about 17 aborted logins each). The effect is temporary
+  failures only: the aborted logins and lookups are retried, never
+  refused or bounced. In production a reload under load (the agent of
+  keepia/mail#2 reloads edge Dovecot whenever it applies `keepia.conf`,
+  and operators reload too) therefore aborts the requests queued in that
+  window. The mitigation belongs to the reload path of keepia/mail#2 and
+  keepia/mail#40 (one lookup right after each start or reload, before
+  the load reaches the new auth process, or a Dovecot setting that bounds
+  the worker connections before the first handshake), tracked on
+  keepia/mail#37. The test's warm-up lookup stands in for it.
 
 Native arm64, 10 consecutive passing runs: 13.6–17.2 logins/s at the edge
 (refusals are slowed by Dovecot's 2 s failure delay, so about five in six

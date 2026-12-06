@@ -27,8 +27,8 @@ cleanup() {
   docker rm -f "$name" "$name-cpu" >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
-# The script's own status survives the cleanup (also when set -e or set -u
-# stops it).
+# The script's own status survives the cleanup when set -e stops it (and,
+# on bash 4 and later, when set -u does; bash 3.2 reports 0 there).
 trap 'rc=$?; cleanup; exit "$rc"' EXIT
 chmod 755 "$tmp"
 CGO_ENABLED=0 GOOS=linux go test -c -trimpath -o "$tmp/edge-test" ./internal/edge

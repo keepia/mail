@@ -45,11 +45,14 @@ func TestDovecotWorkload(t *testing.T) {
 		}()
 		return c
 	}
-	// One lookup first: Dovecot's auth process learns the auth workers'
-	// process limit from its first worker. Before that, a burst can open
-	// more worker connections than the limit; the master drops the excess
-	// and the requests queued on them are aborted after about 10 s
-	// (edge-service.md, "Workload").
+	// One lookup first. It stands in for the production mitigation that the
+	// reload path of keepia/mail#2 and keepia/mail#40 needs (tracked on
+	// keepia/mail#37): Dovecot's auth process learns the auth workers'
+	// process limit from its first worker, so after every start and every
+	// reload a burst can open more worker connections than the limit; the
+	// master drops the excess and the requests queued on them are aborted
+	// as temporary failures after about 10 s (edge-service.md, "Workload").
+	// Without it this test fails by design.
 	if f := fields(p.auth("lookup", "lmtp", "one@example.test", "", 0)); f["port"] != "20002" {
 		t.Fatalf("warm-up lookup: %v", f)
 	}
