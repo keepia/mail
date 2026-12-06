@@ -25,6 +25,14 @@ fixture=scripts/testdata/dovecot-reload
 edge_mem=384m
 edge_pids=200
 base_dir_size=32m
+# The fixture's gates are plumbing here, not the subject: 256 MiB. On
+# Docker Engine the socket buffers of M2's 64 stalled 1 MiB readers are
+# charged to the gate's cgroup (the edge gate relays both legs); at 32 MiB
+# the edge gate was OOM-killed in CI (#48). Their peaks are recorded for
+# #44. RELOAD_GATE_MEM (all gates) and RELOAD_EDGE_GATE_MEM (the edge gate)
+# override it while developing.
+gate_mem=${RELOAD_GATE_MEM:-256m}
+gate_gomemlimit=${RELOAD_GATE_GOMEMLIMIT:-192MiB}
 p="keepia-reload-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 failures=0
 containers=()
@@ -44,6 +52,10 @@ cleanup() {
 		for c in edge store; do
 			echo "---- last log lines of $p-$c"
 			timeout 10 docker logs --tail 60 "$p-$c" 2>&1 | head -c 16384
+		done
+		for c in edge-gate store-gate sink-gate; do
+			echo "---- $p-$c: $(timeout 10 docker inspect -f 'running={{.State.Running}} oomkilled={{.State.OOMKilled}} exit={{.State.ExitCode}}' "$p-$c" 2>&1); last log lines"
+			timeout 10 docker logs --tail 20 "$p-$c" 2>&1 | head -c 8192
 		done
 	fi
 	for c in "${containers[@]}"; do timeout 30 docker rm -f -v "$c" >/dev/null 2>&1; done
@@ -244,6 +256,7 @@ setup() {
 	wait_marker store "$store_t" >/dev/null
 	sampler_start edge
 	sampler_start store
+	sampler_start edge-gate
 	echo "edge $edge_ip, store $store_ip, sink $sink_ip; gates $edge_gate, $store_gate, $sink_gate"
 }
 
@@ -264,9 +277,11 @@ publish() {
 gate() {
 	local args=(gate --role "$2" --private "$4" --dir /var/lib/keepia/gate --control "$control_mesh" --mesh-net "$mesh_subnet" --max-conns "$7")
 	[ "$2" != store ] || args+=(--mesh "$5" --target "$6")
+	local mem=$gate_mem
+	[ "$1" != edge-gate ] || mem=${RELOAD_EDGE_GATE_MEM:-$gate_mem}
 	docker create --name "$p-$1" --pull never --network "$p-${1%-gate}" --ip "$4" --user 65532:65532 --cap-drop ALL \
-		--security-opt no-new-privileges:true --read-only --memory 32m --memory-swap 32m --pids-limit 64 \
-		-e GOMEMLIMIT=24MiB -e GOMAXPROCS=2 -v "$p-$1-pki:/var/lib/keepia/gate:ro" \
+		--security-opt no-new-privileges:true --read-only --memory "$mem" --memory-swap "$mem" --pids-limit 64 \
+		-e GOMEMLIMIT="$gate_gomemlimit" -e GOMAXPROCS=2 -v "$p-$1-pki:/var/lib/keepia/gate:ro" \
 		-v "$p-$1-status:/var/lib/keepia/gate-status" "$gimg" "${args[@]}" >/dev/null
 	containers+=("$p-$1")
 	docker network connect --ip "$5" "$p-mesh" "$p-$1"
@@ -588,26 +603,24 @@ burst_ok() {
 	ctl '{"cmd":"close","group":"burst"}' >/dev/null
 	return $rc
 }
-# burst_proof: auth-worker process_limit 8, below the auth process's 16
-# worker connections, makes M1's login burst fail; 16 passes again. The
-# failure depends on timing (how many workers are busy when the burst
-# arrives): 32 logins at once, up to five reloads.
+# burst_proof: auth-worker process_limit 8, below the 16 worker
+# connections the auth process may open, against M1's login burst (32 at
+# once) after up to five reloads. Whether a burst meets the window depends
+# on the runner's speed (CI amd64 hit it once in five attempts, arm64 at the
+# second; #48), so this is a recorded figure, not a counter-proof; the
+# restore with 16 is asserted.
 burst_proof() {
 	local i hit=""
 	dovecot_static no 8
 	for i in 1 2 3 4 5; do
 		if ! burst_ok 32; then
-			hit="attempt $i: $(val "$r" -c '{opened,failed,first:.failures[0].err}')"
+			hit="failed at attempt $i: $(val "$r" -c '{opened,failed,first:.failures[0].err}')"
 			break
 		fi
 	done
-	if [ -n "$hit" ]; then
-		proof "auth-worker process_limit 8 → M1 login burst after a reload fails ($hit)"
-	else
-		fail "counter-proof auth-worker process_limit 8: five bursts after reloads passed"
-	fi
+	result "auth-worker process_limit 8, login burst of 32 after a reload: ${hit:-no failure in 5 attempts (the window was not met on this runner)}"
 	dovecot_static no
-	if burst_ok && burst_ok; then pass "M1 login burst restored with process_limit 16 (two reloads)"; else fail "M1 login burst after restoring 16: $r"; fi
+	if burst_ok && burst_ok; then pass "M1 login burst with process_limit 16 (two reloads)"; else fail "M1 login burst with 16: $r"; fi
 }
 
 # auth_burst <cold|warm>: a reload, then 32 passdb lookups at once on the
@@ -639,29 +652,21 @@ auth_burst() {
 		wait' _ "$1")
 	echo "$(grep -c '^ok' <<<"$out") $(grep -c '^worker' <<<"$out") $(grep -c '^connect' <<<"$out") $(docker logs --since "$since" "$p-edge" 2>&1 | grep -c 'auth-worker): process_limit')"
 }
-# M1 extension (#37 second fix round): Dovecot 2.4.5's auth process learns
-# the auth-worker process_limit from its first worker; a burst of lookups
-# before that opens more worker connections than the limit, and the
-# requests queued on the dropped ones fail. After a reload this window opens
-# again. TLS logins arrive spread out and do not hit it (M1's burst passes);
-# 32 lookups on the auth-client socket at once do. Recorded without
-# warm-up, asserted with one answered lookup first (the mitigation for #40).
+# M1 extension: Dovecot 2.4.5's auth process learns the auth-worker
+# process_limit from its first worker; a burst of lookups before that opens
+# more worker connections than the limit, and the requests queued on the
+# dropped ones fail (temporary failures). After every start and reload this
+# window opens again. TLS logins arrive spread out and rarely hit it; 32
+# lookups at once on the auth-client socket right after a reload can. The
+# trials are recorded, without and with one answered lookup first: the
+# warm-up is no mitigation (it is not available over the doveadm HTTP API,
+# and it lost lookups in a minimal setup; #48's second review), and the
+# window's width depends on the runner, so neither is asserted.
 auth_burst_check() {
-	local i f cold=() bad=0
-	for i in 1 2 3; do
-		f=$(auth_burst cold)
-		cold+=("$f")
-	done
-	result "M1 auth-client burst right after a reload, no warm-up (ok, worker drops, connect errors, process_limit warnings out of 32 per trial): ${cold[*]// /\/}"
-	for i in 1 2 3; do
-		f=$(auth_burst warm)
-		read -r ok _ _ warn <<<"$f"
-		if [ "$ok" != 32 ] || [ "$warn" != 0 ]; then
-			fail "M1 auth-client burst after a reload and a warm-up lookup, trial $i: $f"
-			bad=1
-		fi
-	done
-	[ "$bad" = 1 ] || pass "M1 auth-client burst after a reload and a warm-up lookup: 32 of 32 in 3 trials, no process_limit warning"
+	local i cold=() warm=()
+	for i in 1 2 3; do cold+=("$(auth_burst cold)"); done
+	for i in 1 2 3; do warm+=("$(auth_burst warm)"); done
+	result "M1 auth-client burst of 32 right after a reload (ok, worker drops, connect errors, process_limit warnings per trial): no warm-up ${cold[*]// /\/}; one answered lookup first ${warm[*]// /\/}"
 	reload_to edge || fail "auth burst: edge marker"
 }
 
@@ -720,6 +725,23 @@ phase_m2cpu() {
 # m2_eval <label>: the M2 criteria for both measured containers: window
 # peaks ≤ 90 % of the limits, no new OOM or pids events, no restart.
 # Status 1 if a criterion is missed.
+# gates_alive: every fixture gate runs and was not OOM-killed; prints the
+# reason otherwise (B1 of #48's second review).
+gates_alive() {
+	local g st ok=0
+	for g in edge-gate store-gate sink-gate; do
+		st=$(docker inspect -f '{{.State.Running}} {{.State.OOMKilled}} {{.State.ExitCode}}' "$p-$g" 2>&1) || st="missing $st"
+		if [ "$st" != "true false 0" ]; then
+			echo "gate $g not alive (running, oomkilled, exit: $st)"
+			ok=1
+		fi
+	done
+	return "$ok"
+}
+# gate_peak: the edge gate's cgroup memory (it relays every proxied byte).
+gate_peak() {
+	sctl edge-gate '{"cmd":"snapshot"}' | jq -c '{peak: ."memory.peak", window_max: .window_max_memory, max: ."memory.max", stat: ."memory.stat", oom_kill: (."memory.events".oom_kill // 0)}' 2>/dev/null || echo unreadable
+}
 m2_eval() {
 	local label=$1 role snap_ ok=0 ev
 	for role in edge store; do
@@ -743,6 +765,8 @@ m2_eval() {
 			ok=1
 		fi
 	done
+	result "M2 $label edge gate memory: $(gate_peak)"
+	gates_alive || ok=1
 	return "$ok"
 }
 declare -A events0=() started0=() pre_mem=() pre_pids=()
@@ -755,8 +779,6 @@ m2_baseline() {
 	done
 }
 
-# m2_open <group> <k>: the step's 16 users (4 store IMAP, 1 store POP3, 8
-# sink IMAP, 3 sink POP3).
 # m2_users <k> <kind>: the users step k moves from g0 into its generation.
 # si/sp: store IMAP/POP3; kb: the sink IMAP burst; ks: sink IMAP spread
 # over the login processes; kp: sink POP3 spread.
@@ -836,6 +858,7 @@ m2_step() {
 	local label=$1 g=$2 k=$3 rc=0
 	sctl edge '{"cmd":"window"}' >/dev/null
 	sctl store '{"cmd":"window"}' >/dev/null
+	sctl edge-gate '{"cmd":"window"}' >/dev/null || true
 	pre_mem=() pre_pids=()
 	# Failures inside a step are printed; the caller names the result (a
 	# counter-proof expects them).
@@ -870,12 +893,19 @@ m2_kick_then_reload() {
 	local rc=0 kicked imap pop3 gens
 	sctl edge '{"cmd":"window"}' >/dev/null
 	sctl store '{"cmd":"window"}' >/dev/null
+	sctl edge-gate '{"cmd":"window"}' >/dev/null || true
 	pre_mem=() pre_pids=()
+	local live0
+	live0=$(ctl '{"cmd":"count","group":"g0"}' | jq .live)
 	if ! kicked=$(ctl '{"cmd":"kick-gen","gen":0}'); then
 		echo "kick-then-reload: kick: $(head -c 1000 <<<"$kicked")"
 		rc=1
 	fi
-	result "M2 kick-then-reload: kicked $(val "$kicked" .kicked) users of generation 0 in $(val "$kicked" .batches) proxyKick calls"
+	result "M2 kick-then-reload: kicked $(val "$kicked" .kicked) users of generation 0 in $(val "$kicked" .batches) proxyKick calls (g0 had $live0 live sessions)"
+	if [ "$(val "$kicked" .kicked)" != "$live0" ]; then
+		echo "kick-then-reload: kicked $(val "$kicked" .kicked), want every live g0 session ($live0)"
+		rc=1
+	fi
 	if r=$(sctl edge '{"cmd":"wait-gen-gone","gen":0,"timeout":120}'); then
 		result "M2 kick-then-reload: generation 0 drained after $(val "$r" .seconds)s"
 	else
@@ -897,6 +927,16 @@ m2_kick_then_reload() {
 	m2_eval "kick-then-reload" || rc=1
 	if ! r=$(ctl '{"cmd":"lmtp-finish","name":"m2"}') || [ "$(val "$r" '[.codes[] | select(startswith("250"))] | length')" != 10 ]; then echo "kick-then-reload: held LMTP: $r"; rc=1; fi
 	expect_ok "M2 kick-then-reload: g1's sessions survive" '{"cmd":"check","group":"g1"}' || rc=1
+	# check skips stalled sessions (every g1 IMAP session is stalled), so
+	# every g1 user must also still have a who row.
+	local missing
+	missing=$(jq -nc --argjson u "$(m2_step_users 1)" --argjson w "$(ctl '{"cmd":"who","target":"edge"}' | jq -c '.users // {}')" '[$u[] | select($w[.] | not)]')
+	if [ "$missing" = '[]' ]; then
+		pass "M2 kick-then-reload: every g1 user ($(jq length <<<"$(m2_step_users 1)")) still has a who row"
+	else
+		fail "M2 kick-then-reload: g1 users without a who row: $missing"
+		rc=1
+	fi
 	expect_ok "M2 kick-then-reload: the clients that logged in again work" '{"cmd":"check","group":"g0b"}' || rc=1
 	if [ "$rc" = 0 ]; then
 		pass "M2 kick-then-reload: K stays 1, peaks ≤ 90 % of the limits, no OOM, g1 kept, kicked clients logged in again"
@@ -906,6 +946,7 @@ m2_kick_then_reload() {
 }
 phase_m2() {
 	echo '---- M2: old generations at capacity (budget: one old generation)'
+	gates_alive || fail "M2: a fixture gate is not alive at the start"
 	m2_baseline
 	local k
 	# K = 1: the workload's generation g0 old, g1 current.
@@ -1020,16 +1061,22 @@ m2_unwind_group() {
 }
 # m2_recover <group>: after a mutation, the edge may have lost processes;
 # restart it if it stopped, then unwind the group.
+# m2_recover <group>: after a limit mutation, close the group and restart
+# the edge Dovecot (and its sampler) every time: a mutation can leave a
+# half-started generation behind (#48's second review, B2), and the restore
+# step's claim is "passes again with the limit", not "drains after the
+# starvation".
 m2_recover() {
+	ctl "$(cmd --arg g "$1" '{cmd:"close",group:$g}')" >/dev/null || true
 	if [ "$(docker inspect -f '{{.State.Running}}' "$p-edge")" != true ]; then
-		echo "edge stopped under the mutation; restarting"
+		echo "edge stopped under the mutation"
 		docker start "$p-edge" >/dev/null
 		need "edge marker after the mutation" "$(cmd --arg m "$edge_t" '{cmd:"marker",target:"edge",marker:$m,timeout:60}')"
 		sampler_start edge
 		last_gen[edge]=0
+	else
+		restart_dovecot edge
 	fi
-	ctl "$(cmd --arg g "$1" '{cmd:"close",group:$g}')" >/dev/null || true
-	m2_unwind_group "$1"
 }
 
 # leaf_ctl <leaf> <refused|accepted>: one handshake with a client leaf at
@@ -1200,6 +1247,7 @@ tmpfs_use() { docker exec "$p-$1" df -k /run/dovecot | awk 'NR == 2 { print $3 "
 # fresh_phase: close every session of earlier phases and wait until their
 # old generations are gone, so a phase pins only its own generations.
 fresh_phase() {
+	gates_alive || fail "$1: a fixture gate is not alive"
 	ctl '{"cmd":"close"}' >/dev/null
 	unwind_old edge
 	unwind_old store

@@ -209,10 +209,12 @@ func (d *driver) handle(ctx context.Context, q request) (reply, error) {
 			services[r["service"]]++
 		}
 		pids := map[string]bool{}
+		users := map[string]bool{}
 		for _, r := range rows {
 			pids[r["pid"]] = true
+			users[r["username"]] = true
 		}
-		return reply{"rows": len(rows), "columns": cols, "services": services, "pids": pids, "sample": rows[:min(len(rows), 3)]}, err
+		return reply{"rows": len(rows), "columns": cols, "services": services, "pids": pids, "users": users, "sample": rows[:min(len(rows), 3)]}, err
 	case "kick":
 		res, err := doveadmCall(ctx, mustAddr(d.addr(q.Target, 8080)), d.key, "proxyKick", map[string]any{"mask": q.Users})
 		return reply{"status": res.Status, "kind": res.Kind, "data": res.Data}, err

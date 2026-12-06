@@ -310,9 +310,9 @@ jobs:
     # 47558544915: 20.5 on amd64, 21.2 on arm64; 9 before them);
     # keepia/mail#35's workload, Dovecot pair and tests 12 and 22 add
     # about 3 minutes locally (arm64: workload 71 s, Dovecot pair 43 s);
-    # the Dovecot reload measurement of #37 adds about 25-35 minutes
-    # (local arm64 full runs 26-33 minutes with five M2 steps; M2 now has
-    # three, M1 two more checks; CI's step times will replace this).
+    # the Dovecot reload measurement of #37 took 18.6 minutes on arm64 (full
+    # run) and 26.6 minutes on amd64 (until an early exit) in CI run
+    # 47681505464, after about 17 minutes of earlier steps.
     timeout-minutes: 75
     # The template's variables for the run (.env.example). Placeholders:
     # the edge addresses are RFC 5737 and RFC 3849 documentation

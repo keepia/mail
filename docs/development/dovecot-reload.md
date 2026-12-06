@@ -20,9 +20,10 @@ round give:
   (#2, 2026-12-06): keep these limits with a budget of one old generation.
   Before a reload, if an older generation still holds sessions, the agent
   kicks that generation's sessions first, then reloads** (#39, #40). M2
-  requires K_old ≥ 1 and measures kick-then-reload: K stays 1 at 74 % of
-  384 MiB, while the same reload without the kick reaches 98 %. This
-  replaces the plan's budget p ≤ K_old − 2 with K_old ≥ 3.
+  requires K_old ≥ 1 and measures kick-then-reload: in CI on arm64 K = 1
+  peaks at 71.5 % of 384 MiB and kick-then-reload at 73.9 %, while the next
+  M2 step without the kick reaches 99.99 %. This replaces the plan's budget
+  p ≤ K_old − 2 with K_old ≥ 3.
 - **M1: the failed logins after an edge reload are a Dovecot 2.4.5 auth
   limit.** The auth process opens up to 16 auth-worker connections even when
   the service's `process_limit` is lower; the connections above the limit
@@ -32,9 +33,10 @@ round give:
   connections than the limit at 16 too
   ([M1](#m1-sessions-survive-edge-store-both-5-reloads-each)). With
   `process_limit = 16` (`main` since #46, now the fixture's) every TLS login
-  burst passed, up to 48 at once; the counter-proof with 8 fails again. After
-  each reload the agent answers one lookup first (warm-up), which narrows the
-  window.
+  burst passed, up to 48 at once. The post-reload window is a measured fact
+  with temporary failures only (no refusal, no bounce); how #40 bounds or
+  accepts it is open. A warm-up lookup is not a mitigation: the doveadm HTTP
+  API offers no auth lookup, and it lost lookups in a minimal setup.
 - **M4: the unanswered key refusals come from `Connection: close`.** Dovecot
   2.4.5 answers a wrong or missing key with 401 on a connection the client
   keeps open, but never answers it when the request asks to close the
@@ -182,40 +184,47 @@ edge 162.5–168.2 MB, 33 pids (window max 37).
   parameter now.)
 - **With `process_limit = 16`** (the value on `main`, now the fixture's) one
   M1 run passed all 15 bursts, and the focused bursts above passed. M1
-  requires every burst to pass; the counter-proof sets 8 and opens 32 at
-  once.
+  requires every burst to pass. With `process_limit 8` M1 records 32 logins
+  at once after up to five reloads; it is a recorded figure, not a
+  counter-proof, because whether a burst meets the window depends on the
+  runner (CI amd64 met it once in five attempts with 1 of 32, arm64 at the
+  second with 3 of 32; locally at the second or third).
 - **Bound for the design:** the edge's auth-worker `process_limit` must stay
   at least 16; a lower value turns a login burst into failed logins.
-- **At 16 too, right after a reload (#47's review, reproduced here).** The
-  auth process learns the auth-worker `process_limit` from its first worker
-  (#37, note from #47's delta review). Before that, a
-  burst of lookups opens more worker connections than the limit; the master
-  drops the excess (`process_limit (16) reached`) and the requests queued on
-  them fail as `internal auth failure` (temporary; no refusal). After every
-  reload the new auth process starts without workers, so the window opens
-  again. M1's TLS burst (16 logins at once, each after a TLS handshake) does
-  not reach it: its lookups arrive spread out. 32 lookups at once on the
-  auth-client socket (`doveadm auth test`, inside the container) right after
-  `doveadm reload` do: in a focused run, 6–7 of 32 failed with worker drops
-  in 2 of 3 trials, and 9–14 more failed to connect to `auth-client` while
-  the new auth process was starting. With one lookup answered first (a
-  warm-up) and then the same 32, 5 of 5 trials passed 32 of 32 with no
-  `process_limit` warning. In the M1 run of the second fix round: 3, 16 and
-  15 of 32 lost to worker drops without warm-up, 32 of 32 three times with
-  it. A one-second pause without a lookup also passed
-  (3 of 3), but nothing guarantees it.
-- **M1 now records and asserts this:** three trials without warm-up are
-  recorded (ok, worker drops, connect errors, warnings per trial); three
-  trials with the warm-up must pass 32 of 32 with no warning.
-- **Mitigation for #40:** after each reload the agent issues one passdb
-  lookup through the new generation's auth (and waits for its answer) before
-  it reports the reload as applied; Dovecot 2.4.5 has no setting that bounds
+- **At 16 too, right after a start or reload (#47's review, reproduced
+  here).** The auth process learns the auth-worker `process_limit` from its
+  first worker (#37, note from #47's delta review). Before that, a burst of
+  lookups opens more worker connections than the limit; the master drops
+  the excess (`process_limit (16) reached`) and the requests queued on them
+  fail as `internal auth failure`: temporary failures, never a refusal or a
+  bounce. After every reload the new auth process starts without workers, so
+  the window opens again. M1's TLS burst (16 logins at once, each after a
+  TLS handshake) does not reach it: its lookups arrive spread out. 32
+  lookups at once on the auth-client socket (`doveadm auth test`, inside the
+  container) right after `doveadm reload` can:
+  - focused local run: 6–7 of 32 lost to worker drops in 2 of 3 trials, and
+    9–14 more failed to connect to `auth-client` while the new auth process
+    was starting;
+  - CI on 5a211bc (per trial ok/drops/connect errors): amd64 24/6/2, 27/4/1,
+    9/0/23; arm64 2/0/30, 1/0/31, 12/0/20, where nearly every lookup arrived
+    before the new auth process listened and none met the worker window.
+- **A warm-up lookup does not close the window.** Locally a warm-up (one
+  lookup answered first, then the same 32) passed 32 of 32 in 5 of 5 and 3
+  of 3 trials, and a one-second pause 3 of 3. #48's second review repeated
+  it in a minimal 2.4.5 container (same image, auth-worker 16): the warm-up
+  sequence lost 8–16 of 32 in 6 of 9 trials, a one-second pause lost 13–16 in
+  3 of 3. The warm-up is also not available to the agent: over the doveadm
+  HTTP API, `authTest` and `authLookup` answer `unknownMethod` in 2.4.5 even
+  without an allowlist. M1 therefore records both, without and with a
+  warm-up (ok, worker drops, connect errors, warnings per trial), and
+  asserts neither.
+- **Open for #40:** how to bound or accept the post-reload window, for
+  example a probe login through the protocol listeners after each reload, or
+  accepting the temporary failures. Dovecot 2.4.5 has no setting that bounds
   the auth process's worker connections (`doveconf -a` lists none besides
-  the service's `process_limit`). The warm-up narrows the window but does
-  not close it: lookups that arrive between the reload and the first
-  answered one can still open too many worker connections and lose logins.
-  Its value is that every later burst finds the limit learned. Logins that
-  fall into the window get a temporary failure and retry.
+  the service's `process_limit`); `service auth-worker { process_min_avail
+  = N }`, which starts workers with each generation, was not measured. The
+  bound "auth-worker `process_limit` at least 16" stands.
 
 ### M2-CPU (two busy loops per container, pinger on 64 sessions, 6 reloads per role)
 
@@ -287,25 +296,52 @@ cannot show this cost. This measurement used only `proxyKick` with user masks
 and did not look for a kick by destination or process; #39/#40 should check
 whether 2.4.5 offers one before accepting the cost on multi-device users.
 
-**M2 now (local run of the third fix round, arm64).** The K = 1 step starts
-its generation with a 16-wide login burst (16 auth-workers, checked) and
-spreads 48 IMAP and 13 POP3 sessions over 8 + 3 login processes (filler
-connections, closed again; maxima taken before and after them); once old,
-every login process of the generation must hold a session and at least 10
-must remain. Then the kick-then-reload step, then the reload without the
-kick as the counter-proof.
+For #40 (N1 of #48's second review): real clients reconnect at once after a
+kick, into the current generation, which the reload then makes old. The
+reviewer measured that order (kick 435, log in again at once, then reload):
+memory still held (window peak 272.6 MB, 67.7 %), but afterwards the old
+generation held all 512 sessions and the new one none, so the *next*
+need-reload kicks almost every user. The cost is "nearly all sessions per
+reload after the first", not "a few long-lived sessions"; #40 should
+account for it (kick, reload, then let clients reconnect, if the reconnect
+timing can be steered).
 
-| Step | Edge memory peak | % of 384 MiB | Edge pids peak | oom / oom_kill | Edge tmpfs | Result |
-|---|---|---|---|---|---|---|
-| K = 1 (g0's generation old, g1 current) | 319.7 MB | 79.4 % | 75 | 0 / 0 | 6.2 of 32 MiB | pass |
-| Kick-then-reload (435 users of generation 0 kicked in 9 `proxyKick` calls, generation 0 drained, reload, all 435 logged in again; g1's generation old) | 299.2 MB | 74.3 % | 72 | 0 / 0 | 10.4 MiB | pass: only g1's and the new generation have processes, g1's sessions and the 435 again work, held LMTP 250 |
-| Reload without the kick (K = 2) | 396.1 MB | 98.4 % | 104 | 0 / 0 | 14.6 MiB | fail (counter-proof) |
+**M2 now.** The K = 1 step starts its generation with a 16-wide login burst
+(16 auth-workers, checked) and spreads 48 IMAP and 13 POP3 sessions over
+8 + 3 login processes (filler connections, closed again; maxima taken before
+and after them); once old, every login process of the generation must hold
+a session and at least 10 must remain. Then the kick-then-reload step
+(kicked count equal to g0's live sessions, every g1 user still in `who`),
+then the next M2 step without the kick as the counter-proof. Not measured
+at Q2's ceiling of 16 login processes per generation.
 
-g1's generation kept 12 login processes, every one with a session (required:
-10; g0 has 10). The store stayed below 76 MB of 512 MiB throughout. After the
-unwind, pids returned to the baselines (11, 7).
+| Step | CI arm64 (run 47681505464) | Local arm64 (OrbStack) | Result |
+|---|---|---|---|
+| K = 1 (g0's generation old, g1 current) | 288.1 MB = 71.5 %, 57 pids, tmpfs 6.2 MiB; `kernel` 14.0 MB, `sock` 40.5 MB | 320.7 MB = 79.7 %, 75 pids | pass |
+| Kick-then-reload (435 users of generation 0 in 9 `proxyKick` calls, generation 0 drained, reload, all 435 logged in again) | 297.6 MB = 73.9 %, 72 pids, tmpfs 10.4 MiB; g1's generation kept 12 pinned login processes | 301.2 MB = 74.8 %, 72 pids | pass |
+| Next M2 step without the kick (K = 2) | 402.6 MB = 99.99 %, 105 pids, 48 of 384 sessions ended | 402.6 MB = 99.99 %, 104 pids | fail (counter-proof) |
 
-**K_old = 1 measured.** In the second fix round's run with the same load,
+amd64 has no valid M2 figure yet: in every CI run so far the fixture's edge
+gate (32 MiB then) died under the K = 1 load (see below); the figures follow
+from CI. OrbStack does not charge kernel and socket memory to the cgroup
+(`kernel` and `sock` read 0 locally), the runners' kernels do; the local
+column therefore omits them.
+
+**The fixture's gates (finding for #44).** In CI the edge gate, at the
+production-like 32 MiB with `GOMEMLIMIT 24MiB`, was gone after the K = 1
+step on amd64 in all three runs and on arm64 in two: the step stalls 64 IMAP
+readers on a 1 MiB `FETCH BODY[]`, and on Docker Engine the socket buffers
+of those transfers are charged to the cgroups (the edge Dovecot's showed
+32–40 MB `sock`); the edge gate relays both legs. The fixture's gates run
+at 256 MiB (`GOMEMLIMIT 192MiB`) now, the script asserts in every M2 step
+and at each phase start that every gate runs and was not OOM-killed, records
+the edge gate's memory peak with its `sock` share, and prints the gates'
+state and logs on failure. #44 should check the production gate's limit
+against 64 slow 1 MiB fetches; the edge gate's peak in CI is the figure for
+that. Locally (no socket memory charged) the edge gate peaked at 13–18 MB
+through M2 and its counter-proofs.
+
+**K_old = 1 measured.** In the second fix round's local run with the same load,
 K = 2 reached the limit (402.6 MB) with 83 of 384 sessions ended, and K = 3
 to 5 OOM-killed 9 to 31 processes; M2 now stops at the counter-proof instead
 of measuring K ≥ 3, so that no later check depends on sessions an OOM kill
@@ -364,9 +400,10 @@ above is authoritative.
   `doveadm-server` process stays busy at least 9 minutes after the client
   has gone. With `client_limit = 1` and `process_limit = 2`, two such
   requests block the API: a `who` with the right key gets no answer either.
-  A `doveadm reload` over the Unix socket starts a new doveadm service and
-  the API answers again; the two stuck processes stay in the old
-  generation. A restart also recovers it.
+  A `doveadm reload` run inside the container (the CLI over the master
+  socket, not the agent's API socket) starts a new doveadm service and the
+  API answers again; the two stuck processes stay in the old generation. A
+  restart also recovers it.
 - **Cause, from focused runs in the fix round** (curl 8.14 and the probe's
   Go client against the same listener): wrong key, HTTP/1.1, no
   `Connection` header: 401; missing key, same: 401; wrong key or missing key
@@ -386,7 +423,12 @@ above is authoritative.
   socket that only the agent can open (file permissions), not on a network
   listener, private or not; and the agent itself must not leave connections
   open on that socket (one request per connection, closed after the
-  answer). M4 asserts both
+  answer). #48's second review confirmed that 2.4.5 serves the HTTP API on
+  `service doveadm { unix_listener … { type = http } }` and that the
+  `Connection: close` hang happens there too; `process_limit 2` still
+  applies, so the agent can lock its own API with two hung or idle
+  connections, and since the agent has no shell in the container, its only
+  recovery then is a Dovecot restart. M4 asserts both
   behaviours: the 401 with the connection kept, and the documented hang
   (no answer within 10 s and one more busy `doveadm-server` process per
   request), the blocked API, and its recovery by a reload over the Unix
@@ -427,21 +469,22 @@ Each mutation made the named check fail; after the restore the check passed.
 |---|---|---|
 | `shutdown_clients = yes` | M1: edge sessions ended (EOF) 30.0 s after the reload; store IMAP got BYE | the measured runs use `no` |
 | Marker unchanged | new-marker check (generation advanced, greeting kept the old T) | new marker after 0.03 s |
-| pids limit at baseline + 1 (12) | M2 reference step (reload API connection reset, no new generation) | passes with 160 |
-| Memory limit 1 MiB below the measured peak | M2 reference step | passes with 256 MiB |
+| pids limit at baseline + 1 (12) | M2 reference step (reload API connection reset, no new generation) | passes with 200 after a restart of the edge Dovecot |
+| Memory limit 1 MiB below the measured peak | M2 reference step | passes with 384 MiB after a restart of the edge Dovecot |
 | Certificate swapped without reload | M3b: new store login `UNAVAILABLE` | passes after the reload to leaf 3 |
 | M3b without waiting for the gate's new list | positive control: leaf 2 still accepted | refused after waiting |
 | Start token from a file the reload rereads | token-survives-reload: S changed | S kept |
 | One session misattributed (edge and store) | M4 classification names the session | passes |
 | `proxyKick` with a probe that wrongly expects survival | kick check (3 sessions ended) | passes |
 | N1: same-size rewrite without raising the mtime | M3d: old password still used (`AUTHENTICATIONFAILED` for the new one) | used after raising the mtime by 1 s |
-| Reload without kicking the older generation (third fix round) | M2 gates: edge peak 98.4 % of 384 MiB with two old generations | kick-then-reload: 74.3 %, one old generation |
-| No warm-up lookup after the reload (second fix round) | auth-client burst of 32 right after a reload: 3–16 lookups lost to worker drops in each of 3 trials (recorded, since this is Dovecot's behaviour) | with one answered lookup first: 32 of 32 in 3 trials |
-| auth-worker `process_limit` 8, below the auth process's 16 connections (fix rounds) | login burst after a reload (32 at once, up to five reloads): logins fail with `Temporary authentication failure` | M1's 16-wide burst passes again with 16, two reloads |
+| Next M2 step without kicking the older generation (third fix round) | M2 gates: edge peak 99.99 % of 384 MiB with two old generations (CI arm64 and local) | kick-then-reload: 73.9 % (CI arm64), 74.8 % (local), one old generation |
 
 The plan's wrong-key and missing-key refusals pass when the request keeps its
 connection; with `Connection: close` the check records the documented hang
-instead (M4).
+instead (M4). Two former counter-proofs are recorded figures now, because
+whether a burst meets the post-reload window depends on the runner: the
+auth-client burst without and with a warm-up, and auth-worker
+`process_limit 8` against M1's login burst (M1).
 
 ## Deviations from the plan
 
@@ -457,9 +500,10 @@ instead (M4).
   failure.
 - **`base_dir` tmpfs.** The plan fixes a read-only root but no size for
   `base_dir`; the measurement used 16 MiB, which fills at K = 4. The
-  maintainer set 32 MiB (2026-12-06), which holds K = 6 and fills at K = 7.
+  maintainer set 32 MiB (2026-12-06); computed from 2.1 MiB plus 4.3 MiB per
+  old generation, it holds K = 6 and fills at K = 7.
 - **M2 criterion K_old ≥ 1 and kick-then-reload** (maintainer, 2026-12-06),
-  instead of K = 1 to 5 with K_old ≥ 3. The reload without the kick (K = 2)
+  instead of K = 1 to 5 with K_old ≥ 3. The next M2 step without the kick (K = 2)
   is the counter-proof and the last load step of M2.
 - **M2-CPU CPU per reload** includes the competitor, which runs in the same
   cgroup; the reload's own CPU time is taken from M1.
