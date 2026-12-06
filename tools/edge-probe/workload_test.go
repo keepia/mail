@@ -5,8 +5,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -16,14 +14,17 @@ import (
 // Argon2id hashes, and the pinned Dovecot with the production dovecot.conf
 // in edge-dovecot's limits (256 MiB, pids 128, group 2526). For 30 s, 40
 // real IMAP connections log in and stay open (an imap-login process each),
-// a distributed login flood of 16 concurrent clients (Dovecot's auth worker
-// limit; each from its own address, half with a wrong password) runs, and
-// LMTP sessions time RCPT, the edge's lookup through the auth workers the
-// flood keeps busy. It requires: every RCPT answered without a temporary
-// lookup failure and within 1 s; the flood's logins verified or refused at
-// the edge, with queue_full there; every IMAP connection still open after
-// the hold; both memory peaks at most 90 % of their limits; no OOM,
-// restart or exit.
+// one probe process floods Dovecot's auth-client socket with 16 concurrent
+// clients (Dovecot's auth worker limit; every login from its own address,
+// half with a wrong password), and LMTP sessions time RCPT, the edge's
+// lookup through the auth workers the flood keeps busy. The load comes from
+// three long-lived processes, so it does not spend the pids it measures. It
+// requires: every RCPT answered 451 4.4.0 (the lookup succeeded, the proxy
+// to the store gate cannot connect before keepia/mail#2) within 1 s; the
+// flood's logins verified or refused at the edge, with queue_full there;
+// every IMAP connection still open after the hold; no fork refused in edge
+// Dovecot and its pids peak at most 90 % of 128; both memory peaks at most
+// 90 % of their limits; no OOM, restart or exit.
 func TestDovecotWorkload(t *testing.T) {
 	e := startEdgeService(t)
 	e.load("1", "-argon2id")
@@ -36,72 +37,82 @@ func TestDovecotWorkload(t *testing.T) {
 		out  string
 		code int
 	}
-	imap, lmtp := make(chan result, 1), make(chan result, 1)
-	go func() {
-		out, code := docker(t, "exec", p.name, "/probe", "-mode", "imap-hold", "-count", "40", "-hold", (hold + 5*time.Second).String(), "-user", "one@example.test", "-password-b64", "c2hvcnQ=")
-		imap <- result{out, code}
-	}()
-	go func() {
-		out, code := docker(t, "exec", p.name, "/probe", "-mode", "lmtp-latency", "-hold", hold.String(), "-user", "one@example.test")
-		lmtp <- result{out, code}
-	}()
-	var ok, failed, tempfail atomic.Int64
-	var other sync.Map
-	var wg sync.WaitGroup
-	start := time.Now()
-	for i := range 16 {
-		wg.Go(func() {
-			pw := "short"
-			if i%2 == 1 {
-				pw = "wrong-password"
-			}
-			for n := 0; time.Since(start) < hold; n++ {
-				out, code := docker(t, "exec", p.name, "doveadm", "auth", "test", "-x", "service=imap", "-x", fmt.Sprintf("rip=10.81.%d.%d", i, n%250+1), "one@example.test", pw)
-				switch {
-				case code == 0 && pw == "short":
-					ok.Add(1)
-				case code == 77 && pw != "short":
-					failed.Add(1)
-				case code == 75:
-					tempfail.Add(1)
-				default:
-					other.Store(fmt.Sprintf("client %d exit %d", i, code), out)
-				}
-			}
-		})
+	run := func(args ...string) chan result {
+		c := make(chan result, 1)
+		go func() {
+			out, code := docker(t, append([]string{"exec", p.name, "/probe"}, args...)...)
+			c <- result{out, code}
+		}()
+		return c
 	}
-	wg.Wait()
+	// One lookup first: Dovecot's auth process learns the auth workers'
+	// process limit from its first worker. Before that, a burst can open
+	// more worker connections than the limit; the master drops the excess
+	// and the requests queued on them are aborted after about 10 s
+	// (edge-service.md, "Workload").
+	if f := fields(p.auth("lookup", "lmtp", "one@example.test", "", 0)); f["port"] != "20002" {
+		t.Fatalf("warm-up lookup: %v", f)
+	}
+	start := time.Now()
+	imap := run("-mode", "imap-hold", "-count", "40", "-hold", (hold + 5*time.Second).String(), "-user", "one@example.test", "-password-b64", "c2hvcnQ=")
+	lmtp := run("-mode", "lmtp-latency", "-hold", hold.String(), "-user", "one@example.test", "-rcpt-reply", "451 4.4.0")
+	flood := run("-mode", "auth-flood", "-count", "16", "-hold", hold.String(), "-user", "one@example.test", "-password-b64", "c2hvcnQ=")
+	fl, l := <-flood, <-lmtp
 	elapsed := time.Since(start)
-	l := <-lmtp
 	im := <-imap
 	delta := counterDelta(before, counters.read())
 	dovecotPeak, dovecotMax := cgroupOf(t, p.name)
 	edgePeak, edgeMax := cgroupOf(t, e.name)
-	logins := ok.Load() + failed.Load()
-	line := fmt.Sprintf("dovecot_workload elapsed=%s logins=%d logins_per_s=%.2f ok=%d failed=%d tempfail=%d edge_queue_full=%d edge_auth_requests=%d dovecot_peak_mib=%.1f dovecot_limit_mib=%d edge_peak_mib=%.1f edge_limit_mib=%d %s %s",
-		elapsed.Round(time.Millisecond), logins, float64(logins)/elapsed.Seconds(), ok.Load(), failed.Load(), tempfail.Load(), delta.QueueFull, delta.AuthRequests,
-		float64(dovecotPeak)/(1<<20), dovecotMax>>20, float64(edgePeak)/(1<<20), edgeMax>>20, strings.TrimSpace(l.out), strings.TrimSpace(im.out))
-	t.Log(line)
-	other.Range(func(k, v any) bool {
-		t.Errorf("flood login %s: %s", k, v)
-		return true
-	})
-	if l.code != 0 || im.code != 0 {
-		t.Fatalf("LMTP exit %d, IMAP hold exit %d: %s", l.code, im.code, line)
-	}
-	m := regexp.MustCompile(`lmtp_latency probes=(\d+) max=(\S+) `).FindStringSubmatch(l.out)
+	logs, _ := docker(t, "logs", p.name)
+	m := regexp.MustCompile(`auth_flood clients=16 hold=\S+ ok=(\d+) failed=(\d+) tempfail=(\d+)`).FindStringSubmatch(fl.out)
 	if m == nil {
+		t.Fatalf("no flood result (exit %d): %s", fl.code, fl.out)
+	}
+	ok, _ := strconv.Atoi(m[1])
+	failed, _ := strconv.Atoi(m[2])
+	logins := ok + failed
+	line := fmt.Sprintf("dovecot_workload elapsed=%s logins=%d logins_per_s=%.2f edge_queue_full=%d edge_auth_requests=%d dovecot_peak_mib=%.1f dovecot_limit_mib=%d edge_peak_mib=%.1f edge_limit_mib=%d %s %s %s",
+		elapsed.Round(time.Millisecond), logins, float64(logins)/elapsed.Seconds(), delta.QueueFull, delta.AuthRequests,
+		float64(dovecotPeak)/(1<<20), dovecotMax>>20, float64(edgePeak)/(1<<20), edgeMax>>20, strings.TrimSpace(fl.out), strings.TrimSpace(l.out), strings.TrimSpace(im.out))
+	t.Log(line)
+	if fl.code != 0 || l.code != 0 || im.code != 0 {
+		t.Fatalf("flood exit %d, LMTP exit %d, IMAP hold exit %d: %s", fl.code, l.code, im.code, line)
+	}
+	// A fork the pids limit refuses makes Dovecot's master throttle that
+	// service for 2 s (a lookup waits for its auth worker that long, an
+	// imap-login that cannot start drops the connection); a worker
+	// connection above the process limit is dropped and the requests queued
+	// on it are aborted. Neither may happen in this workload.
+	for _, bad := range []string{"fork() failed", "throttling", "process_limit", "died unexpectedly"} {
+		if strings.Contains(logs, bad) {
+			t.Errorf("edge Dovecot logged %q: %s", bad, line)
+		}
+	}
+	lm := regexp.MustCompile(`lmtp_latency probes=(\d+) max=(\S+) `).FindStringSubmatch(l.out)
+	if lm == nil {
 		t.Fatalf("no LMTP result: %s", l.out)
 	}
-	maximum, err := time.ParseDuration(m[2])
-	if probes, _ := strconv.Atoi(m[1]); err != nil || probes < 10 || maximum > time.Second {
+	maximum, err := time.ParseDuration(lm[2])
+	if probes, _ := strconv.Atoi(lm[1]); err != nil || probes < 10 || maximum > time.Second {
 		t.Errorf("LMTP RCPT during the workload: %s", line)
 	}
-	if ok.Load() == 0 || failed.Load() == 0 || delta.QueueFull == 0 {
+	if ok == 0 || failed == 0 || delta.QueueFull == 0 {
 		t.Errorf("the flood did not reach the edge's admission: %s", line)
 	}
 	if dovecotMax != 256<<20 || dovecotPeak <= 0 || dovecotPeak > dovecotMax*9/10 || edgeMax != 384<<20 || edgePeak <= 0 || edgePeak > edgeMax*9/10 {
 		t.Errorf("memory: %s", line)
+	}
+	pm := regexp.MustCompile(`pids_sampled_max=(\d+) pids_peak=(\d*) pids_max=(\d+)`).FindStringSubmatch(im.out)
+	if pm == nil {
+		t.Fatalf("no pids result: %s", im.out)
+	}
+	pidsLimit, _ := strconv.Atoi(pm[3])
+	pidsPeak, _ := strconv.Atoi(pm[1])
+	if peak, err := strconv.Atoi(pm[2]); err == nil {
+		pidsPeak = max(pidsPeak, peak)
+	}
+	if pidsLimit != 128 || pidsPeak <= 0 || pidsPeak > pidsLimit*9/10 {
+		t.Errorf("edge Dovecot pids: peak %d of %d (at most 90 %%): %s", pidsPeak, pidsLimit, line)
 	}
 	e.checkNoRestart()
 	if got := must(t, "inspect", "--format", "{{.State.OOMKilled}} {{.RestartCount}} {{.State.Running}}", p.name); got != "false 0 true" {

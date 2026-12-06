@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"runtime/debug"
+	"runtime/metrics"
 	"slices"
 	"strconv"
 	"strings"
@@ -51,11 +52,11 @@ import (
 // idle auth connections at 10 s, an oversized header refused with 431 and
 // a valid lookup padded to 4097 bytes with 400, at most 2 verifications
 // at once and 10 admitted (queue_full > 0), no wrong password accepted,
-// maps, the LMTP
-// lookup, loopback health and status each answered within 1 s throughout,
-// every reload applied, then five concurrent logins of one user all ok, and
-// under an enforced memory limit a peak at most 90 % of it without an OOM
-// event. The bounds are literals here, so changing a constant in the
+// maps, the LMTP lookup, loopback health and status each answered within
+// 1 s throughout, every reload applied, then five concurrent logins of one
+// user all ok, the live heap after the reloads at most one replica above
+// the live heap before them, and under an enforced memory limit a peak at
+// most 90 % of it without an OOM event. The bounds are literals here, so changing a constant in the
 // service fails this test.
 func TestEdgeWorkload(t *testing.T) {
 	floodFor, err := strconv.Atoi(os.Getenv("KEEPIA_EDGE_WORKLOAD"))
@@ -82,6 +83,7 @@ func TestEdgeWorkload(t *testing.T) {
 		names[i] = f.p.Mailboxes[i*len(f.p.Mailboxes)/len(names)].LocalPart + "@example.test"
 	}
 	debug.FreeOSMemory()
+	liveBefore := liveHeap()
 
 	authGauge, mapGauge := newGauge(), newGauge()
 	authPath := servedAuth(t, f.s, authGauge)
@@ -300,16 +302,20 @@ func TestEdgeWorkload(t *testing.T) {
 	}
 	five.Wait()
 	_, st, _ := getStatus(t, statusPath, "GET /status HTTP/1.1\r\nHost: edge\r\n\r\n")
+	fiveClient.CloseIdleConnections()
+	probe.CloseIdleConnections()
+	flood.CloseIdleConnections()
+	liveAfter := liveHeap()
 
 	peak := readMemoryPeak(t)
 	oomAfter := readMemoryEvents(t)
 	logins := floodOut.ok.Load() + floodOut.failed.Load()
-	line := fmt.Sprintf("edge_workload arch=%s free=%s gomemlimit_mib=%d elapsed=%s logins=%d logins_per_s=%.2f cpu_per_login=%s ok=%d failed=%d tempfail=%d queue_full=%d active_max=%d admitted_max=%d auth_conns_max=%d map_conns_max=%d slow_header_max=%s slow_body_max=%s idle_auth_max=%s idle_map_max=%s closes_server_idle=%d map_max=%s lmtp_max=%s health_max=%s status_max=%s probes=%d generation=%v five_ok=%d peak_mib=%.1f limit_mib=%.1f oom_delta=%d",
+	line := fmt.Sprintf("edge_workload arch=%s free=%s gomemlimit_mib=%d elapsed=%s logins=%d logins_per_s=%.2f cpu_per_login=%s ok=%d failed=%d tempfail=%d queue_full=%d active_max=%d admitted_max=%d auth_conns_max=%d map_conns_max=%d slow_header_max=%s slow_body_max=%s idle_auth_max=%s idle_map_max=%s closes_server_idle=%d map_max=%s lmtp_max=%s health_max=%s status_max=%s probes=%d generation=%v five_ok=%d live_before_mib=%.1f live_after_mib=%.1f peak_mib=%.1f limit_mib=%.1f oom_delta=%d",
 		runtime.GOARCH, strategy, debug.SetMemoryLimit(-1)>>20, elapsed.Round(time.Millisecond), logins, float64(logins)/elapsed.Seconds(), (cpu / time.Duration(max(logins, 1))).Round(time.Millisecond),
 		floodOut.ok.Load(), floodOut.failed.Load(), floodOut.tempfail.Load(), counters.QueueFull, activeMax.Load(), admittedMax.Load(), authGauge.max.Load(), mapGauge.max.Load(),
 		authGauge.longest("slow-header"), authGauge.longest("slow-body"), authGauge.longest("idle"), mapGauge.longest(""), counters.ClosesServerIdle,
 		mapMax.Round(time.Microsecond), lmtpMax.Round(time.Microsecond), healthMax.Round(time.Microsecond), statusMax.Round(time.Microsecond), probes, generationOf(st), fiveOK.Load(),
-		float64(peak)/(1<<20), float64(limit)/(1<<20), oomAfter-oomBefore)
+		float64(liveBefore)/(1<<20), float64(liveAfter)/(1<<20), float64(peak)/(1<<20), float64(limit)/(1<<20), oomAfter-oomBefore)
 	t.Log(line)
 
 	check := func(ok bool, what string) {
@@ -331,6 +337,11 @@ func TestEdgeWorkload(t *testing.T) {
 	check(mapMax <= time.Second && lmtpMax <= time.Second && healthMax <= time.Second && statusMax <= time.Second, "map, LMTP, health or status above 1 s")
 	check(st.Ready && generationOf(st) == "8", "the six reloads were not all applied")
 	check(fiveOK.Load() == 5, "five concurrent logins of one user")
+	// After the six reloads the service holds one applied replica, as
+	// before them: a replica kept per reload (about 7.8 MiB live each)
+	// would leave the live heap at least one replica's size higher. The
+	// collector under GOMEMLIMIT hides such a leak from the peak.
+	check(liveAfter <= liveBefore+edgereplica.MaxBytes, "live heap after the reloads above the live heap before them plus one replica")
 	if limit > 0 {
 		check(peak <= limit*9/10 && oomAfter == oomBefore, "memory budget")
 	}
@@ -499,7 +510,7 @@ func servedMaps(t *testing.T, s *service, g *gauge) string {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
-	go func() { done <- s.serveMaps(ctx, limitListener(g.wrap(l), maxMapConnections)) }()
+	go func() { done <- s.serveMaps(ctx, s.mapListener(g.wrap(l))) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := receive(t, done); err != nil {
@@ -509,16 +520,16 @@ func servedMaps(t *testing.T, s *service, g *gauge) string {
 	return path
 }
 
-// servedHealth is Run's health server on a loopback port.
+// servedHealth is Run's health server and listener on a loopback port.
 func servedHealth(t *testing.T, s *service) string {
 	t.Helper()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	server := &http.Server{Handler: http.HandlerFunc(s.healthHTTP), ReadHeaderTimeout: ioTimeout, ReadTimeout: ioTimeout, WriteTimeout: ioTimeout, IdleTimeout: ioTimeout, MaxHeaderBytes: 1024}
+	server := s.healthServer()
 	done := make(chan error, 1)
-	go func() { done <- server.Serve(limitListener(l, 8)) }()
+	go func() { done <- server.Serve(healthListener(l)) }()
 	t.Cleanup(func() {
 		_ = server.Close()
 		if err := receive(t, done); !errors.Is(err, http.ErrServerClosed) {
@@ -641,4 +652,12 @@ func reloadMaximum(f *edgeFixture, g uint64) error {
 	}
 	defer clear(data)
 	return f.l.Load(data)
+}
+
+// liveHeap is the heap the last full collection found live.
+func liveHeap() uint64 {
+	runtime.GC()
+	sample := []metrics.Sample{{Name: "/gc/heap/live:bytes"}}
+	metrics.Read(sample)
+	return sample[0].Value.Uint64()
 }

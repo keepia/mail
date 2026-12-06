@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -31,6 +32,7 @@ import (
 type settings struct {
 	mode, dir, edgeIP, storeIP, phase, dirMode string
 	user, password64, protocol, service        string
+	rcptReply                                  string
 	generation                                 uint64
 	stale, partialRoute, argon2id              bool
 	count                                      int
@@ -39,7 +41,7 @@ type settings struct {
 
 func main() {
 	var s settings
-	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health, status, counters, sasl, cgroup, boundary, imap-hold or lmtp-latency (synthetic fixtures only)")
+	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health, status, counters, sasl, cgroup, boundary, imap-hold, lmtp-latency or auth-flood (synthetic fixtures only)")
 	flag.StringVar(&s.dir, "dir", "/var/lib/keepia-edge", "owned private directory (replica or socket parent)")
 	flag.StringVar(&s.dirMode, "dir-mode", "0750", "init-ipc: socket parent mode, 0750 (auth, maps) or 0700 (status)")
 	flag.StringVar(&s.edgeIP, "edge-gate-ip", "172.30.1.2", "configured private edge-gate IPv4")
@@ -48,8 +50,9 @@ func main() {
 	flag.BoolVar(&s.stale, "stale", false, "init-local: material already past its store deadline")
 	flag.BoolVar(&s.partialRoute, "partial-route", false, "init-local: an alias with an eligible but unroutable target")
 	flag.BoolVar(&s.argon2id, "argon2id", false, "init-local: production-cost Argon2id hashes instead of the cheap fixture hash")
-	flag.IntVar(&s.count, "count", 40, "imap-hold: connections")
-	flag.DurationVar(&s.hold, "hold", 30*time.Second, "imap-hold: how long the connections stay open; lmtp-latency: how long to probe")
+	flag.IntVar(&s.count, "count", 40, "imap-hold: connections; auth-flood: clients")
+	flag.StringVar(&s.rcptReply, "rcpt-reply", "451 4.4.0", "lmtp-latency: the only accepted RCPT reply (code and enhanced code)")
+	flag.DurationVar(&s.hold, "hold", 30*time.Second, "imap-hold: how long the connections stay open; lmtp-latency and auth-flood: how long to run")
 	flag.StringVar(&s.phase, "phase", "ready", "health or status phase (waiting, ready, expired) or SASL verdict (ok, failed, tempfail)")
 	flag.StringVar(&s.user, "user", "one@example.test", "sasl: synthetic login")
 	flag.StringVar(&s.password64, "password-b64", "c2hvcnQ=", "sasl: synthetic password bytes, base64")
@@ -84,6 +87,8 @@ func run(s settings) error {
 		return imapHold(s)
 	case "lmtp-latency":
 		return lmtpLatency(s)
+	case "auth-flood":
+		return authFlood(s)
 	}
 	return errors.New("unknown fixture mode")
 }
@@ -167,6 +172,36 @@ func fixturePayload(ip, storeIP string, hash func(string) (string, error)) (edge
 	return p, nil
 }
 
+// argon2idOnce hashes each distinct fixture password once with today's
+// Argon2id (64 MiB per hash) and returns its 64 MiB to the system before the
+// next one, so the writer stays near one array plus the runtime, bounded in
+// its 128 MiB container (a collection left to GOGC could hold two).
+func argon2idOnce() func(string) (string, error) {
+	done := map[string]string{}
+	return func(pw string) (string, error) {
+		if h, ok := done[pw]; ok {
+			return h, nil
+		}
+		h, err := password.Hash(pw)
+		debug.FreeOSMemory()
+		done[pw] = h
+		return h, err
+	}
+}
+
+// writerPeak is " memory_peak_mib=N" from the writer's own cgroup, if readable.
+func writerPeak() string {
+	raw, err := os.ReadFile("/sys/fs/cgroup/memory.peak")
+	if err != nil {
+		return ""
+	}
+	n, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf(" memory_peak_mib=%.1f", float64(n)/(1<<20))
+}
+
 // fixtureHash is the cheap salted SHA-256 the matrices use.
 func fixtureHash(pw string) (string, error) {
 	sum := sha256.Sum256([]byte(pw + "synthetic-salt"))
@@ -181,7 +216,7 @@ func initLocal(s settings) error {
 	id := edgereplica.Identity{DeploymentID: strings.Repeat("07", 16), EdgeServerID: 2, EdgeGateIP: s.edgeIP}
 	hash := fixtureHash
 	if s.argon2id {
-		hash = password.Hash
+		hash = argon2idOnce()
 	}
 	p, err := fixturePayload(s.edgeIP, s.storeIP, hash)
 	if err != nil {
@@ -227,7 +262,7 @@ func initLocal(s settings) error {
 	if err = d.Write("replica.json", raw, 0o400); err != nil {
 		return err
 	}
-	fmt.Printf("fixture generation=%d bytes=%d sha256=%x stale=%t partial=%t (not agent delivery)\n", s.generation, len(raw), sha256.Sum256(raw), s.stale, s.partialRoute)
+	fmt.Printf("fixture generation=%d bytes=%d sha256=%x stale=%t partial=%t argon2id=%t%s (not agent delivery)\n", s.generation, len(raw), sha256.Sum256(raw), s.stale, s.partialRoute, s.argon2id, writerPeak())
 	return nil
 }
 

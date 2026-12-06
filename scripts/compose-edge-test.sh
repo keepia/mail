@@ -13,8 +13,8 @@
 #     their one socket; no other container mounts any of them, and with
 #     network_mode none and no shared namespace (test 10) a volume is the
 #     only way in); keepia-edge's runtime (uid, groups 2525 and 2526, no
-#     network, read-only, no capability, 384 MiB, 2 CPUs at weight 256,
-#     pids 128, GOMAXPROCS, GOMEMLIMIT); inside keepia-edge, edge Dovecot
+#     network, read-only, no capability, 384 MiB without swap, 2 CPUs at
+#     weight 256, pids 128, GOMAXPROCS, GOMEMLIMIT); inside keepia-edge, edge Dovecot
 #     and edge Postfix (as root, as postfix and as nobody), with each
 #     container's own uid, groups, capabilities and mounts, which sockets
 #     connect, their owners and modes, read-only consumer mounts, and that
@@ -31,7 +31,7 @@ source scripts/edge-bootstrap-test.sh
 
 # edge_prepare builds the probe and adds the test-only Compose file.
 edge_prepare() {
-	trap edge_bootstrap_cleanup EXIT
+	trap 'rc=$?; edge_bootstrap_cleanup; exit "$rc"' EXIT
 	edge_bootstrap_prepare "$PWD" "$project" || return 1
 	jq -n --arg probe "$edge_tmp/edge-probe" '{services: ({} |
 		.["keepia-edge"] = {volumes: [{type: "bind", source: $probe, target: "/edge-probe", read_only: true}]} |
@@ -106,9 +106,9 @@ edge_checks() {
 	want="/run/keepia-edge-auth /run/keepia-edge-maps /run/keepia-edge-status /var/lib/keepia-edge"
 	[ "$got" = "$want" ] && pass "test 22: keepia-edge mounts exactly [$got]" || fail "test 22: keepia-edge mounts [$got], want [$want]"
 	got=$(docker inspect "$c" | jq -c '.[0] | [.Config.User, (.HostConfig.GroupAdd | sort), .HostConfig.NetworkMode, (.NetworkSettings.Networks | keys),
-		.HostConfig.ReadonlyRootfs, .HostConfig.CapDrop, .HostConfig.CapAdd, .HostConfig.SecurityOpt, .HostConfig.Memory,
+		.HostConfig.ReadonlyRootfs, .HostConfig.CapDrop, .HostConfig.CapAdd, .HostConfig.SecurityOpt, .HostConfig.Memory, .HostConfig.MemorySwap,
 		.HostConfig.NanoCpus, .HostConfig.CpuShares, .HostConfig.PidsLimit, ([.Config.Env[] | select(startswith("GOMAXPROCS=") or startswith("GOMEMLIMIT="))] | sort)]')
-	want='["65532:65532",["2525","2526"],"none",["none"],true,["ALL"],null,["no-new-privileges:true"],402653184,2000000000,256,128,["GOMAXPROCS=2","GOMEMLIMIT=256MiB"]]'
+	want='["65532:65532",["2525","2526"],"none",["none"],true,["ALL"],null,["no-new-privileges:true"],402653184,402653184,2000000000,256,128,["GOMAXPROCS=2","GOMEMLIMIT=256MiB"]]'
 	[ "$got" = "$want" ] && pass "test 22: keepia-edge runtime $got" || fail "test 22: keepia-edge runtime $got, want $want"
 	got=$(docker inspect "$(container edge-dovecot)" | jq -c '.[0].HostConfig.GroupAdd')
 	[ "$got" = '["2526"]' ] && pass "test 22: edge-dovecot has the auth group only: $got" || fail "test 22: edge-dovecot GroupAdd $got, want [\"2526\"]"

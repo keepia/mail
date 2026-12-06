@@ -53,7 +53,7 @@ edge_agent() {
 		stdin=(-i)
 		shift
 	fi
-	timeout 60 docker run "${stdin[@]}" --rm --pull never --network none --cap-drop ALL \
+	timeout 60 docker run ${stdin[@]+"${stdin[@]}"} --rm --pull never --network none --cap-drop ALL \
 		--security-opt no-new-privileges:true --user 65532:65532 --read-only \
 		--memory 64m --pids-limit 32 --entrypoint /edge-probe \
 		-v "$edge_tmp/edge-probe:/edge-probe:ro" \
@@ -92,7 +92,7 @@ edge_healthy() {
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
 	: "${1:?the Compose project}"
-	trap edge_bootstrap_cleanup EXIT
+	trap 'rc=$?; edge_bootstrap_cleanup; exit "$rc"' EXIT
 	edge_bootstrap_prepare "$(cd "$(dirname "$0")/.." && pwd)" "$1"
 	docker compose -p "$1" up -d --no-build --pull never
 	edge_status waiting 0

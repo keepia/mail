@@ -64,7 +64,8 @@ for the agent's authenticated replica delivery. All records are synthetic.
   created store-client anchor. `-partial-route` adds an alias with an
   unroutable target; `-stale` backdates the material past its store deadline;
   `-argon2id` stores production-cost Argon2id hashes instead of the cheap
-  salted SHA-256 (it needs about 64 MiB per hash while writing).
+  salted SHA-256 (each distinct password hashed once, each 64 MiB array
+  returned before the next: about 68 MiB peak).
 - `-mode health|status -phase waiting|ready|expired -generation N` waits,
   bounded to 20 s, for that state on the loopback health endpoint or the
   status socket inside the edge container.
@@ -84,9 +85,17 @@ for the agent's authenticated replica delivery. All records are synthetic.
   group 2526 (`scripts/compose-edge-test.sh`, test 22).
 - `-mode imap-hold -count N -hold D -user U -password-b64 P` opens N IMAP
   connections to `127.0.0.1:143` inside the Dovecot container, logs each in,
-  keeps them open for D and requires a `NOOP` answer afterwards.
-- `-mode lmtp-latency -hold D -user U` times `RCPT TO` in one LMTP session
-  after another on `127.0.0.1:24` for D and fails on `451 4.3.0`.
+  keeps them open for D and requires a `NOOP` answer afterwards; it also
+  samples the container's `pids.current` and prints the highest value,
+  `pids.peak` and `pids.max`.
+- `-mode lmtp-latency -hold D -user U [-rcpt-reply "451 4.4.0"]` times
+  `RCPT TO` in one LMTP session after another on `127.0.0.1:24` for D and
+  fails on any other reply than the given code and enhanced code.
+- `-mode auth-flood -count N -hold D -user U -password-b64 P` runs N
+  clients in one process on Dovecot's `auth-client` socket for D, PLAIN
+  logins one after another, each from its own `rip`, the odd clients with
+  a wrong password; it fails on a wrong password accepted or a right one
+  refused.
 
 Passwords are `short` for every mailbox except `unicode@` (`päss🔐`) and
 `maximum@` (1024 times `x`).
@@ -105,8 +114,8 @@ password field is `{PLAIN}<pass>` (doveadm does not print that field).
 `TestDovecotLoginFlood` runs the production `dovecot.conf` instead, with
 edge Dovecot's Compose limits, against a stand-in for the edge that holds
 its admission's 10 verifications. `TestDovecotWorkload` runs it against the
-real service with Argon2id hashes under a login flood, 40 held IMAP
-connections and LMTP probes (keepia/mail#35).
+real service with Argon2id hashes under a login flood from one process,
+40 held IMAP connections and LMTP probes (keepia/mail#35).
 `TestDovecotSoak` is opt-in (`KEEPIA_EDGE_SOAK=<rounds>`); its factor arms
 (`KEEPIA_EDGE_SOAK_ARM`) and the per-operation record
 (`KEEPIA_EDGE_SOAK_OUT`) are step 0's investigation of #4.

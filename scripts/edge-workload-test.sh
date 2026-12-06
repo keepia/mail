@@ -27,7 +27,9 @@ cleanup() {
   docker rm -f "$name" "$name-cpu" >/dev/null 2>&1 || true
   rm -rf "$tmp"
 }
-trap cleanup EXIT
+# The script's own status survives the cleanup (also when set -e or set -u
+# stops it).
+trap 'rc=$?; cleanup; exit "$rc"' EXIT
 chmod 755 "$tmp"
 CGO_ENABLED=0 GOOS=linux go test -c -trimpath -o "$tmp/edge-test" ./internal/edge
 chmod 555 "$tmp/edge-test"
@@ -42,11 +44,11 @@ for variant in $variants; do
   pin=()
   if [ "$variant" = gc-cpu ]; then
     pin=(--cpuset-cpus 0,1)
-    docker run -d --name "$name-cpu" "${budget[@]}" "${pin[@]}" --cpu-shares 1024 -e KEEPIA_EDGE_SPIN=300 \
+    docker run -d --name "$name-cpu" "${budget[@]}" ${pin[@]+"${pin[@]}"} --cpu-shares 1024 -e KEEPIA_EDGE_SPIN=300 \
       "$KEEPIA_EDGE_TEST_IMAGE" -test.run '^TestEdgeCPUCompetitor$' -test.count=1 -test.timeout=330s >/dev/null
   fi
   rc=0
-  docker run --name "$name" "${budget[@]}" "${pin[@]}" --cpu-shares 256 -e GOMEMLIMIT=256MiB \
+  docker run --name "$name" "${budget[@]}" ${pin[@]+"${pin[@]}"} --cpu-shares 256 -e GOMEMLIMIT=256MiB \
     -e "KEEPIA_EDGE_WORKLOAD=$flood" -e "KEEPIA_EDGE_FREE=$free" "$KEEPIA_EDGE_TEST_IMAGE" \
     -test.run '^TestEdgeWorkload$' -test.count=1 -test.timeout=300s -test.v >"$tmp/result.log" 2>&1 || rc=$?
   state=$(docker inspect -f '{{.State.OOMKilled}} {{.RestartCount}}' "$name")
@@ -58,9 +60,9 @@ for variant in $variants; do
   fi
   line=$(grep -o 'edge_workload .*' "$tmp/result.log" || true)
   # The memory gate ran only if the test read the container's cgroup; the
-  # competitor must still have been spinning at the end.
+  # competitor must still have been spinning at the end (gc-cpu only).
   if [ "$rc" = 0 ] && [ "$state" = 'false 0' ] && [ -n "$line" ] && grep -q '^--- PASS: TestEdgeWorkload ' "$tmp/result.log" &&
-    [[ $line =~ \ limit_mib=384\.0\  ]] && [[ $line =~ \ peak_mib=[1-9][0-9]*\.[0-9]\  ]] && [ "$competitor" != false ]; then
+    [[ $line =~ \ limit_mib=384\.0\  ]] && [[ $line =~ \ peak_mib=[1-9][0-9]*\.[0-9]\  ]] && { [ "$variant" != gc-cpu ] || [ "$competitor" = true ]; }; then
     echo "PASS $variant $line"
   else
     echo "FAIL $variant exit=$rc oom/restarts=[$state] competitor=[${competitor:-none}] ${line:-no result line}"

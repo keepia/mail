@@ -353,7 +353,9 @@ foreign recipients get `554` (no relay), also with the null sender.
 --edge-gate-ip <edge-gate>` with uid 65532 and the supplementary groups
 2525 and 2526, a read-only root, `network_mode: none` (no interface but
 loopback; the health endpoint is loopback only), no capability,
-`no-new-privileges`, 384 MiB without swap, 2 CPUs at weight 256 (the
+`no-new-privileges`, 384 MiB without swap (`memswap_limit` equal to
+`mem_limit`; Compose would otherwise allow as much swap again), 2 CPUs at
+weight 256 (the
 other roles keep the default 1024, so under contention they come first),
 pids 128, `GOMAXPROCS=2` and `GOMEMLIMIT=256MiB`.
 
@@ -374,6 +376,17 @@ process of `edge-postfix` without group 2525 gets `EACCES`), but
 Postfix's master runs as root with `DAC_OVERRIDE` and is held back by the
 mounts alone. Edge Dovecot gets only group 2526, kept by every Dovecot
 process, so it shares no group with Postfix.
+
+The boundary is the edge Dovecot container, not its auth process: every
+process in it runs as uid 1000 with group 2526, the internet-facing,
+unchrooted login processes (`imap-login`, `pop3-login`,
+`submission-login`) included, so each can open the auth socket. A
+pre-authentication compromise of a login process can therefore ask
+`/v1/lookup` for any mailbox's route and master credential. This is the
+accepted risk N18 of [architecture](architecture.md) (login processes are
+inside their unit; the same uid already reaches Dovecot's own auth
+sockets); keepia/mail#38 separates the login processes from the auth
+socket.
 
 Edge Dovecot and Postfix depend on `keepia-edge` with `service_started`
 and never wait for its health. Until the agent of keepia/mail#2 writes
@@ -432,9 +445,15 @@ idle auth connections at 10 s; `431` and `400` for the oversized
 requests; at most 2 verifications at once and 10 admitted, with
 `queue_full`; no wrong password accepted; maps, the LMTP lookup, loopback
 health and status each answered within 1 s throughout; generation 8
-applied; then five concurrent logins of one user all `ok`; and a peak at
-most 90 % of 384 MiB without an OOM event. The bounds are literals in
-the test, so changing a constant of the service fails it. Variants:
+applied; then five concurrent logins of one user all `ok`; the live heap
+after a full collection at most one replica (8 MiB) above its value
+before the reloads, since the service then holds one applied replica as
+before and a replica kept per reload would add about 7.8 MiB each (a peak
+gate does not see that: the collector under `GOMEMLIMIT` absorbs it); and
+a peak at most 90 % of 384 MiB without an OOM event. The bounds are
+literals in the test and the listeners are Run's own (`authListener`,
+`mapListener`, `healthServer`), so changing a constant or the wiring of
+the service fails it. Variants:
 `gc` (the service's strategy) and `gc-cpu` (the same with
 `TestEdgeCPUCompetitor` spinning two CPUs at weight 1024 on the same two
 CPUs, standing in for busy edge Dovecot and Postfix) must pass; `os`
@@ -446,11 +465,14 @@ six replicas and the payload kept for them, so it is an upper bound:
 
 | Variant | Runs | Logins/s | CPU per login | Map / LMTP / health / status max | Peak MiB | Result |
 |---|---|---|---|---|---|---|
-| **gc** | 3 | 11.84–13.25 | 150–167 ms | 61–89 / 71–80 / 113–146 / 70–83 ms | 309–320 (81–83 %) | pass |
+| **gc** | 4 | 11.84–13.25 | 150–167 ms | 61–89 / 71–80 / 113–146 / 70–83 ms | 309–329 (81–86 %) | pass |
 | gc-cpu | 2 | 1.63–1.71 | 239–243 ms | 135–140 / 99–125 / 174–192 / 99–104 ms | 296–306 (77–80 %) | pass |
 | os | 2 | 10.30–10.73 | 184–192 ms | 51–75 / 46–52 / 107–110 / 60–74 ms | 259–260 (67–68 %) | reported |
 
-The `gc` strategy stays below 90 % under the reloads, so it is kept; the
+The live heap was 17.6 MiB before and 12.4 MiB after the reloads (a
+replica kept per reload, as a counter-proof: 25.4 and 67.1 MiB). The
+`gc` strategy stays below 90 % under the reloads, so it is kept (the
+margin to the 345.6 MiB gate is 17–37 MiB); the
 fallback would cost about a fifth of the logins. With a competitor at
 four times its weight on both CPUs, `keepia-edge` gets about a fifth of
 them: logins slow to under 2 per second, but every bound and every
@@ -458,27 +480,63 @@ lookup within 1 s holds. Most of the flood's answers are immediate
 `tempfail`s (`queue_full`), as designed.
 
 `TestDovecotWorkload` (in `scripts/edge-test.sh`) runs the pair: the real
-`keepia-edge` (384 MiB, 2 CPUs, pids 128) with a replica of
+`keepia-edge` (384 MiB without swap, 2 CPUs, pids 128) with a replica of
 production-cost Argon2id hashes (`edge-probe -mode init-local
--argon2id`) and the pinned Dovecot with the production `dovecot.conf` in
-`edge-dovecot`'s limits (256 MiB, pids 128, group 2526). For 30 s, 40
-real IMAP connections log in and stay open (an `imap-login` process
-each), 16 concurrent clients (`doveadm auth test`, each from its own
-address, half with a wrong password) flood the logins, and LMTP sessions
-time RCPT, the edge's lookup through the auth workers the flood keeps
-busy. It requires every RCPT answered without a temporary lookup failure
-and within 1 s, `queue_full` at the edge, every IMAP connection still
-open after the hold, both peaks at most 90 % of their limits, and no OOM,
-restart or exit. Native arm64, four passing runs: 14.6–17.4 logins/s at
-the edge (refusals are slowed by Dovecot's 2 s failure delay, so about
-four in five answered logins are `ok`), RCPT median 15–19 ms and maximum
-99–399 ms over 1,164–1,461 sessions (`451 4.4.0`: after a successful
-lookup, the proxy to the store gate fails without keepia/mail#2's TLS
-material), edge Dovecot peak 156–184 MiB of 256 (61–72 %),
-`keepia-edge` peak 277–286 MiB of 384 (72–74 %); the 40 IMAP connections
-answered `NO [UNAVAILABLE]` (verified, proxy unavailable) and stayed
-open. One further local run failed while another project's load test
-shared the host; its cause was not recorded and four reruns passed.
+-argon2id`; the writer hashes each distinct password once and returns
+each 64 MiB array before the next, peak 68–70 MiB in its 128 MiB
+container) and the pinned Dovecot with the production `dovecot.conf` in
+`edge-dovecot`'s limits (256 MiB, pids 128, group 2526). After one LMTP
+lookup, for 30 s, 40 real IMAP connections log in and stay open (an
+`imap-login` process each), one probe process floods Dovecot's
+`auth-client` socket with 16 concurrent clients (every login from its
+own address, half with a wrong password), and LMTP sessions time RCPT,
+the edge's lookup through the auth workers the flood keeps busy. The load
+comes from three long-lived processes, so the test does not spend the
+pids it measures. It requires every RCPT answered `451 4.4.0` (the lookup
+succeeded; the proxy to the store gate cannot connect before
+keepia/mail#2's TLS material) within 1 s, `queue_full` at the edge,
+every IMAP connection still open after the hold, no refused fork and no
+dropped or aborted auth worker in Dovecot's log, edge Dovecot's pids peak
+at most 90 % of 128, both memory peaks at most 90 % of their limits, and
+no OOM, restart or exit.
+
+The 1 s RCPT bound follows from the admission design: at most 10 of
+Dovecot's 16 auth workers can be held at the edge (2 verifying, 8
+queued), the edge answers every further login at once with `queue_full`,
+so at least 6 workers keep cycling and a lookup waits behind fast answers
+only. Two Dovecot mechanisms break that, and the test rules both out
+instead of loosening the bound:
+
+- A fork refused by the pids limit makes Dovecot's master throttle that
+  service for 2 s. An auth worker that cannot start then holds the
+  lookups queued for it about 2 s, and an `imap-login` that cannot start
+  drops its connection. The first version of this test drove the flood
+  with 16 concurrent `docker exec doveadm` calls, whose runtime threads
+  counted against the 128 pids; that caused the 2.1 s RCPT outlier and
+  CI's `imap-login` fork failure.
+- Dovecot's auth process learns the auth workers' process limit from its
+  first worker. A cold burst of more concurrent requests than the limit,
+  before any worker has answered, opens more worker connections than the
+  limit. The master drops the excess (`process_limit (16) reached`), and
+  the requests already queued on them are aborted as temporary failures
+  after 10–12 s ("Worker process died unexpectedly"). Seen in 2 of 6
+  local runs without the warm-up lookup (RCPT 5.1 s and 12.5 s), and in
+  none of 15 with it. In production this happens only on a cold start
+  under a burst (for example after a restart with many clients
+  reconnecting): those logins and lookups fail as temporary and are
+  retried, never refused.
+
+Native arm64, 10 consecutive passing runs: 13.6–17.2 logins/s at the edge
+(refusals are slowed by Dovecot's 2 s failure delay, so about five in six
+answered logins are `ok`), RCPT median 12–16 ms and maximum 104–236 ms
+over 1,192–1,518 sessions, edge Dovecot peak 123–152 MiB of 256 (48–59 %)
+and 88–95 pids of 128 (at most 74 %), `keepia-edge` peak 277–290 MiB of
+384 (72–76 %). The 40 IMAP connections answered `NO [UNAVAILABLE]`
+(verified, proxy unavailable) and stayed open. The memory and pids
+figures are a lower bound for production: the connections are plaintext
+on loopback and never proxied, while production adds TLS and long-lived
+proxied sessions with TLS to the store gate (to measure again with
+keepia/mail#2).
 
 ## Status socket
 
