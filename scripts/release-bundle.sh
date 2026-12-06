@@ -11,10 +11,10 @@
 #     when given, SOURCES.md;
 #   - images.txt: canonical rows "<name> sha256:<index>", all six artifacts.
 # It fails unless all six artifacts have digests, all six own images were
-# rewritten (mail-dovecot in its three consumers, edge-addresses,
-# edge-dovecot and store-dovecot; keepia/mail#38), no image outside
-# ghcr.io/keepia names Dovecot, and no build:, KEEPIA_REGISTRY or
-# KEEPIA_VERSION is left.
+# rewritten, the image: lines of the three Dovecot consumers
+# (edge-addresses, edge-dovecot, store-dovecot; keepia/mail#38) name this
+# release's mail-dovecot and no other service's image: line names Dovecot,
+# and no build:, KEEPIA_REGISTRY or KEEPIA_VERSION is left.
 #
 # Usage: scripts/release-bundle.sh VERSION OUTDIR DIGESTS [SOURCES_MD]
 #   VERSION     X.Y.Z
@@ -144,9 +144,13 @@ if grep -Eq '^[[:space:]]+build:|KEEPIA_REGISTRY|KEEPIA_VERSION|nothing here bui
 	exit 1
 fi
 
-# The three Dovecot consumers run exactly this release's mail-dovecot
-# (keepia/mail#38), and no other service names a Dovecot image (a vendor
-# image would bypass the source build and its checks).
+# The image: lines of the three Dovecot consumers name exactly this
+# release's mail-dovecot (keepia/mail#38), and no other service's image:
+# line names Dovecot (a vendor image would bypass the source build and its
+# checks). The guard reads lines, not YAML: an image given as a folded
+# scalar or through a merge key is not seen here. tools/check-image-pins
+# (rule 4) parses the Compose file and reports those forms; it runs on
+# every pull request and on main, from which a release is built.
 dovecot_image="    image: \${KEEPIA_DOVECOT_IMAGE:-ghcr.io/keepia/mail-dovecot:$version@$digest_mail_dovecot}"
 if ! awk -v want="$dovecot_image" '
 	/^  [a-z][a-z0-9-]*:/ { service = $1; sub(/:$/, "", service) }

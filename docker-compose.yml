@@ -208,8 +208,8 @@ services:
   # Refuses an edge address that means every interface (0.0.0.0, :: and
   # their other spellings; deploy/edge/check-edge-addresses.sh, #61). It
   # runs once on every `up`; there, edge-postfix starts, and publishes port
-  # 25, only after it exited 0. In the mail-dovecot image the edge role has
-  # anyway, with no network. A start that skips the dependency (`restart`,
+  # 25, only after it exited 0. It runs in the mail-dovecot image, which the
+  # edge role has anyway, with no network. A start that skips the dependency (`restart`,
   # `docker start`, `up --no-deps`) does not run it; edge-postfix's own
   # first step does (below).
   edge-addresses:
