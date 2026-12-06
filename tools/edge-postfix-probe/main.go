@@ -6,6 +6,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
+	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
@@ -14,15 +16,21 @@ import (
 	"net/textproto"
 	"os"
 	"strings"
+	"syscall"
 	"time"
 )
 
-const smtpAddress = "127.0.0.1:2526"
+// The fixture's two loopback ports (testdata/master.cf): 2526 inbound
+// without SASL, 2527 submission-style with Dovecot SASL and sender checks.
+const (
+	inbound    = "127.0.0.1:2526"
+	submission = "127.0.0.1:2527"
+)
 
 func main() {
-	mode := flag.String("mode", "", "ready, recipients, partial or unavailable (synthetic only)")
+	mode := flag.String("mode", "", "ready, groups, socket, recipients, senders, partial, unavailable or sasl-unavailable (synthetic only)")
 	flag.Parse()
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Second)
 	defer cancel()
 	if err := probe(ctx, *mode); err != nil {
 		fmt.Fprintln(os.Stderr, "FAIL edge-postfix-probe:", err)
@@ -35,8 +43,18 @@ type smtpPeer struct {
 	reader *textproto.Reader
 }
 
-func connect(ctx context.Context) (*smtpPeer, error) {
-	c, err := (&net.Dialer{Timeout: 2 * time.Second}).DialContext(ctx, "tcp", smtpAddress)
+func connect(ctx context.Context, address string) (*smtpPeer, error) {
+	d := &net.Dialer{Timeout: 2 * time.Second}
+	if address == submission {
+		// Each submission session from its own loopback source: Postfix
+		// passes it to Dovecot as the remote address, and Dovecot's
+		// per-address auth penalty (up to 15 s after refusals) would
+		// otherwise stretch the refusal matrix past the probe's deadline.
+		var b [3]byte
+		_, _ = rand.Read(b[:]) // never fails (crypto/rand)
+		d.LocalAddr = &net.TCPAddr{IP: net.IPv4(127, 1+b[0]%254, b[1], 1+b[2]%254)}
+	}
+	c, err := d.DialContext(ctx, "tcp", address)
 	if err != nil {
 		return nil, errors.New("fixture SMTP unavailable")
 	}
@@ -78,9 +96,38 @@ func (p *smtpPeer) command(label, line string, want int) (string, error) {
 	return p.reply(label, want)
 }
 
+// auth runs AUTH PLAIN with a synthetic fixture credential; the label never
+// carries the password.
+func (p *smtpPeer) auth(user, password string, want int) (string, error) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("\x00" + user + "\x00" + password))
+	return p.command("AUTH "+user, "AUTH PLAIN "+encoded, want)
+}
+
+// submit authenticates on the submission port (want 235, or the refusal
+// code, which ends the session), then runs MAIL FROM and, after a 250, one
+// RCPT TO. No DATA.
+func submit(ctx context.Context, user, password string, authCode int, sender string, mailCode int, recipient string, rcptCode int) (string, error) {
+	p, err := connect(ctx, submission)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = p.conn.Close() }()
+	if user != "" {
+		msg, err := p.auth(user, password, authCode)
+		if err != nil || authCode != 235 {
+			return msg, err
+		}
+	}
+	msg, err := p.command("MAIL "+sender, "MAIL FROM:<"+sender+">", mailCode)
+	if err != nil || mailCode != 250 {
+		return msg, err
+	}
+	return p.command("RCPT "+recipient, "RCPT TO:<"+recipient+">", rcptCode)
+}
+
 // rcpt runs MAIL FROM and one RCPT TO without DATA and returns the RCPT reply text.
 func rcpt(ctx context.Context, sender, recipient string, want int) (string, error) {
-	p, err := connect(ctx)
+	p, err := connect(ctx, inbound)
 	if err != nil {
 		return "", err
 	}
@@ -148,7 +195,7 @@ func probe(ctx context.Context, mode string) error {
 	switch mode {
 	case "ready":
 		for {
-			p, err := connect(ctx)
+			p, err := connect(ctx, inbound)
 			if err == nil {
 				_ = p.conn.Close()
 				fmt.Println("Postfix SMTP ready")
@@ -158,8 +205,49 @@ func probe(ctx context.Context, mode string) error {
 				return errors.New("fixture SMTP startup deadline")
 			}
 		}
+	case "groups":
+		// Run in the Dovecot image, which has no cat: its /etc/group, for
+		// the fixture's copy with the SASL group's name.
+		b, err := os.ReadFile("/etc/group")
+		if err != nil {
+			return err
+		}
+		if len(b) > 16384 {
+			return errors.New("group file too large")
+		}
+		fmt.Print(string(b))
+	case "socket":
+		// Run in the Dovecot fixture: the SASL listener is 1000:2525 0660,
+		// the group Postfix's user has.
+		info, err := os.Stat("/run/keepia-sasl/auth")
+		if err != nil {
+			return err
+		}
+		stat, ok := info.Sys().(*syscall.Stat_t)
+		if !ok || info.Mode()&os.ModeSocket == 0 || info.Mode().Perm() != 0o660 || stat.Uid != 1000 || stat.Gid != 2525 {
+			return errors.New("SASL socket owner, group or mode mismatch")
+		}
+		fmt.Println("SASL socket 1000:2525 0660")
 	case "recipients":
 		return recipients(ctx)
+	case "senders":
+		return senders(ctx)
+	case "sasl-unavailable":
+		// Without the edge service, its replica or past the store deadline
+		// Dovecot answers SASL with code=temp_fail (the test asserts that in
+		// the Dovecot container), but Postfix 3.10's Dovecot SASL client does
+		// not map that code: the client gets 535 5.7.8 without a reason, as
+		// for a wrong password. No mail is accepted or refused by it. Pinned
+		// here so that a change of the mapping is noticed (edge-service.md,
+		// "Dovecot authentication").
+		msg, err := submit(ctx, "one@example.test", "short", 535, "", 0, "", 0)
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(msg, "(reason unavailable)") {
+			return fmt.Errorf("SASL without the edge service: %q", msg)
+		}
+		fmt.Println("SASL without the edge service: Postfix 535 5.7.8 (reason unavailable)")
 	case "partial":
 		// A partial alias and an unroutable mailbox defer as a whole; a
 		// healthy recipient is still accepted.
@@ -181,6 +269,73 @@ func probe(ctx context.Context, mode string) error {
 	default:
 		return errors.New("unknown fixture mode")
 	}
+	return nil
+}
+
+// senders is plan test 3's authenticated part on the submission port:
+// SMTP SASL through Dovecot's auth socket and the Lua passdb, sender
+// ownership (smtpd_sender_login_maps, reject_authenticated_sender_login_mismatch),
+// cross-group 553, the null sender, and the deferral of authenticated
+// external recipients (no outbound delivery before its milestone).
+func senders(ctx context.Context) error {
+	// one@example.test owns itself, its alias-domain form and send@ (send-as
+	// on example.test); not the alias list@, an unlisted name, a mailbox of
+	// the other group, or send@ in the other group's domain.
+	for _, tc := range []recipientCase{
+		{"one@example.test", 250}, {"one@alias.test", 250}, {"send@example.test", 250}, {"", 250},
+		{"list@example.test", 553}, {"unlisted@example.test", 553}, {"other@other.test", 553}, {"send@other.test", 553},
+	} {
+		msg, err := submit(ctx, "one@example.test", "short", 235, tc.address, tc.code, "one@example.test", 250)
+		if err != nil {
+			return err
+		}
+		if tc.code == 553 && !strings.HasPrefix(msg, "5.7.1 ") {
+			return fmt.Errorf("sender %s: %q is not 5.7.1", tc.address, msg)
+		}
+		fmt.Printf("one@example.test as sender <%s>: %d\n", tc.address, tc.code)
+	}
+	// Cross-group: other@other.test may not send as example.test's send@.
+	if _, err := submit(ctx, "other@other.test", "short", 235, "send@example.test", 553, "", 0); err != nil {
+		return err
+	}
+	if _, err := submit(ctx, "other@other.test", "short", 235, "other@other.test", 250, "one@example.test", 250); err != nil {
+		return err
+	}
+	fmt.Println("other@other.test: own sender 250, cross-group sender 553")
+	// SASL refusals: alias, alias domain, catch-all-only name, disabled,
+	// inactive domain, SMTP flag off, unknown and wrong password.
+	for _, user := range []string{"list@example.test", "one@alias.test", "catchall@example.test", "disabled@example.test", "one@inactive.test", "nosmtp@example.test", "missing@example.test"} {
+		msg, err := submit(ctx, user, "short", 535, "", 0, "", 0)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(msg, "5.7.8 ") {
+			return fmt.Errorf("SASL %s: %q is not 5.7.8", user, msg)
+		}
+	}
+	if _, err := submit(ctx, "one@example.test", "wrong", 535, "", 0, "", 0); err != nil {
+		return err
+	}
+	fmt.Println("SASL refusals: 535 5.7.8")
+	// Without authentication the submission port relays nothing, the null
+	// sender included.
+	for _, sender := range []string{"", "one@example.test"} {
+		if _, err := submit(ctx, "", "", 0, sender, 250, "foreign@foreign.test", 554); err != nil {
+			return err
+		}
+	}
+	// Authenticated mail to an external recipient is deferred, never
+	// accepted for a delivery that does not exist yet and never bounced.
+	for _, sender := range []string{"one@example.test", ""} {
+		msg, err := submit(ctx, "one@example.test", "short", 235, sender, 250, "foreign@foreign.test", 450)
+		if err != nil {
+			return err
+		}
+		if !strings.HasPrefix(msg, "4.") {
+			return fmt.Errorf("external recipient from <%s>: %q is not 4.x.x", sender, msg)
+		}
+	}
+	fmt.Println("authenticated external recipients: 450 for canonical and null senders; no DATA sent")
 	return nil
 }
 

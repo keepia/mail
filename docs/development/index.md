@@ -76,8 +76,9 @@ The shared edge replica, lookup and password-verifier contracts, including the
 focused native benchmarks and pinned-Dovecot interoperability harness, are in
 [Edge contracts](edge-contracts.md). They select no production rehash
 write-back protocol. The local edge service, `keepia-mail edge`, with its
-socketmaps, status socket and real-Postfix test, is in
-[Edge service](edge-service.md).
+Dovecot authentication over the Lua passdb, socketmaps, status socket, the
+real-Dovecot and real-Postfix tests and the login throughput measurement,
+is in [Edge service](edge-service.md).
 
 The source publication and operator-addressing foundation is described in
 [Desired-state publication](desired-state-publication.md). Its acceptance is still

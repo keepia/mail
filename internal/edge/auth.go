@@ -1,0 +1,253 @@
+package edge
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log"
+	"mime"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/keepia/mail/internal/edgereplica"
+	"github.com/keepia/mail/internal/password"
+)
+
+// Auth HTTP v1 (edge-service.md, "Dovecot authentication"): the Lua passdb
+// posts to a fixed authority over the private auth socket.
+const (
+	maxAuthBody     = 4096
+	maxAuthResponse = 8192
+	authAuthority   = "keepia-edge.invalid"
+	verdictOK       = "ok"
+	verdictFailed   = "auth_failed"
+	verdictTempfail = "tempfail"
+	masterUser      = "keepia-master"
+)
+
+type authRequest struct {
+	Version  int    `json:"version"`
+	User     string `json:"user"`
+	Protocol string `json:"protocol"`
+	Password string `json:"password_b64"`
+}
+
+type authResponse struct {
+	Version    int            `json:"version"`
+	Verdict    string         `json:"verdict"`
+	User       string         `json:"user"`
+	Generation string         `json:"generation"`
+	Proxy      *proxyResponse `json:"proxy,omitempty"`
+}
+
+type proxyResponse struct {
+	Host   string `json:"host"`
+	HostIP string `json:"hostip"`
+	Port   int    `json:"port"`
+	Master string `json:"master"`
+	Pass   string `json:"pass"`
+}
+
+func (s *service) authServer() *http.Server {
+	return &http.Server{Handler: http.HandlerFunc(s.authHTTP), ReadHeaderTimeout: ioTimeout, IdleTimeout: authIdleTimeout, WriteTimeout: authWriteTimeout, MaxHeaderBytes: authMaxHeader, ErrorLog: log.New(io.Discard, "", 0), ConnState: s.counters.connState}
+}
+
+// authListener bounds admission before Accept and records who closes each
+// connection first.
+func (s *service) authListener(l net.Listener) net.Listener {
+	return closeOrderListener{limitListener(l, maxAuthConnections)}
+}
+
+func (s *service) authHTTP(w http.ResponseWriter, r *http.Request) {
+	s.lifecycle.Lock()
+	if s.closing {
+		s.lifecycle.Unlock()
+		w.Header().Set("Connection", "close")
+		http.Error(w, "edge unavailable", http.StatusServiceUnavailable)
+		return
+	}
+	s.handlers.Add(1)
+	s.lifecycle.Unlock()
+	defer s.handlers.Done()
+	s.counters.add(&s.counters.authRequests)
+	// Refuse before reading a body. Never log a URL, body or decoder error.
+	fail := func(code int) {
+		s.counters.verdict(verdictTempfail)
+		w.Header().Set("Connection", "close")
+		http.Error(w, "edge unavailable", code)
+	}
+	if r.Method != http.MethodPost || r.Host != authAuthority || r.ProtoMajor != 1 || r.URL.User != nil || r.URL.RawQuery != "" || r.URL.ForceQuery || r.URL.Fragment != "" || r.URL.RawPath != "" ||
+		(r.URL.IsAbs() && (r.URL.Scheme != "http" || r.URL.Host != authAuthority)) ||
+		(r.URL.Path != "/v1/auth" && r.URL.Path != "/v1/lookup") || r.Header.Get("Upgrade") != "" || strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade") || len(r.TransferEncoding) != 0 || r.ContentLength < 0 || r.ContentLength > maxAuthBody {
+		fail(http.StatusBadRequest)
+		return
+	}
+	media, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || media != "application/json" || len(params) != 0 {
+		fail(http.StatusBadRequest)
+		return
+	}
+	select {
+	case s.requests <- struct{}{}:
+		defer func() { <-s.requests }()
+	default:
+		fail(http.StatusServiceUnavailable)
+		return
+	}
+	controller := http.NewResponseController(w)
+	if controller.SetReadDeadline(time.Now().Add(ioTimeout)) != nil {
+		fail(http.StatusServiceUnavailable)
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxAuthBody)
+	defer func() { _ = r.Body.Close() }()
+	data, err := io.ReadAll(r.Body)
+	if err != nil {
+		fail(http.StatusBadRequest)
+		return
+	}
+	defer clear(data)
+	req, pw, err := decodeAuthRequest(data, r.URL.Path == "/v1/auth")
+	if err != nil {
+		fail(http.StatusBadRequest)
+		return
+	}
+	defer clear(pw)
+	response := s.authenticate(r.Context(), req, pw)
+	encoded, err := json.Marshal(response)
+	if err != nil || len(encoded) > maxAuthResponse {
+		fail(http.StatusServiceUnavailable)
+		return
+	}
+	defer clear(encoded)
+	s.counters.verdict(response.Verdict)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = w.Write(encoded)
+}
+
+// decodeAuthRequest accepts exactly the closed v1 request: /v1/auth with a
+// password for imap, pop3 or smtp; /v1/lookup without one, for lmtp only.
+func decodeAuthRequest(data []byte, auth bool) (authRequest, []byte, error) {
+	bad := errors.New("invalid local request")
+	fields := []string{"version", "user", "protocol"}
+	if auth {
+		fields = append(fields, "password_b64")
+	}
+	var req authRequest
+	if exactObject(data, fields...) != nil || json.Unmarshal(data, &req) != nil || req.Version != 1 || len(req.User) == 0 || len(req.User) > 254 {
+		return req, nil, bad
+	}
+	if !auth {
+		if req.Protocol != "lmtp" {
+			return req, nil, bad
+		}
+		return req, nil, nil
+	}
+	if req.Protocol != "imap" && req.Protocol != "pop3" && req.Protocol != "smtp" {
+		return req, nil, bad
+	}
+	pw, err := base64.StdEncoding.Strict().DecodeString(req.Password)
+	if err != nil || len(pw) == 0 || len(pw) > password.MaxVerifyBytes || bytes.IndexByte(pw, 0) >= 0 || base64.StdEncoding.EncodeToString(pw) != req.Password {
+		clear(pw)
+		return req, nil, bad
+	}
+	return req, pw, nil
+}
+
+// authenticate answers one request. Only a canonical mailbox authenticates;
+// the LMTP lookup is password-free and LMTP only. A found result for imap,
+// pop3 or lmtp always carries a complete, valid route (R-ROUTE-COMPLETE,
+// R-ROUTE-VALID), SMTP never one (R-PROXY-FIELDS-SCOPE).
+func (s *service) authenticate(ctx context.Context, req authRequest, pw []byte) authResponse {
+	r := edgereplica.Result{Status: edgereplica.Temporary}
+	if l := s.loader.Load(); l != nil {
+		if req.Protocol == "lmtp" {
+			r = l.LookupLMTP(req.User)
+		} else {
+			r = s.verifyLogin(ctx, l, req, pw)
+		}
+	}
+	response := authResponse{Version: 1, Verdict: verdictTempfail, Generation: strconv.FormatUint(r.Generation, 10)}
+	if r.Status == edgereplica.Absent && req.Protocol != "lmtp" {
+		response.Verdict = verdictFailed
+	}
+	if r.Status != edgereplica.Found {
+		return response
+	}
+	if req.Protocol == "smtp" {
+		if r.Route != nil {
+			return response
+		}
+	} else if !validRoute(req.Protocol, s.gateIP, r.Route) {
+		return response
+	}
+	response.Verdict, response.User = verdictOK, r.User
+	if r.Route != nil {
+		response.Proxy = &proxyResponse{r.Route.Host, r.Route.HostIP, r.Route.Port, r.Route.MasterUser, r.Route.MasterPassword}
+	}
+	return response
+}
+
+// verifyLogin runs the password verification under crypto admission. The
+// worker slot is held until the algorithm has returned and its memory is
+// released, even when the caller has gone.
+func (s *service) verifyLogin(ctx context.Context, l *edgereplica.Loader, req authRequest, pw []byte) edgereplica.Result {
+	a, status := l.BeginAuth(req.User, req.Protocol)
+	if status != edgereplica.Found {
+		return edgereplica.Result{Status: status}
+	}
+	release, admitted := s.passwords.acquire(ctx, &s.counters)
+	if !admitted {
+		return edgereplica.Result{Status: edgereplica.Temporary}
+	}
+	defer release()
+	s.passwords.free()
+	good, err := s.verify(a.StoredHash(), pw)
+	if err != nil {
+		return edgereplica.Result{Status: edgereplica.Temporary}
+	}
+	return l.FinishAuth(a, good)
+}
+
+// validRoute is the service's own check of a route before it leaves the
+// process, independent of the replica's validation and of the Lua adapter.
+func validRoute(protocol, gateIP string, r *edgereplica.Route) bool {
+	offset, ok := map[string]int{"imap": 0, "pop3": 1, "lmtp": 2}[protocol]
+	if !ok || r == nil || !routeHost(r.Host) || r.HostIP != gateIP || r.Port%4 != offset || r.Port < 20000+offset || r.Port > 29996+offset || r.MasterUser != masterUser {
+		return false
+	}
+	credential, err := base64.RawURLEncoding.Strict().DecodeString(r.MasterPassword)
+	return err == nil && len(credential) == 32 && len(r.MasterPassword) == 43
+}
+
+// routeHost accepts a lowercase DNS name with at least one non-digit, the
+// store gate SAN form.
+func routeHost(s string) bool {
+	if len(s) == 0 || len(s) > 253 {
+		return false
+	}
+	letter := false
+	for _, label := range strings.Split(s, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, c := range label {
+			switch {
+			case c >= 'a' && c <= 'z', c == '-':
+				letter = true
+			case c >= '0' && c <= '9':
+			default:
+				return false
+			}
+		}
+	}
+	return letter
+}

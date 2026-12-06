@@ -1,7 +1,7 @@
-// Package edge serves the private, bounded Postfix socketmaps, the loopback
-// health endpoint and the agent's status socket of `keepia-mail edge`. It has
-// no database client, no network listener beyond loopback health, and writes
-// no credentials. Dovecot authentication is a later part (keepia/mail#34).
+// Package edge serves the private, bounded Dovecot authentication socket,
+// the Postfix socketmaps, the loopback health endpoint and the agent's status
+// socket of `keepia-mail edge`. It has no database client, no network
+// listener beyond loopback health, and writes no credentials.
 package edge
 
 import (
@@ -22,12 +22,16 @@ import (
 	"unicode/utf8"
 
 	"github.com/keepia/mail/internal/edgereplica"
+	"github.com/keepia/mail/internal/password"
 )
 
 const (
 	ioTimeout = 2 * time.Second
 	// mapGroup is Postfix's supplementary group for the map socket.
 	mapGroup = 2525
+	// authGroup is the dedicated auth-socket group, shared only by the edge
+	// Dovecot and keepia-edge (not 1000, which owns Dovecot's key files).
+	authGroup = 2526
 )
 
 // Config contains only local role paths and addresses, never a database URL.
@@ -35,6 +39,7 @@ type Config struct {
 	ReplicaDir   string
 	IdentityFile string
 	EdgeGateIP   string
+	AuthSocket   string
 	MapSocket    string
 	StatusSocket string
 	HealthListen string
@@ -56,6 +61,7 @@ type socketPolicy struct {
 }
 
 var (
+	authPolicy   = socketPolicy{gid: authGroup, dirMode: 0o750, sockMode: 0o660}
 	mapPolicy    = socketPolicy{gid: mapGroup, dirMode: 0o750, sockMode: 0o660}
 	statusPolicy = socketPolicy{gid: -1, dirMode: 0o700, sockMode: 0o600}
 )
@@ -66,7 +72,7 @@ func (c Config) validate() error {
 	if err != nil || !ip.Is4() || ip.IsUnspecified() || ip.IsLoopback() || ip.IsMulticast() || ip.String() != c.EdgeGateIP {
 		return bad
 	}
-	paths := []string{c.ReplicaDir, filepath.Dir(c.MapSocket), filepath.Dir(c.StatusSocket)}
+	paths := []string{c.ReplicaDir, filepath.Dir(c.AuthSocket), filepath.Dir(c.MapSocket), filepath.Dir(c.StatusSocket)}
 	for i, p := range paths {
 		if !filepath.IsAbs(p) || filepath.Clean(p) != p || p == "/" {
 			return bad
@@ -77,10 +83,10 @@ func (c Config) validate() error {
 			}
 		}
 	}
-	if c.IdentityFile != filepath.Join(c.ReplicaDir, "identity.json") || filepath.Base(c.MapSocket) != "maps.sock" || filepath.Base(c.StatusSocket) != "status.sock" {
+	if c.IdentityFile != filepath.Join(c.ReplicaDir, "identity.json") || filepath.Base(c.AuthSocket) != "auth.sock" || filepath.Base(c.MapSocket) != "maps.sock" || filepath.Base(c.StatusSocket) != "status.sock" {
 		return bad
 	}
-	for _, path := range []string{c.MapSocket, c.StatusSocket} {
+	for _, path := range []string{c.AuthSocket, c.MapSocket, c.StatusSocket} {
 		if filepath.Clean(path) != path {
 			return bad
 		}
@@ -107,19 +113,29 @@ type service struct {
 	stopped  atomic.Bool
 	clock    edgereplica.Clock
 	counters counters
+	gateIP   string
+	// lifecycle guards closing; handlers counts auth handlers that may still
+	// own crypto admission, so shutdown waits for their memory release.
+	lifecycle sync.Mutex
+	closing   bool
+	handlers  sync.WaitGroup
+	passwords *passwordAdmission
+	requests  chan struct{}
+	verify    func(string, []byte) (bool, error)
 }
 
-func newService(clock edgereplica.Clock) *service {
+func newService(clock edgereplica.Clock, gateIP string) *service {
 	if clock == nil {
 		clock = edgereplica.SystemClock{}
 	}
-	return &service{clock: clock}
+	return &service{clock: clock, gateIP: gateIP, passwords: defaultPasswordAdmission(), requests: make(chan struct{}, maxAuthRequests), verify: password.Verify}
 }
 
 // Run starts private IPC while identity/publication is absent. Health, every
 // map and the status socket fail safely until a trusted identity and a signed
 // complete replica load.
 func Run(ctx context.Context, cfg Config, opt Options) error {
+	ensureMemoryLimit()
 	return run(ctx, cfg, opt, privateListener)
 }
 
@@ -129,7 +145,12 @@ func run(ctx context.Context, cfg Config, opt Options, bind func(string, socketP
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	s := newService(opt.Clock)
+	s := newService(opt.Clock, cfg.EdgeGateIP)
+	auth, err := bind(cfg.AuthSocket, authPolicy)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = auth.Close() }()
 	maps, err := bind(cfg.MapSocket, mapPolicy)
 	if err != nil {
 		return err
@@ -147,7 +168,9 @@ func run(ctx context.Context, cfg Config, opt Options, bind func(string, socketP
 	defer func() { _ = health.Close() }()
 	healthServer := &http.Server{Handler: http.HandlerFunc(s.healthHTTP), ReadHeaderTimeout: ioTimeout, ReadTimeout: ioTimeout, WriteTimeout: ioTimeout, IdleTimeout: ioTimeout, MaxHeaderBytes: 1024, ErrorLog: log.New(io.Discard, "", 0)}
 	statusServer := s.statusServer()
-	results := make(chan error, 4)
+	authServer := s.authServer()
+	results := make(chan error, 5)
+	go func() { results <- authServer.Serve(s.authListener(auth)) }()
 	go func() { results <- s.serveMaps(ctx, limitListener(maps, maxMapConnections)) }()
 	go func() { results <- healthServer.Serve(limitListener(health, 8)) }()
 	go func() { results <- statusServer.Serve(newStatusListener(status)) }()
@@ -156,7 +179,7 @@ func run(ctx context.Context, cfg Config, opt Options, bind func(string, socketP
 		opt.Ready(health.Addr())
 	}
 	var failure error
-	remaining := 4
+	remaining := 5
 	select {
 	case <-ctx.Done():
 	case failure = <-results:
@@ -164,12 +187,19 @@ func run(ctx context.Context, cfg Config, opt Options, bind func(string, socketP
 	}
 	s.stopped.Store(true)
 	cancel()
+	s.lifecycle.Lock()
+	s.closing = true
+	s.lifecycle.Unlock()
+	_ = authServer.Close()
 	_ = healthServer.Close()
 	_ = maps.Close()
 	if l := s.loader.Load(); l != nil {
 		l.Close()
 	}
 	_ = statusServer.Close()
+	// HTTP Close does not wait for noncancelable verifications: admission
+	// stays owned until their handlers finish, memory release included.
+	s.handlers.Wait()
 	for range remaining {
 		<-results
 	}

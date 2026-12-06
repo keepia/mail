@@ -296,8 +296,11 @@ services:
     configs:
       - source: edge-dovecot
         target: /etc/dovecot/dovecot.conf
-      - source: edge-dovecot-tempfail
-        target: /etc/dovecot/keepia-tempfail.lua
+      # The Lua passdb (keepia/mail#34). Until keepia-edge and its auth
+      # socket join the template (keepia/mail#35) every lookup finds no
+      # socket and is a temporary failure.
+      - source: edge-dovecot-lua
+        target: /etc/dovecot/keepia.lua
       - source: edge-dovecot-listen
         target: /etc/dovecot/keepia-listen.conf
     volumes:
@@ -778,8 +781,8 @@ configs:
     file: ./deploy/edge/check-edge-addresses.sh
   edge-dovecot:
     file: ./deploy/edge/dovecot/dovecot.conf
-  edge-dovecot-tempfail:
-    file: ./deploy/edge/dovecot/keepia-tempfail.lua
+  edge-dovecot-lua:
+    file: ./deploy/edge/dovecot/keepia.lua
   edge-dovecot-listen:
     content: |
       listen = ${KEEPIA_SUBNET4:-172.29}.2.11

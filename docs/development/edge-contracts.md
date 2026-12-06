@@ -170,8 +170,10 @@ small copied candidate; `FinishAuth` rejects a candidate from a replaced
 generation and rechecks store readiness after crypto. Resource tests use a
 100000-record/20000-mailbox fixture near the 8 MiB cap and actual retirement
 of its old index while copied request state remains live. These are library
-heap proofs; full edge 384 MiB cgroup peaks including crypto, sockets,
-blocked clients and rehash remain part 2/3 acceptance.
+heap proofs; the service's login throughput with crypto in the 384 MiB
+budget is measured in [Edge service](edge-service.md), "Throughput tuning"
+(keepia/mail#34); the full workload with sockets, blocked clients and
+reloads is part 3 (keepia/mail#35).
 
 ## Logical material linkage and local freshness
 
@@ -269,7 +271,9 @@ port=P/P+1, master user/password from this generation. Adapters add the
 fixed required TLS/proxy flags and must not disable certificate checking.
 `LookupLMTP` accepts only a canonical mailbox, including now-disabled
 mailboxes/domains for in-flight delivery, at P+2; unknown/alias/unavailable
-is temporary. P+3 is never used. No listener or Lua adapter is added here.
+is temporary. P+3 is never used. The auth socket and the Lua adapter that
+carry these results are in [Edge service](edge-service.md), "Dovecot
+authentication".
 
 ## Password verification and next-stage admission
 
@@ -326,11 +330,13 @@ credential-bearing rehash operation is selected by this library.
 The local-service caller must serialize expensive work, retain its token
 until a noncancellable algorithm returns and its memory is released, and
 run verify→new-hash allocations sequentially with `debug.FreeOSMemory`
-between them. The approved initial edge plan is one worker, eight queued
-auth requests, five-second admission bound and independent map/LMTP/health
-admission. A wrong-password flood can occupy that worker; there is no
-0.2 fairness/ban guarantee. No admission queue or HTTP/socket listener is
-implemented by this part.
+between them. The edge service only verifies: two workers, eight queued
+auth requests, a five-second admission bound, the released arrays bounded
+by a 256 MiB Go memory limit instead of `debug.FreeOSMemory`, and
+independent map/LMTP/health admission ([Edge service](edge-service.md),
+"Admission and resource limits" and "Throughput tuning", with the measured
+choice). A wrong-password flood can occupy those workers;
+there is no 0.2 fairness/ban guarantee.
 
 ## Reproducible verification
 

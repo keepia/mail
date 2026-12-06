@@ -6,10 +6,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -265,6 +267,7 @@ func TestIdentityFileRejectsUnsafeSources(t *testing.T) {
 }
 
 type countingListener struct {
+	limit  int64
 	calls  atomic.Int64
 	closed chan struct{}
 	once   sync.Once
@@ -273,7 +276,7 @@ type countingListener struct {
 
 func (l *countingListener) Accept() (net.Conn, error) {
 	n := l.calls.Add(1)
-	if n <= maxMapConnections {
+	if n <= l.limit {
 		a, b := net.Pipe()
 		l.peers = append(l.peers, b)
 		return a, nil
@@ -283,14 +286,31 @@ func (l *countingListener) Accept() (net.Conn, error) {
 }
 func (l *countingListener) Close() error   { l.once.Do(func() { close(l.closed) }); return nil }
 func (l *countingListener) Addr() net.Addr { return &net.UnixAddr{Name: "test", Net: "unix"} }
+
+// The map and auth listeners hold a slot before Accept: with the base
+// listener ready to hand out one more connection than the cap, the
+// listener the service serves must still stop at the cap.
 func TestConnectionAdmissionBeforeAccept(t *testing.T) {
-	base := &countingListener{closed: make(chan struct{})}
-	l := limitListener(base, maxMapConnections)
-	if cap(l.slots) != 128 {
-		t.Fatal("pre-parser map connection capacity is not 128")
-	}
+	t.Run("maps", func(t *testing.T) {
+		testAdmissionBeforeAccept(t, 128, func(l net.Listener) (net.Listener, *boundListener) {
+			b := limitListener(l, maxMapConnections)
+			return b, b
+		})
+	})
+	t.Run("auth", func(t *testing.T) {
+		s := newService(nil, "172.30.1.2")
+		testAdmissionBeforeAccept(t, 64, func(l net.Listener) (net.Listener, *boundListener) {
+			c := s.authListener(l).(closeOrderListener)
+			return c, c.Listener.(*boundListener)
+		})
+	})
+}
+
+func testAdmissionBeforeAccept(t *testing.T, limit int, serve func(net.Listener) (net.Listener, *boundListener)) {
+	base := &countingListener{limit: int64(limit) + 1, closed: make(chan struct{})}
+	l, bound := serve(base)
 	var conns []net.Conn
-	for range maxMapConnections {
+	for range limit {
 		c, err := l.Accept()
 		if err != nil {
 			t.Fatal(err)
@@ -303,7 +323,7 @@ func TestConnectionAdmissionBeforeAccept(t *testing.T) {
 	if err := receive(t, done); !errors.Is(err, net.ErrClosed) {
 		t.Fatal("bounded listener did not cancel")
 	}
-	if base.calls.Load() != maxMapConnections {
+	if base.calls.Load() != int64(limit) {
 		t.Fatal("accepted beyond pre-parser connection cap")
 	}
 	for _, c := range conns {
@@ -313,7 +333,7 @@ func TestConnectionAdmissionBeforeAccept(t *testing.T) {
 	for _, c := range base.peers {
 		_ = c.Close()
 	}
-	if len(l.slots) != 0 {
+	if len(bound.slots) != 0 {
 		t.Fatal("connection token leaked or double released")
 	}
 }
@@ -371,9 +391,83 @@ func TestMapAndStatusSocketModes(t *testing.T) {
 	}
 }
 
+// The auth socket of plan test 4: 0660 with the dedicated auth group 2526 in
+// an owner+group 0750 parent of that group; any other parent is refused.
+func TestAuthSocketMode(t *testing.T) {
+	if authPolicy != (socketPolicy{gid: 2526, dirMode: 0o750, sockMode: 0o660}) {
+		t.Fatalf("production auth socket policy changed: %+v", authPolicy)
+	}
+	policy := authPolicy
+	policy.gid = os.Getegid()
+	dir := shortDir(t)
+	if err := os.Chmod(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "auth.sock")
+	l, err := privateListener(path, policy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	var st unix.Stat_t
+	if unix.Lstat(path, &st) != nil || st.Mode&unix.S_IFMT != unix.S_IFSOCK || st.Mode&0o7777 != 0o660 || st.Gid != uint32(os.Getegid()) || st.Uid != uint32(os.Geteuid()) {
+		t.Fatalf("auth socket mode %o gid %d", st.Mode&0o7777, st.Gid)
+	}
+	otherGroup := policy
+	otherGroup.gid++
+	for _, c := range []struct {
+		what    string
+		dirMode os.FileMode
+		policy  socketPolicy
+	}{{"0770", 0o770, policy}, {"0755", 0o755, policy}, {"0700", 0o700, policy}, {"another group", 0o750, otherGroup}} {
+		d := shortDir(t)
+		if err := os.Chmod(d, c.dirMode); err != nil {
+			t.Fatal(err)
+		}
+		if l, err := privateListener(filepath.Join(d, "auth.sock"), c.policy); err == nil {
+			_ = l.Close()
+			t.Fatalf("auth parent %s accepted", c.what)
+		}
+	}
+}
+
+// Header, idle and write bounds of the auth socket; incomplete requests are
+// answered or closed by the server, never left waiting.
+func TestHTTPParserAndDeadlineBounds(t *testing.T) {
+	f := newFixture(t)
+	_, path := authClient(t, f.s)
+	if code := rawHTTP(t, path, "POST /v1/auth HTTP/1.1\r\nHost: "+authAuthority+"\r\nX-Long: "+strings.Repeat("a", 16384)+"\r\n\r\n"); code != 431 {
+		t.Fatal("oversize header not refused before the handler")
+	}
+	for _, prefix := range []string{"", "POST /v1/auth HTTP/1.1\r\nHost: ", "POST /v1/auth HTTP/1.1\r\nHost: " + authAuthority + "\r\nContent-Type: application/json\r\nContent-Length: 20\r\n\r\n{"} {
+		c, err := net.DialTimeout("unix", path, testwait.Limit(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = c.SetDeadline(time.Now().Add(testwait.Limit(t))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = io.WriteString(c, prefix); err != nil {
+			t.Fatal(err)
+		}
+		b, err := io.ReadAll(io.LimitReader(c, 1024))
+		_ = c.Close()
+		if err != nil {
+			t.Fatalf("server did not bound an incomplete client: %v", err)
+		}
+		if strings.Contains(string(b), `"verdict":"ok"`) {
+			t.Fatal("incomplete request succeeded")
+		}
+	}
+	server := f.s.authServer()
+	if server.ReadHeaderTimeout != 2*time.Second || server.IdleTimeout != 10*time.Second || server.WriteTimeout != 15*time.Second || server.MaxHeaderBytes != 8192 || maxAuthBody != 4096 || maxAuthResponse != 8192 {
+		t.Fatal("auth HTTP deadline, header or body bounds changed")
+	}
+}
+
 func TestIdentityWaitingAndFreshnessHealth(t *testing.T) {
 	f := newFixture(t)
-	s := newService(f.clock)
+	s := newService(f.clock, f.id.EdgeGateIP)
 	dir := shortDir(t)
 	cfg := Config{ReplicaDir: dir, IdentityFile: filepath.Join(dir, "identity.json"), EdgeGateIP: f.id.EdgeGateIP}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -433,8 +527,8 @@ func TestIdentityWaitingAndFreshnessHealth(t *testing.T) {
 // and the status socket says waiting.
 func TestRunWaitingWithoutDatabaseAndConfiguration(t *testing.T) {
 	dir := shortDir(t)
-	cfg := Config{ReplicaDir: filepath.Join(dir, "replica"), IdentityFile: filepath.Join(dir, "replica", "identity.json"), EdgeGateIP: "172.30.1.2", MapSocket: filepath.Join(dir, "maps", "maps.sock"), StatusSocket: filepath.Join(dir, "status", "status.sock"), HealthListen: "127.0.0.1:0"}
-	for p, mode := range map[string]os.FileMode{cfg.ReplicaDir: 0o700, filepath.Dir(cfg.MapSocket): 0o750, filepath.Dir(cfg.StatusSocket): 0o700} {
+	cfg := Config{ReplicaDir: filepath.Join(dir, "replica"), IdentityFile: filepath.Join(dir, "replica", "identity.json"), EdgeGateIP: "172.30.1.2", AuthSocket: filepath.Join(dir, "auth", "auth.sock"), MapSocket: filepath.Join(dir, "maps", "maps.sock"), StatusSocket: filepath.Join(dir, "status", "status.sock"), HealthListen: "127.0.0.1:0"}
+	for p, mode := range map[string]os.FileMode{cfg.ReplicaDir: 0o700, filepath.Dir(cfg.AuthSocket): 0o750, filepath.Dir(cfg.MapSocket): 0o750, filepath.Dir(cfg.StatusSocket): 0o700} {
 		if err := os.Mkdir(p, mode); err != nil {
 			t.Fatal(err)
 		}
@@ -446,8 +540,8 @@ func TestRunWaitingWithoutDatabaseAndConfiguration(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	ready := make(chan net.Addr, 1)
 	done := make(chan error, 1)
-	// Only the numeric map group is adapted to the test process. Production Run
-	// passes privateListener directly with the fixed group 2525.
+	// Only the numeric auth and map groups are adapted to the test process.
+	// Production Run passes privateListener directly with 2526 and 2525.
 	go func() {
 		done <- run(ctx, cfg, Options{Ready: func(a net.Addr) { ready <- a }}, func(path string, p socketPolicy) (net.Listener, error) {
 			if p.gid >= 0 {
@@ -479,11 +573,27 @@ func TestRunWaitingWithoutDatabaseAndConfiguration(t *testing.T) {
 			t.Fatalf("missing replica map %q was not temporary: %q", q, got)
 		}
 	}
+	auth := &http.Client{Timeout: testwait.Limit(t), Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		return (&net.Dialer{}).DialContext(ctx, "unix", cfg.AuthSocket)
+	}}}
+	defer auth.CloseIdleConnections()
+	for _, protocol := range []string{"imap", "lmtp"} {
+		path := "/v1/auth"
+		if protocol == "lmtp" {
+			path = "/v1/lookup"
+		}
+		if code, r, b := queryAuth(t, auth, path, requestBody("one@example.test", protocol, "päss")); code != 200 || r.Verdict != verdictTempfail || r.Proxy != nil {
+			t.Fatalf("missing replica %s was not temporary: %d %s", protocol, code, b)
+		}
+	}
 	code, st, _ := getStatus(t, cfg.StatusSocket, "GET /status HTTP/1.1\r\nHost: x\r\n\r\n")
 	if code != 200 || st.Ready || st.RefusalCode != refusalWaiting || st.AppliedGeneration != nil || st.ReplicaSHA256 != "" || st.StoreDeadline != "" {
 		t.Fatalf("missing replica status: %d %+v", code, st)
 	}
-	for path, mode := range map[string]uint32{cfg.MapSocket: 0o660, cfg.StatusSocket: 0o600} {
+	if st.Counters != (Counters{AuthRequests: 2, AuthTempfail: 2}) {
+		t.Fatalf("status counters do not count the auth socket: %+v", st.Counters)
+	}
+	for path, mode := range map[string]uint32{cfg.AuthSocket: 0o660, cfg.MapSocket: 0o660, cfg.StatusSocket: 0o600} {
 		var fs unix.Stat_t
 		if unix.Lstat(path, &fs) != nil || fs.Mode&0o7777 != mode {
 			t.Fatalf("%s mode %o want %o", path, fs.Mode&0o7777, mode)
@@ -493,6 +603,8 @@ func TestRunWaitingWithoutDatabaseAndConfiguration(t *testing.T) {
 		func(c *Config) { c.HealthListen = "0.0.0.0:8083" }, func(c *Config) { c.EdgeGateIP = "host.invalid" }, func(c *Config) { c.IdentityFile = "/other/identity.json" },
 		func(c *Config) { c.StatusSocket = filepath.Join(filepath.Dir(c.MapSocket), "status.sock") }, func(c *Config) { c.MapSocket += "/../maps.sock" },
 		func(c *Config) { c.StatusSocket = filepath.Join(c.ReplicaDir, "status.sock") }, func(c *Config) { c.MapSocket = filepath.Join(filepath.Dir(c.MapSocket), "other.sock") },
+		func(c *Config) { c.AuthSocket = filepath.Join(filepath.Dir(c.MapSocket), "auth.sock") }, func(c *Config) { c.AuthSocket = filepath.Join(filepath.Dir(c.AuthSocket), "other.sock") },
+		func(c *Config) { c.AuthSocket += "/../auth.sock" }, func(c *Config) { c.AuthSocket = "auth/auth.sock" }, func(c *Config) { c.AuthSocket = filepath.Join(c.ReplicaDir, "auth.sock") },
 	} {
 		bad := cfg
 		mutate(&bad)

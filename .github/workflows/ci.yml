@@ -306,6 +306,9 @@ jobs:
       matrix:
         arch: [amd64, arm64]
     runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    # About 21 minutes with the edge tests of keepia/mail#34 (CI run
+    # 47558544915: 20.5 on amd64, 21.2 on arm64; 9 before them), plus about
+    # 26-33 minutes for the Dovecot reload measurement of #37 (local arm64).
     timeout-minutes: 75
     # The template's variables for the run (.env.example). Placeholders:
     # the edge addresses are RFC 5737 and RFC 3849 documentation
@@ -363,12 +366,33 @@ jobs:
       - id: dovecot
         run: BAKE_METADATA=$(cat "$RUNNER_TEMP/images/image-dovecot-${{ matrix.arch }}/metadata.json") GOENV=off GOFLAGS=-mod=readonly GOWORK=off go run ./tools/check-image-pins -verify-built
       # Real Postfix against the edge service built from this checkout
-      # (keepia/mail#33): postmap and unauthenticated RCPT and relay checks.
-      - name: Native Postfix recipient and relay checks (edge service)
+      # (keepia/mail#33): postmap and unauthenticated RCPT and relay checks;
+      # with the pinned Dovecot as SASL server over the edge auth socket
+      # (keepia/mail#34): SMTP SASL, sender ownership, cross-group 553, null
+      # sender and authenticated external deferral.
+      - name: Native Postfix recipient, relay, SASL and sender checks (edge service)
         env:
           KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
           KEEPIA_POSTFIX_TEST_IMAGE: ${{ steps.postfix.outputs.image }}
         run: sh scripts/edge-postfix-test.sh
+      # The pinned Dovecot with the shipped Lua passdb against the edge
+      # service built from this checkout (keepia/mail#34): the adapter and
+      # service matrices, the configuration and include hardening, the idle
+      # close order regression test (#4 step 0) and the short soak, 5 rounds
+      # with a distinct rip per operation.
+      - name: Native Dovecot authentication, idle close order and soak (edge service)
+        env:
+          KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
+          KEEPIA_EDGE_SOAK: "5"
+        run: sh scripts/edge-test.sh
+      # Login throughput in keepia-edge's budget (384 MiB, 2 CPUs, pids
+      # 128), one fresh container per variant (workers, memory release,
+      # GOMEMLIMIT): the production variant must pass, the others are the
+      # figures for edge-service.md, "Throughput tuning".
+      - name: Native edge login throughput (384 MiB, 2 CPUs)
+        env:
+          KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
+        run: bash scripts/edge-throughput-test.sh
       # Stock Dovecot reload under load (keepia/mail#37, part 1 of #2) with
       # the verified mail-dovecot image and the real gates of the verified
       # Keepia image; results in docs/development/dovecot-reload.md.
