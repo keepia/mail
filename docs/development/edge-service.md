@@ -144,19 +144,28 @@ payload or exception text:
 
 | Class | Meaning |
 |---|---|
-| `request` | local input guard (user length, protocol, payload size) |
+| `request` | local input guard (user length, protocol, payload size, a request the JSON adapter refuses to encode) |
 | `http<status>` | a non-200 answer, or a Dovecot client error 9000–9009 (9005 connection lost, 9007 bad response, 9008 timed out) |
 | `schema` | an answer outside the contract, decoder errors included |
 | `verdict` | `tempfail`, or `auth_failed` to an LMTP lookup |
 | `exception` | any other Lua error |
 
+The JSON code comes from the `mail-dovecot` image, loaded as text from
+fixed root-owned paths and never through `package.path`: rxi/json.lua
+behind Keepia's adapter (`images/dovecot/json-adapter.lua`,
+[Dovecot source](dovecot-source.md)), which encodes only the request
+schema above and decodes only ASCII JSON strings; `keepia.lua` scans the
+objects itself.
+
 `deploy/edge/dovecot/dovecot.conf` includes the agent-written
 `/var/lib/keepia/edge-dovecot/keepia.conf` (keepia/mail#2) before every
 other setting and sets afterwards, in global scope, `auth_cache_size = 0`
 (a routing change takes effect at the next login),
-`ssl_client_require_valid_cert = yes`, `auth_failure_delay = 2 secs`
-(brute-force pacing) and an auth-worker `process_limit = 16` (below), so a
-`keepia.conf` with weaker global values does not change them.
+`ssl_client_require_valid_cert = yes`, `auth_mechanisms = plain` (the one
+mechanism the Lua passdb verifies; keepia/mail#38), `auth_failure_delay =
+2 secs` (brute-force pacing) and an auth-worker `process_limit = 16`
+(below), so a `keepia.conf` with weaker global values does not change
+them.
 `TestDovecotConfiguration` checks this against a weaker `keepia.conf`.
 Filter-scoped settings and extra passdbs in `keepia.conf` are kept out by
 keepia/mail#2's typed writer, not by this include order.
@@ -179,7 +188,7 @@ step 0, cause H1). The counters `closes_client_first` and
 `closes_server_idle` (status socket) record who closed each connection,
 classified from the last read (end of file or the idle deadline); a close
 after a `Connection: close` answer counts as neither.
-`TestDovecotIdleCloseOrder` checks the order with the pinned Dovecot.
+`TestDovecotIdleCloseOrder` checks the order with `mail-dovecot`.
 
 ### Admission and resource limits
 
@@ -385,8 +394,11 @@ pre-authentication compromise of a login process can therefore ask
 `/v1/lookup` for any mailbox's route and master credential. This is the
 accepted risk N18 of [architecture](architecture.md) (login processes are
 inside their unit; the same uid already reaches Dovecot's own auth
-sockets); keepia/mail#38 separates the login processes from the auth
-socket.
+sockets). The source-built `mail-dovecot` (keepia/mail#38) does not change
+this: with a rootless master Dovecot cannot run the login processes under
+another uid (it stops with `fchown() failed for /run/dovecot/login`),
+cannot drop the container's group 2526 for them and cannot chroot them.
+keepia/mail#49 separates them with a root master on the edge only.
 
 Edge Dovecot and Postfix depend on `keepia-edge` with `service_started`
 and never wait for its health. Until the agent of keepia/mail#2 writes
@@ -485,7 +497,7 @@ lookup within 1 s holds. Most of the flood's answers are immediate
 production-cost Argon2id hashes (`edge-probe -mode init-local
 -argon2id`; the writer hashes each distinct password once and returns
 each 64 MiB array before the next, peak 68–70 MiB in its 128 MiB
-container) and the pinned Dovecot with the production `dovecot.conf` in
+container) and `mail-dovecot` with the production `dovecot.conf` in
 `edge-dovecot`'s limits (256 MiB, pids 128, group 2526). After one LMTP
 lookup, for 30 s, 40 real IMAP connections log in and stay open (an
 `imap-login` process each), one probe process floods Dovecot's
@@ -632,15 +644,16 @@ recipient semantics above); an alias with an unroutable target (451 as a
 whole, a healthy recipient 250); a publication past its store deadline
 (every map `TEMP`, every recipient 451, status `expired`); renewal; and a
 stopped and restarted service. CI runs it natively on amd64 and arm64 in
-the `compose` job with the verified Keepia and Postfix images:
+the `compose` job with the verified Keepia, Postfix and Dovecot images:
 
 ```sh
 KEEPIA_EDGE_TEST_IMAGE=sha256:<verified keepia image ID> \
 KEEPIA_POSTFIX_TEST_IMAGE=sha256:<verified postfix image ID> \
+KEEPIA_DOVECOT_TEST_IMAGE=sha256:<verified mail-dovecot image ID> \
   sh scripts/edge-postfix-test.sh
 ```
 
-With the pinned Dovecot (the digest Compose uses) as Postfix's SASL server
+With `mail-dovecot` (the verified image Compose runs) as Postfix's SASL server
 over the service's auth socket and the shipped `keepia.lua`, it also checks
 on a submission-style port: SMTP SASL (`235`; `535 5.7.8` for alias,
 alias-domain, catch-all-only, disabled, inactive-domain, SMTP-off, unknown
@@ -652,7 +665,7 @@ send-as `250`; an alias, an unlisted name and a mailbox of another group
 authenticated external recipient, deferred with `450` for the canonical and
 the null sender (there is no outbound delivery yet).
 
-`scripts/edge-test.sh` runs the pinned Dovecot with the shipped Lua against
+`scripts/edge-test.sh` runs `mail-dovecot` with the shipped Lua against
 a fake peer (`TestDovecotAdapter`, `TestDovecotAdapterWithoutService`: every
 contract violation, route field, transport failure and timeout is
 temporary and logged by class only) and against the real service
@@ -672,7 +685,8 @@ selects step 0's factor arms, `KEEPIA_EDGE_SOAK_OUT` keeps the per-operation
 log:
 
 ```sh
-KEEPIA_EDGE_TEST_IMAGE=sha256:<verified keepia image ID> sh scripts/edge-test.sh
+KEEPIA_EDGE_TEST_IMAGE=sha256:<verified keepia image ID> \
+KEEPIA_DOVECOT_TEST_IMAGE=sha256:<verified mail-dovecot image ID> sh scripts/edge-test.sh
 KEEPIA_EDGE_TEST_IMAGE=sha256:<verified keepia image ID> bash scripts/edge-throughput-test.sh
 ```
 

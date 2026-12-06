@@ -1,21 +1,24 @@
 #!/bin/sh
 # Real Postfix against the real edge service (keepia-mail edge, built from
 # this checkout), synthetic signed replicas only: postmap, unauthenticated
-# RCPT and relay checks (keepia/mail#33), and SMTP SASL through the pinned
-# Dovecot with the shipped keepia.lua, sender ownership, cross-group 553,
+# RCPT and relay checks (keepia/mail#33), and SMTP SASL through the
+# source-built Dovecot (mail-dovecot) with the shipped keepia.lua, sender ownership, cross-group 553,
 # null sender and authenticated external deferral (keepia/mail#34). The
-# Keepia and Postfix images must be verified IDs (tools/check-image-pins
-# -verify-built), Dovecot is the digest Compose pins; nothing is pulled.
+# Keepia, Postfix and Dovecot images must be verified IDs
+# (tools/check-image-pins -verify-built); nothing is pulled.
 set -eu
 : "${KEEPIA_EDGE_TEST_IMAGE:?set the verified Keepia image ID}"
+: "${KEEPIA_DOVECOT_TEST_IMAGE:?set the verified mail-dovecot image ID}"
 : "${KEEPIA_POSTFIX_TEST_IMAGE:?set the verified Postfix image ID}"
 cd "$(dirname "$0")/.."
-KEEPIA_DOVECOT_TEST_IMAGE=$(sed -n 's/^    image: \(dovecot\/dovecot:[^ ]*\)$/\1/p' docker-compose.yml | sort -u)
-case "$KEEPIA_DOVECOT_TEST_IMAGE" in
-  *'
-'*) echo 'expected one pinned Dovecot image' >&2; exit 1 ;;
-  dovecot/dovecot:*@sha256:*) ;;
-  *) echo 'expected one pinned Dovecot image' >&2; exit 1 ;;
+# The verified mail-dovecot image ID (sha256:<64 hex>), never a tag.
+id_hex=${KEEPIA_DOVECOT_TEST_IMAGE#sha256:}
+case "$KEEPIA_DOVECOT_TEST_IMAGE ${#id_hex}" in
+  sha256:*' 64') ;;
+  *) id_hex=x ;;
+esac
+case $id_hex in
+  *[!0-9a-f]*) echo 'expected the verified mail-dovecot image ID (sha256:<64 hex>)' >&2; exit 1 ;;
 esac
 export KEEPIA_EDGE_TEST_IMAGE KEEPIA_POSTFIX_TEST_IMAGE KEEPIA_DOVECOT_TEST_IMAGE
 docker image inspect "$KEEPIA_EDGE_TEST_IMAGE" "$KEEPIA_POSTFIX_TEST_IMAGE" "$KEEPIA_DOVECOT_TEST_IMAGE" --format '{{.Architecture}} {{.Id}}'

@@ -126,6 +126,7 @@ func CheckCompose(src []byte) ([]Finding, []string, error) {
 		if df := checkService(name.Line, name.Value, svc, add); df != "" {
 			dockerfiles = append(dockerfiles, df)
 		}
+		checkDovecot(name.Line, name.Value, svc, add)
 	}
 	return out, dockerfiles, nil
 }
@@ -205,6 +206,43 @@ func checkService(line int, name string, svc map[string]any, add func(int, strin
 		return ""
 	}
 	return context + "/" + dockerfile
+}
+
+// dovecotConsumers are the template's services that run Dovecot (its
+// binaries or its image's shell): since keepia/mail#38 all of them run the
+// source-built mail-dovecot, never a vendor image.
+var dovecotConsumers = map[string]bool{"edge-addresses": true, "edge-dovecot": true, "store-dovecot": true}
+
+// mailDovecotRE is the own mail-dovecot name (ownImageForm with the name
+// dovecot); rule 4 checks the rest of the name.
+var mailDovecotRE = regexp.MustCompile(`^\$\{KEEPIA_REGISTRY:-ghcr\.io/keepia\}/mail-dovecot(?::|$)`)
+
+// isMailDovecot reports whether image is the own mail-dovecot, by itself or
+// behind exactly its own override, ${KEEPIA_DOVECOT_IMAGE:-<name>}: another
+// image's variable (${KEEPIA_SOGO_IMAGE:-…mail-dovecot…}) would give the
+// consumer that image's verified ID in CI.
+func isMailDovecot(image string) bool {
+	if m := ownImageOverride.FindStringSubmatch(image); m != nil {
+		return strings.HasPrefix(image, "${KEEPIA_DOVECOT_IMAGE:-") && mailDovecotRE.MatchString(m[1])
+	}
+	return mailDovecotRE.MatchString(image)
+}
+
+// checkDovecot applies rule 4b: Dovecot runs only from the source-built
+// mail-dovecot (keepia/mail#38). A Dovecot consumer whose image is not
+// mail-dovecot (by itself or behind ${KEEPIA_DOVECOT_IMAGE:-…}), and any
+// service whose image names Dovecot otherwise (such as the vendor
+// dovecot/dovecot, pinned or not), is reported. Whether it builds and how
+// it is pinned is rule 4's.
+func checkDovecot(line int, name string, svc map[string]any, add func(int, string, ...any)) {
+	image, _ := svc["image"].(string)
+	own := isMailDovecot(image)
+	switch {
+	case dovecotConsumers[name] && !own:
+		add(line, "service %s runs Dovecot: its image must be the source-built mail-dovecot, ${KEEPIA_DOVECOT_IMAGE:-${KEEPIA_REGISTRY:-ghcr.io/keepia}/mail-dovecot:${KEEPIA_VERSION:-<tag>}} (keepia/mail#38), not %q", name, image)
+	case !own && strings.Contains(strings.ToLower(image), "dovecot"):
+		add(line, "service %s: image %q names Dovecot; Dovecot runs only from the source-built mail-dovecot (keepia/mail#38)", name, image)
+	}
 }
 
 // ownImageOverride is an own image's name behind a variable that can

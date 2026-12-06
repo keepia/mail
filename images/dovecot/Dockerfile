@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
-# #156 isolated foundation. Production consumers stay on their vendor pin until
-# #158. This ABI is NOT #157's lifetime-v1 ABI or an activation capability.
+# #156 source build; edge and store Dovecot run it (keepia/mail#38). This ABI
+# is NOT #157's lifetime-v1 ABI or an activation capability.
 FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS core-source
 ADD --checksum=sha256:86b505af09f05134213165016e11fabb169da8ab290460a90bc475dcfc19b3d6 https://api.github.com/repos/dovecot/core/tarball/0cbb641e3e88d1616c2e8c1ff109c67c0985ddc6 /tmp/core.tar.gz
 RUN --network=none --mount=type=bind,source=common/check-source,target=/tmp/check-source --mount=type=bind,source=dovecot/core-source.sha256,target=/tmp/core-source.sha256 \

@@ -10,9 +10,12 @@ import (
 	"go.yaml.in/yaml/v3"
 )
 
-// The foundation adds an artifact; it must not move the production password
-// fixture onto an image which has not yet implemented the lifetime contract.
-func TestFoundationCIInventory(t *testing.T) {
+// Since keepia/mail#38 production Dovecot is mail-dovecot: the compose job
+// verifies the loaded artifact first and then gives every Dovecot user its
+// verified ID (the password interoperability, the edge Dovecot matrix and
+// soak, the Postfix SASL checks and every step that starts Compose), so
+// nothing runs a vendor image or goes by tag.
+func TestDovecotCIInventory(t *testing.T) {
 	b, err := os.ReadFile("../../.github/workflows/ci.yml")
 	if err != nil {
 		t.Fatal(err)
@@ -40,11 +43,10 @@ func TestFoundationCIInventory(t *testing.T) {
 	if !strings.Contains(build.Env["BAKE_SET"], "(matrix.image == 'sogo' || matrix.image == 'dovecot') && 'min' || 'max'") {
 		t.Fatal("native source builds must use mode=min")
 	}
-	interop, load, verify, bundle := -1, -1, -1, -1
+	const verified = "${{ steps.dovecot.outputs.image }}"
+	load, verify, bundle := -1, -1, -1
+	users := map[string]int{}
 	for i, step := range wf.Jobs["compose"].Steps {
-		if step.Run == "sh scripts/edge-password-test.sh" {
-			interop = i
-		}
 		if strings.Contains(step.Run, "for name in keepia postfix unbound olefy sogo dovecot; do") &&
 			strings.Contains(step.Run, `docker load -i "$RUNNER_TEMP/images/image-$name-${{ matrix.arch }}/image.tar"`) {
 			load = i
@@ -56,12 +58,27 @@ func TestFoundationCIInventory(t *testing.T) {
 			strings.Contains(step.Run, "for n in mail mail-postfix mail-unbound mail-olefy mail-sogo mail-dovecot; do") {
 			bundle = i
 		}
-		if _, ok := step.Env["KEEPIA_DOVECOT_IMAGE"]; ok {
-			t.Fatal("#156 must not switch production consumers")
+		for _, script := range []string{"scripts/edge-password-test.sh", "scripts/edge-postfix-test.sh", "scripts/edge-test.sh"} {
+			if strings.Contains(step.Run, script) {
+				if step.Env["KEEPIA_DOVECOT_TEST_IMAGE"] != verified {
+					t.Errorf("%s runs without the verified mail-dovecot ID", script)
+				}
+				users[script] = i
+			}
+		}
+		// Every step that hands Compose the verified own images (it has
+		// KEEPIA_SOGO_IMAGE) hands it mail-dovecot's too.
+		if _, ok := step.Env["KEEPIA_SOGO_IMAGE"]; ok && step.Env["KEEPIA_DOVECOT_IMAGE"] != verified {
+			t.Errorf("compose step %d starts Compose without KEEPIA_DOVECOT_IMAGE = %s", i, verified)
 		}
 	}
-	if interop < 0 || load <= interop || verify <= load || bundle <= verify {
-		t.Fatalf("keep vendor interop before loading and verifying the isolated artifact: interop=%d load=%d verify=%d bundle=%d", interop, load, verify, bundle)
+	if load < 0 || verify <= load || bundle <= verify || len(users) != 3 {
+		t.Fatalf("load, verify, then the Dovecot users: load=%d verify=%d bundle=%d users=%v", load, verify, bundle, users)
+	}
+	for script, i := range users {
+		if i <= verify {
+			t.Errorf("%s runs before mail-dovecot is verified", script)
+		}
 	}
 }
 

@@ -84,7 +84,8 @@
 # Environment: the Compose variables (.env, or the job's env), with
 # COMPOSE_PROFILES naming all five roles. In GitHub Actions the own images
 # must be given as verified image IDs (KEEPIA_IMAGE, KEEPIA_POSTFIX_IMAGE,
-# KEEPIA_UNBOUND_IMAGE, KEEPIA_OLEFY_IMAGE, KEEPIA_SOGO_IMAGE), and the
+# KEEPIA_UNBOUND_IMAGE, KEEPIA_OLEFY_IMAGE, KEEPIA_SOGO_IMAGE,
+# KEEPIA_DOVECOT_IMAGE), and the
 # script puts EDGE_IPV4 and EDGE_IPV6 on the runner's loopback.
 #
 # Usage: scripts/compose-test.sh   (needs root or sudo to read the NAT
@@ -180,7 +181,7 @@ image_id='^sha256:[0-9a-f]{64}$'
 if [ "${GITHUB_ACTIONS:-}" = true ]; then
 	# The own images are the verified IDs of the loaded tars, never a tag
 	# (.claude/rules/docker.md): an empty variable would fall back to it.
-	for v in KEEPIA_IMAGE KEEPIA_POSTFIX_IMAGE KEEPIA_UNBOUND_IMAGE KEEPIA_OLEFY_IMAGE KEEPIA_SOGO_IMAGE; do
+	for v in KEEPIA_IMAGE KEEPIA_POSTFIX_IMAGE KEEPIA_UNBOUND_IMAGE KEEPIA_OLEFY_IMAGE KEEPIA_SOGO_IMAGE KEEPIA_DOVECOT_IMAGE; do
 		[[ ${!v:-} =~ $image_id ]] || die "$v is '${!v:-}', want a verified image ID"
 	done
 	# The edge addresses on the runner's loopback, so port 25 can be

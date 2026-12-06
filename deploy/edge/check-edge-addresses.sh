@@ -22,7 +22,8 @@
 # An empty value cannot reach it through Compose (the template's :- turns
 # it into the documentation address); it is refused all the same.
 #
-# Only shell builtins: the Dovecot image it runs in has no coreutils.
+# Only shell builtins, so it depends on no tool of the image it runs in
+# (mail-dovecot for edge-addresses, mail-postfix for edge-postfix).
 # Usage: EDGE_IPV4=<a> EDGE_IPV6=<b> sh check-edge-addresses.sh [command...]
 set -eu
 

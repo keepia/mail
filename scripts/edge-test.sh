@@ -1,22 +1,25 @@
 #!/bin/sh
-# The pinned Dovecot with the shipped Lua passdb against the real edge
-# service (keepia-mail edge, the verified Keepia image), synthetic signed
+# The source-built Dovecot (mail-dovecot) with the shipped Lua passdb
+# against the real edge service (keepia-mail edge), synthetic signed
 # replicas only (keepia/mail#34): the adapter and service matrices, the
 # configuration and include hardening, the idle close order regression test,
 # the login flood through the production dovecot.conf (#46 B1), the edge
 # pair under load with Argon2id hashes, real IMAP connections and LMTP
 # latency (TestDovecotWorkload, keepia/mail#35) and the short soak (KEEPIA_EDGE_SOAK rounds, default 5; 0 skips it).
-# Both images are used by ID or digest; nothing is pulled.
+# Both images are used by their verified IDs; nothing is pulled.
 set -eu
 : "${KEEPIA_EDGE_TEST_IMAGE:?set the verified Keepia image ID}"
+: "${KEEPIA_DOVECOT_TEST_IMAGE:?set the verified mail-dovecot image ID}"
 KEEPIA_EDGE_SOAK=${KEEPIA_EDGE_SOAK:-5}
 cd "$(dirname "$0")/.."
-KEEPIA_DOVECOT_TEST_IMAGE=$(sed -n 's/^    image: \(dovecot\/dovecot:[^ ]*\)$/\1/p' docker-compose.yml | sort -u)
-case "$KEEPIA_DOVECOT_TEST_IMAGE" in
-  *'
-'*) echo 'expected one pinned Dovecot image' >&2; exit 1 ;;
-  dovecot/dovecot:*@sha256:*) ;;
-  *) echo 'expected one pinned Dovecot image' >&2; exit 1 ;;
+# The verified mail-dovecot image ID (sha256:<64 hex>), never a tag.
+id_hex=${KEEPIA_DOVECOT_TEST_IMAGE#sha256:}
+case "$KEEPIA_DOVECOT_TEST_IMAGE ${#id_hex}" in
+  sha256:*' 64') ;;
+  *) id_hex=x ;;
+esac
+case $id_hex in
+  *[!0-9a-f]*) echo 'expected the verified mail-dovecot image ID (sha256:<64 hex>)' >&2; exit 1 ;;
 esac
 if [ "$KEEPIA_EDGE_SOAK" = 0 ]; then
   unset KEEPIA_EDGE_SOAK

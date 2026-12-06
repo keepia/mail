@@ -1,11 +1,33 @@
 # Dovecot source foundation (#156)
 
-`mail-dovecot` is the sixth checked own image. It is an isolated build and
-provenance foundation. Production Compose, its edge-address helper, password
-interoperability and CLI continue to use the existing pinned vendor image until
-#158. The release bundle's `images.txt` lists all six index digests; only the five
-current production own-image references are substituted in Compose. Nothing in
-this change activates a role or publishes an additional listener.
+`mail-dovecot` is the sixth checked own image and, since keepia/mail#38
+(part 2 of keepia/mail#2), the only Dovecot: `edge-dovecot`, `store-dovecot`
+and the one-shot `edge-addresses` run it in Compose, and the password
+interoperability, the edge Dovecot matrix and soak and the Postfix SASL
+checks run against it, each by the image ID that `check-image-pins
+-verify-built` put out in the same job. `check-image-pins` refuses any other
+Dovecot image in Compose (rule 4), and the release bundle pins all six own
+images by digest and refuses a bundle whose three Dovecot consumers do not
+run that release's `mail-dovecot`.
+
+What changed with the switch from the vendor `dovecot/dovecot:2.4.5` (same
+core commit `0cbb641`):
+
+- the image ships no `dovecot.conf`: the roles mount theirs, and a bare
+  `doveadm` runs with `-O` (built-in defaults), as the password
+  interoperability test does;
+- no file capabilities: Compose keeps `SYS_CHROOT` only in the bounding set,
+  and nothing chroots (C13);
+- no Lua module path: `deploy/edge/dovecot/keepia.lua` loads rxi/json.lua and
+  the adapter below from their fixed image paths, as the provider fixture
+  does;
+- the same uid and gid 1000 (`vmail`) and `VOLUME /srv/vmail`, and
+  `/var/lib/dovecot` owned by 1000, so existing `store-mail`, `store-index`,
+  `store-users` and `edge-vmail` volumes keep working unchanged;
+- every Dovecot process still runs as uid 1000: a rootless master cannot give
+  the login processes their own uid, drop the auth-socket group or chroot
+  them (accepted risk N18, [edge service](edge-service.md); keepia/mail#49
+  separates them).
 
 The approved recipe, JSON correction and ownership clarification (#137,
 comments 7016644294, 7017120646 and 7017289569) bind the source choices.
@@ -74,7 +96,8 @@ also exercised by the isolated native fixture.
 The entrypoint is `tini -- dovecot -F`, uid/gid1000, with pre-owned mail, index
 and run directories. There is no runtime chown, setuid helper, file capability,
 wrapper supervisor or generic active config. Root-owned loader configuration
-names only `/usr/lib/dovecot`. Real role mounts and hard caps remain unchanged.
+names only `/usr/lib/dovecot`. The role mounts and hard caps of the Compose
+template did not change with the switch.
 The health script validates its fixed IPv4 address and requires both IMAP and
 LMTP protocol banners with bounded netcat calls, no credential or lifecycle
 state access. An explicitly empty address is refused; only an unset address
@@ -99,8 +122,9 @@ all admitted raw non-NUL byte classes are preserved, including invalid UTF-8.
 Username bytes are escaped without normalization; the existing Go receiver
 retains its UTF-8 refusal. The native fixture checks escaped ASCII, malformed
 escapes/Unicode/type/size/shape refusals, and base64 round-trips at1/72/1024 bytes.
-Full strict outer response parsing, actual Go/native translation, existing129
-vectors and production password compatibility remain #158's gate after129.
+`keepia.lua` (keepia/mail#34) does the strict outer response parsing itself and
+uses the adapter for string decoding and request encoding; production password
+compatibility is `scripts/edge-password-test.sh` on this image.
 
 Logical request slices remain four16KiB plus8KiB userdb, 73728 bytes per admitted
 request. Lua/provider/HTTP transient copies remain separately charged to the
@@ -122,9 +146,9 @@ Deliberate wrong-source, wrong-mode, unsafe auxiliary entry, patch-drift and
 health-result mutations must make their targeted offline tests fail. Native
 AMD64/ARM64 builds, installed feature/health/provider checks and actual wrong
 artifact/missing-module infrastructure negatives are mandatory CI evidence;
-writing their recipe is not a passed build. New consumers use only an artifact
-built, loaded and verified earlier in their job. The existing Go
-`BenchmarkVerifyBounds` and vendor interoperability regression remain unchanged.
+writing their recipe is not a passed build. Consumers use only an artifact
+built, loaded and verified earlier in their job. The Go interoperability
+regression (`TestDovecotInterop`) runs against this image.
 
 ## Licenses and remaining gates
 
@@ -140,8 +164,8 @@ Preparing those inventories does not authorize a release.
 
 Two independent implementation reviews, exact-head native checks and required
 post-merge checks remain mandatory. #157 supplies lifetime semantics and final
-both-role profiles; #158 owns the one production image/helper switch and agent
-integration; #153, #147 and #154 retain their separate policy/activation proofs;
+both-role profiles; keepia/mail#38 made the production image/helper switch and
+keepia/mail#2's later parts own the agent integration; #153, #147 and #154 retain their separate policy/activation proofs;
 #159 retains full137/98 acceptance. All accepted mail/session/storage/quota
 semantics, hard budgets, five security guarantees, Q-A1/Q-E1 decisions and130
 credential fences remain unchanged.

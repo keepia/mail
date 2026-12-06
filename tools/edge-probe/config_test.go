@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-// doveconf runs the pinned Dovecot's doveconf on the production
+// doveconf runs mail-dovecot's doveconf on the production
 // dovecot.conf and keepia.lua, with keepia.conf (the agent-written include)
 // when it is not empty.
 func doveconf(t *testing.T, keepiaConf string, args ...string) string {
@@ -48,7 +48,7 @@ func doveconf(t *testing.T, keepiaConf string, args ...string) string {
 }
 
 // TestDovecotConfiguration checks the production dovecot.conf with the
-// pinned Dovecot: the Lua passdb is the only passdb, the tempfail stub is
+// mail-dovecot: the Lua passdb is the only passdb, the tempfail stub is
 // gone, and the hardening after the include holds against a keepia.conf
 // with weaker global values (plan test 4, global scope only; keepia/mail#2's
 // typed writer restricts keepia.conf to its named keys).
@@ -57,12 +57,12 @@ func TestDovecotConfiguration(t *testing.T) {
 	if !strings.Contains(base, "lua_file = /etc/dovecot/keepia.lua") || strings.Contains(base, "keepia-tempfail.lua") || strings.Count(base, "passdb ") != 1 {
 		t.Fatalf("production passdb contract: %s", base)
 	}
-	keys := []string{"auth_cache_size", "ssl_client_require_valid_cert", "auth_failure_delay", "service/auth-worker/process_limit"}
+	keys := []string{"auth_cache_size", "ssl_client_require_valid_cert", "auth_mechanisms", "auth_failure_delay", "service/auth-worker/process_limit"}
 	want := strings.Fields(doveconf(t, "", append([]string{"-h"}, keys...)...))
-	if strings.Join(want, " ") != "0 yes 2 secs 16" {
+	if strings.Join(want, " ") != "0 yes plain 2 secs 16" {
 		t.Fatalf("hardening values: %q", want)
 	}
-	weaker := "ssl_client_require_valid_cert = no\nauth_cache_size = 10M\nauth_failure_delay = 0\nservice auth-worker {\n  process_limit = 64\n}\n"
+	weaker := "ssl_client_require_valid_cert = no\nauth_cache_size = 10M\nauth_mechanisms = plain login cram-md5\nauth_failure_delay = 0\nservice auth-worker {\n  process_limit = 64\n}\n"
 	got := strings.Fields(doveconf(t, weaker, append([]string{"-h"}, keys...)...))
 	if strings.Join(got, " ") != strings.Join(want, " ") {
 		t.Fatalf("a weaker keepia.conf changed the hardening: %q, want %q", got, want)

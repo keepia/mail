@@ -1,12 +1,19 @@
 #!/bin/sh
 # Real verifier interoperability only; no listener, daemon or production fixture.
-# ci-pull-images must have pulled the repository's pinned upstream image first.
+# The Dovecot image is the source-built mail-dovecot that Compose runs, given
+# as the verified image ID (tools/check-image-pins -verify-built); nothing is
+# pulled or built.
 set -eu
+: "${KEEPIA_DOVECOT_TEST_IMAGE:?set the verified mail-dovecot image ID}"
 cd "$(dirname "$0")/.."
-KEEPIA_DOVECOT_TEST_IMAGE=$(sed -n 's/^    image: \(dovecot\/dovecot:[^ ]*\)$/\1/p' docker-compose.yml | sort -u)
-case "$KEEPIA_DOVECOT_TEST_IMAGE" in
-  dovecot/dovecot:*@sha256:*) ;;
-  *) echo 'expected one pinned Dovecot image' >&2; exit 1 ;;
+# The verified mail-dovecot image ID (sha256:<64 hex>), never a tag.
+id_hex=${KEEPIA_DOVECOT_TEST_IMAGE#sha256:}
+case "$KEEPIA_DOVECOT_TEST_IMAGE ${#id_hex}" in
+  sha256:*' 64') ;;
+  *) id_hex=x ;;
+esac
+case $id_hex in
+  *[!0-9a-f]*) echo 'expected the verified mail-dovecot image ID (sha256:<64 hex>)' >&2; exit 1 ;;
 esac
 export KEEPIA_DOVECOT_TEST_IMAGE
 # Refuse an absent image instead of implicitly fetching it during a test.
