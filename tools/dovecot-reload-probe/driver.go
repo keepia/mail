@@ -10,6 +10,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -280,7 +281,41 @@ func (d *driver) open(ctx context.Context, q request) (reply, error) {
 	var mu sync.Mutex
 	var fails []failure
 	var opened []*session
-	parallel(q.Users, 16, func(u string) {
+	// q.Max: logins at once (default 16). q.Count: plain TCP connections
+	// to the same port, shuffled in between the logins and closed at the
+	// end, so that the logins spread over as many login processes as a
+	// generation that served the whole workload has (M2).
+	width := 16
+	if q.Max > 0 {
+		width = q.Max
+	}
+	items := slices.Clone(q.Users)
+	for range q.Count {
+		items = append(items, "")
+	}
+	rand.Shuffle(len(items), func(i, j int) { items[i], items[j] = items[j], items[i] }) //nolint:gosec // an order, not a secret
+	var fillers []net.Conn
+	var fillErrs int
+	defer func() {
+		for _, c := range fillers {
+			_ = c.Close()
+		}
+	}()
+	parallel(items, width, func(u string) {
+		if u == "" {
+			var nd net.Dialer
+			dctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+			c, err := nd.DialContext(dctx, "tcp", addr)
+			cancel()
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				fillErrs++
+				return
+			}
+			fillers = append(fillers, c)
+			return
+		}
 		var s *session
 		var err error
 		if q.Proto == "imap" {
@@ -308,7 +343,10 @@ func (d *driver) open(ctx context.Context, q request) (reply, error) {
 	if len(fails) > 0 {
 		return reply{"opened": len(opened), "failures": fails[:min(len(fails), 20)], "failed": len(fails)}, fmt.Errorf("%d of %d sessions did not open", len(fails), len(q.Users))
 	}
-	return reply{"opened": len(opened), "edge_generations": gens, "store_generation": storeGen}, nil
+	if fillErrs > 0 {
+		return reply{"opened": len(opened), "filler_errors": fillErrs}, fmt.Errorf("%d of %d filler connections failed", fillErrs, q.Count)
+	}
+	return reply{"opened": len(opened), "fillers": len(fillers), "edge_generations": gens, "store_generation": storeGen}, nil
 }
 
 func (d *driver) check(q request) (reply, error) {

@@ -12,24 +12,29 @@ changes production: the fixture configurations live in
 failed in part. The maintainer's decisions on #2 (2026-12-06) and the fix
 round give:
 
-- **M2: K_old = 2 measured at 256 MiB; K_old = 4 computed at the new edge
+- **M2: K_old = 2 measured at 256 MiB; K_old = 1 measured at the new edge
   limits** (384 MiB, pids 200, 32 MiB `base_dir` tmpfs, auth-worker 16, as
-  on `main`), so **K_old ≥ 3** ([computation](#k_old-at-the-new-limits)).
-  No full run was repeated at the new limits; CI runs the script with them
-  on both architectures.
+  on `main`) with the corrected M2 load: each pinned generation starts 16
+  auth-workers and keeps 8–11 login processes, and costs about 100 MB
+  ([figures](#old-generations-at-the-new-limits)). **K_old ≥ 3 does not hold
+  at 384 MiB.** The first fix round's computed K_old = 4 left out the login
+  processes a generation keeps. One local run (arm64); CI runs the same
+  step on both architectures.
 - **M1: the failed logins after an edge reload are a Dovecot 2.4.5 auth
   limit, not a reload effect.** The auth process opens up to 16 auth-worker
-  connections whatever the service's `process_limit` is; with a limit below
-  16, the connections above it are never served and their logins fail after
-  about 10 s. With `process_limit = 16` (`main` since #46, now the fixture's)
-  every burst passed; the counter-proof with 8 fails again.
+  connections even when the service's `process_limit` is lower; the
+  connections above the limit are never served and their logins fail after
+  about 10 s. From 16 up it stays within the limit. With `process_limit = 16`
+  (`main` since #46, now the fixture's) every burst passed, up to 48 logins
+  at once; the counter-proof with 8 fails again.
 - **M4: the unanswered key refusals come from `Connection: close`.** Dovecot
   2.4.5 answers a wrong or missing key with 401 on a connection the client
   keeps open, but never answers it when the request asks to close the
   connection (as the probe's did, and as every HTTP/1.0 client does), and
   the doveadm process stays busy with it. Any peer that reaches the listener
-  can block the API this way. **Consequence for #40:** the doveadm HTTP API
-  is served only on a Unix socket that only the agent can open.
+  can block the API this way, and two idle TCP connections block it as well
+  (`client_limit 1`, `process_limit 2`). **Consequence for #40:** the doveadm
+  HTTP API is served only on a Unix socket that only the agent can open.
 
 ## Running it
 
@@ -116,7 +121,10 @@ the new marker was seen.
 | Processes | auth 1, auth-worker 8, config 1, imap-login 7, pop3-login 3, shared 5 | auth 1, config 1, imap 31, pop3 10, shared 5 |
 
 Per session at the edge (both TLS legs): 247–267 KiB (anonymous memory about
-134 MiB for 512 sessions), inside Q2's prediction of 0.15–0.35 MiB. The
+134 MiB for 512 sessions), inside Q2's prediction of 0.15–0.35 MiB. This
+divides the whole rise from the idle baseline by 512, so it includes the 8
+auth-workers the burst started (about 11 MB, 22 KiB per session); at 16
+workers the same figure is 271–284 KiB. The
 workload opens in 6–7 s; the login burst starts all 8 auth-workers (cap 8).
 At the new limits (fix round, two runs) the workload starts all 16 workers:
 edge 162.5–168.2 MB, 33 pids (window max 37).
@@ -140,28 +148,62 @@ edge 162.5–168.2 MB, 33 pids (window max 37).
   log shows `service(auth-worker): process_limit (8) reached, client
   connections are being dropped` for about 10 s, then `auth-worker: Aborted
   PASSV request … Worker process died unexpectedly`.
-- **Cause (focused runs in the fix round).** It is not the reload:
+- **Cause (focused runs in the fix rounds; each trial a reload, then N logins
+  at once).** It is not the reload as such:
   - With the old generation pinned by 40 sessions and its 16 workers alive,
     a new generation started 16 workers of its own (32 in all) and every
     login passed: old workers do not count against the new generation.
   - Without a reload, at `process_limit = 8`, 16 logins at once failed the
-    same way (8 of 16) with 8 workers already running; at 8 and 10, bursts
-    of 12 and 16 lost 4 and 5.
-  - At `process_limit = 30`, 48 logins at once started exactly 16 workers
-    and all passed; at 16, 48 at once passed with no `process_limit`
-    warning.
+    same way (8 of 16) with 8 workers already running.
+  - Below 16 it fails intermittently: `process_limit` 8 with 12–32 logins
+    at once lost 2–8 in 7 of 13 trials; 10 with 16 lost 5 in 1 trial; 12
+    with 48 lost 11 in 1 of 4 trials. Every failing trial logged
+    `process_limit reached` for about 10 s.
+  - From 16 up it does not: 16 with 32 or 48 at once, 9 trials; 20 with 48,
+    3 trials; 30 with 48, 1 trial. All logins passed, no `process_limit`
+    warning, and the worker count equalled the limit (16, 20, 30).
 
-  So the auth process of 2.4.5 opens up to 16 auth-worker connections,
-  whatever the service's `process_limit` is. Below 16, the connections above
-  the limit wait in the listener unserved, and the requests sent on them fail
-  after about 10 s. A reload makes it likely because the new generation
-  starts without workers, so a burst opens many connections at once.
+  So the auth process of 2.4.5 may open up to 16 auth-worker connections
+  even when `process_limit` is lower, and stays within the limit from 16 up.
+  The connections above the limit wait in the listener unserved, and the
+  requests sent on them fail after about 10 s. A reload makes it likely
+  because the new generation starts without workers, so a burst opens many
+  connections at once. (The first fix round's "48 at once" figures were 16 at
+  once: the driver ran its commands one after the other; the open width is a
+  parameter now.)
 - **With `process_limit = 16`** (the value on `main`, now the fixture's) one
-  M1 run passed all 15 bursts, and focused bursts of up to 48 concurrent
-  logins passed. M1 requires every burst to pass; the counter-proof sets 8.
+  M1 run passed all 15 bursts, and the focused bursts above passed. M1
+  requires every burst to pass; the counter-proof sets 8 and opens 32 at
+  once.
 - **Bound for the design:** the edge's auth-worker `process_limit` must stay
-  at least 16 (2.4.5's connection count); a lower value turns a login burst
-  into failed logins. Above 16 the extra workers are never used.
+  at least 16; a lower value turns a login burst into failed logins.
+- **At 16 too, right after a reload (#47's review, reproduced here).** The
+  auth process learns the auth-worker `process_limit` from its first worker
+  (#37, note from #47's delta review). Before that, a
+  burst of lookups opens more worker connections than the limit; the master
+  drops the excess (`process_limit (16) reached`) and the requests queued on
+  them fail as `internal auth failure` (temporary; no refusal). After every
+  reload the new auth process starts without workers, so the window opens
+  again. M1's TLS burst (16 logins at once, each after a TLS handshake) does
+  not reach it: its lookups arrive spread out. 32 lookups at once on the
+  auth-client socket (`doveadm auth test`, inside the container) right after
+  `doveadm reload` do: in a focused run, 6–7 of 32 failed with worker drops
+  in 2 of 3 trials, and 9–14 more failed to connect to `auth-client` while
+  the new auth process was starting. With one lookup answered first (a
+  warm-up) and then the same 32, 5 of 5 trials passed 32 of 32 with no
+  `process_limit` warning. In the M1 run of the second fix round: 3, 16 and
+  15 of 32 lost to worker drops without warm-up, 32 of 32 three times with
+  it. A one-second pause without a lookup also passed
+  (3 of 3), but nothing guarantees it.
+- **M1 now records and asserts this:** three trials without warm-up are
+  recorded (ok, worker drops, connect errors, warnings per trial); three
+  trials with the warm-up must pass 32 of 32 with no warning.
+- **Mitigation for #40:** after each reload the agent issues one passdb
+  lookup through the new generation's auth (and waits for its answer) before
+  it reports the reload as applied; Dovecot 2.4.5 has no setting that bounds
+  the auth process's worker connections (`doveconf -a` lists none besides
+  the service's `process_limit`). Logins that fall into the window get a
+  temporary failure and retry.
 
 ### M2-CPU (two busy loops per container, pinger on 64 sessions, 6 reloads per role)
 
@@ -177,9 +219,11 @@ edge 162.5–168.2 MB, 33 pids (window max 37).
 
 ### M2: overlap within limits (edge limit 268,435,456 bytes, 160 pids)
 
-Each step pins one more old generation with sessions on every login process
-it opened (verified: login pids from `who` cover every login process of the
-generation), holds 10 LMTP transactions and measures the window maximum.
+First load (these runs): each step opened 16 sessions in a fresh generation,
+which pinned the 2 + 2 login processes of `process_min_avail` and started 8
+auth-workers; it held 10 LMTP transactions and measured the window maximum.
+The pinning check was recorded, not enforced. The second fix round replaced
+this load (see "Old generations at the new limits").
 
 | K old | Edge memory peak | % of 256 MiB | Edge pids peak | Edge `base_dir` tmpfs | Store memory peak | Store pids | Result |
 |---|---|---|---|---|---|---|---|
@@ -209,40 +253,61 @@ a restart recovers. After the old sessions are closed, every old generation
 ends and `pids.current` returns to the baseline (11 edge, 7 store), waited
 on as a signal.
 
-### K_old at the new limits
+### Old generations at the new limits
 
-Computed, not measured (maintainer, #2, 2026-12-06): edge 384 MiB
-(402,653,184 bytes; 90 % = 362.4 MB), pids 200 (90 % = 180), `base_dir`
-tmpfs 32 MiB, auth-worker `process_limit` 16. The inputs are the worst
-figures of the five runs above, plus the cost of the additional workers.
+Edge 384 MiB (402,653,184 bytes; 90 % = 362.4 MB), pids 200 (90 % = 180),
+`base_dir` tmpfs 32 MiB, auth-worker `process_limit` 16.
 
-- **One auth worker.** In one workload run with 16 workers (fix round, same
-  fixture, 384 MiB) the edge's anonymous memory was 149.6–149.9 MB, against
-  138.9 MB with 8 workers: 10.7–11.0 MB for 8 workers. Per process,
-  `smaps_rollup` showed 0.9–1.7 MB `Pss_Anon`. The computation uses
-  **1.4 MB per worker**.
-- **One more old generation, 16 workers:** the measured step K = 2 → 3,
-  26.6 MB (anonymous, 4.3 MB shmem of its configuration dump, and the page
-  cache that came with it), plus 8 more workers, 11.2 MB: **37.8 MB** and
-  **23 pids** (15 + 8).
-- **K = 3:** the worst measured peak, 268.4 MB, held the current generation
-  and three old ones with 8 workers each; with 16, 4 × 8 × 1.4 MB = 44.8 MB
-  more: **313.2 MB = 77.8 %** of 384 MiB. Pids: 71 + 4 × 8 = **103 of 200**.
-  tmpfs: 14.9 MiB of 32.
-- **K = 4:** 313.2 + 37.8 = **351.0 MB = 87.2 %** (pass, 11.4 MB below
-  90 %); pids 126; tmpfs 19.2 MiB.
-- **K = 5:** 388.8 MB = 96.6 % (fail); pids 149; tmpfs 23.5 MiB.
+**The first fix round computed K_old = 4; that computation left out a term.**
+It took the measured cost of a pinned generation from the runs above, whose
+steps pinned only 4 login processes per generation (the `process_min_avail`
+pair of each service) and started 8 auth-workers. A generation that served
+the workload keeps about as many login processes as g0 (7 + 3 to 4 here;
+ceil(512 / 64) + POP3) as long as one session per process lives, and Q2's
+ceiling is 12 + 4. With 1.3 MB and 1 pid per added login process (idle
+`imap-login`/`pop3-login` of this image, `smaps_rollup`; a lower bound, since
+an edge login process also holds client TLS state):
 
-**Computed K_old = 4, so K_old ≥ 3 holds** with 49 MB to spare at K = 3.
+- about 10 login processes per generation (6 more than measured): K = 3:
+  313.2 + 3 × 6 × 1.3 = 336.6 MB = 83.6 %; K = 4: 351.0 + 4 × 6 × 1.3 =
+  382.2 MB = 94.9 % (fail): **K_old = 3**;
+- Q2's ceiling, 16 per generation: K = 3: 313.2 + (6 + 3 × 12) × 1.3 =
+  367.8 MB = 91.3 % (fail): **K_old = 2**.
 
-The page cache (`file`, 37–48 MB of the measured peaks) is in these figures
-because the criterion is `memory.current`; it does not grow with the workers
-and the kernel reclaims it under pressure, so the estimate errs on the safe
-side. Pids bound K at 6 (34 + 23·K ≤ 180, with 34 for the current generation
-and its 16 workers); the 32 MiB tmpfs (2.1 MiB plus 4.3 MiB per live
-generation) holds K ≤ 5 and fills at K = 6. Memory is the first bound, at
-K = 5. The CI step runs M2 at these limits on both architectures; it requires
-K = 1–3 to pass and records K = 4 and 5.
+**Measured with the corrected M2 load (second fix round, one local run,
+arm64): K_old = 1.** Each step now starts its generation with a 16-wide
+login burst (16 auth-workers, checked) and spreads 48 IMAP and 13 POP3
+sessions over 8 + 3 login processes (filler connections, closed again);
+once old, the generation kept 11, 11, 8, 7 and 8 login processes, every one
+with a session.
+
+| K old | Edge memory peak | % of 384 MiB | Edge pids peak | `memory.events` oom / oom_kill | tmpfs | Result |
+|---|---|---|---|---|---|---|
+| 1 | 320.2 MB | 79.5 % | 75 | 0 / 0 | 6.2 of 32 MiB | pass |
+| 2 | 402.6 MB | 100 % | 105 | 0 / 0 (152 `max` events) | 10.4 MiB | **fail**; 83 of 384 checked sessions ended (EOF) |
+| 3 | 402.6 MB | 100 % | 127 | 62 / 9 | 14.6 MiB | **fail** |
+| 4 | 402.7 MB | 100 % | 145 | 173 / 21 | 18.7 MiB | fail (recorded) |
+| 5 | 402.7 MB | 100 % | 145 | 1936 / 31 | 22.9 MiB | fail (recorded) |
+
+Where the memory goes, from a focused run of one such step (fresh
+generation, `smaps_rollup` `Pss_Anon` by process): the 16-wide burst adds
+the auth process and 16 workers (20 MB) and 4 MB in the two login processes;
+the spread brings imap-login to 9 processes with 61 MB and pop3-login to 4
+with 21 MB. The edge's anonymous memory rose from 9.5 to 111.5 MB: **about
+100 MB for one generation with 77 sessions.** Login processes do not return
+heap they once used: 448 filler connections alone (no sessions) left 14 MB in
+the login processes after they closed, and closing 48 sessions released
+nothing measurable. Part of the step's cost is therefore the filler
+connections (about 20 MB); the rest is what a generation that served real
+logins keeps. A production generation that served the whole workload for
+days keeps the heap of its busiest hour in every login process that still
+holds a session, so this load is not the upper end.
+
+**Result: at 384 MiB, under this load, K_old = 1 < 3.** Without the filler
+share (about 20 MB per generation) K = 2 would still peak near 360–380 MB
+(89–94 %). The limits were not changed (stop rule); the figures go to the
+maintainer. Pids (145 at most) and the tmpfs (2.1 MiB plus 4.3 MiB per old
+generation, so it fills at K = 7) are not the bound; memory is.
 
 ### M3: material
 
@@ -291,10 +356,18 @@ K = 1–3 to pass and records K = 4 and 5.
   and kick of the measurement used it). Dovecot logs `Invalid authentication
   attempt to HTTP API` for the wrong key but no response line. This is
   Dovecot 2.4.5 behaviour, not the probe's.
+- **Two idle connections block it too** (first review of #48, same image):
+  with `process_limit 2` and `client_limit 1`, two TCP connections that send
+  nothing kept a right-key request from being answered for the 3 minutes
+  they were held; it was answered at once after they closed. No key and no
+  bug is needed for that.
 - **Design consequence (#40):** any peer that can reach the HTTP listener can
-  block reload, `who` and kick with two requests. The doveadm HTTP API is
-  therefore served only on a Unix socket that only the agent can open (file
-  permissions), not on a network listener, private or not. M4 asserts both
+  block reload, `who` and kick, with two refused requests or with two idle
+  connections. The doveadm HTTP API is therefore served only on a Unix
+  socket that only the agent can open (file permissions), not on a network
+  listener, private or not; and the agent itself must not leave connections
+  open on that socket (one request per connection, closed after the
+  answer). M4 asserts both
   behaviours: the 401 with the connection kept, and the documented hang
   (no answer within 10 s and one more busy `doveadm-server` process per
   request), the blocked API, and its recovery by a reload over the Unix
@@ -343,7 +416,8 @@ Each mutation made the named check fail; after the restore the check passed.
 | One session misattributed (edge and store) | M4 classification names the session | passes |
 | `proxyKick` with a probe that wrongly expects survival | kick check (3 sessions ended) | passes |
 | N1: same-size rewrite without raising the mtime | M3d: old password still used (`AUTHENTICATIONFAILED` for the new one) | used after raising the mtime by 1 s |
-| auth-worker `process_limit` 8, below the auth process's 16 connections (fix round) | M1 login burst after a reload: logins fail with `Temporary authentication failure` (up to five reloads; it failed at the second) | passes again with 16, two reloads |
+| No warm-up lookup after the reload (second fix round) | auth-client burst of 32 right after a reload: 3–16 lookups lost to worker drops in each of 3 trials (recorded, since this is Dovecot's behaviour) | with one answered lookup first: 32 of 32 in 3 trials |
+| auth-worker `process_limit` 8, below the auth process's 16 connections (fix rounds) | login burst after a reload (32 at once, up to five reloads): logins fail with `Temporary authentication failure` | M1's 16-wide burst passes again with 16, two reloads |
 
 The plan's wrong-key and missing-key refusals pass when the request keeps its
 connection; with `Connection: close` the check records the documented hang
@@ -363,14 +437,20 @@ instead (M4).
   failure.
 - **`base_dir` tmpfs.** The plan fixes a read-only root but no size for
   `base_dir`; the measurement used 16 MiB, which fills at K = 4. The
-  maintainer set 32 MiB (2026-12-06), which holds K = 5.
-- **K_old at the new limits is computed**, not measured locally, as the
-  maintainer decided; CI measures it on both architectures.
+  maintainer set 32 MiB (2026-12-06), which holds K = 6 and fills at K = 7.
+- **K_old at the new limits** was first computed (maintainer, 2026-12-06);
+  the first review found a missing term, and the second fix round measured
+  it once locally with the corrected load (K_old = 1). CI measures it on both
+  architectures.
 - **M2-CPU CPU per reload** includes the competitor, which runs in the same
   cgroup; the reload's own CPU time is taken from M1.
-- **Pinning check.** Each M2 step compares the login processes of the pinned
-  generation with the pids in `who`, so a generation counts as pinned only if
-  all of its login processes hold sessions.
+- **M2 load per generation (second fix round).** Each step starts its
+  generation with one 16-wide login burst (16 auth-workers, checked) and
+  spreads its other sessions over 8 imap-login and 3 pop3-login processes
+  with filler connections that are closed again; the window maxima are taken
+  before and after the fillers, not during them. Once the generation is old,
+  every login process it keeps must hold a session (`who`) and it must keep
+  at least 10 (g0 keeps 10–11); either miss fails the step.
 - **Wrong and missing key** are checked for an HTTP 401, not for any non-200
   outcome: a timeout is not a refusal. The `Connection: close` variants run
   last in M4, before the restart, because they block the API.
