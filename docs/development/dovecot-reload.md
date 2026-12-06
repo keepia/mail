@@ -24,12 +24,17 @@ round give:
   384 MiB, while the same reload without the kick reaches 98 %. This
   replaces the plan's budget p ≤ K_old − 2 with K_old ≥ 3.
 - **M1: the failed logins after an edge reload are a Dovecot 2.4.5 auth
-  limit, not a reload effect.** The auth process opens up to 16 auth-worker
-  connections even when the service's `process_limit` is lower; the
-  connections above the limit are never served and their logins fail after
-  about 10 s. From 16 up it stays within the limit. With `process_limit = 16`
-  (`main` since #46, now the fixture's) every burst passed, up to 48 logins
-  at once; the counter-proof with 8 fails again.
+  limit.** The auth process opens up to 16 auth-worker connections even when
+  the service's `process_limit` is lower; the connections above the limit
+  are never served and their logins fail after about 10 s. From 16 up it
+  stays within the limit, except in the window after a start or reload,
+  before its first worker has answered: a burst of lookups then opens more
+  connections than the limit at 16 too
+  ([M1](#m1-sessions-survive-edge-store-both-5-reloads-each)). With
+  `process_limit = 16` (`main` since #46, now the fixture's) every TLS login
+  burst passed, up to 48 at once; the counter-proof with 8 fails again. After
+  each reload the agent answers one lookup first (warm-up), which narrows the
+  window.
 - **M4: the unanswered key refusals come from `Connection: close`.** Dovecot
   2.4.5 answers a wrong or missing key with 401 on a connection the client
   keeps open, but never answers it when the request asks to close the
@@ -167,7 +172,8 @@ edge 162.5–168.2 MB, 33 pids (window max 37).
     warning, and the worker count equalled the limit (16, 20, 30).
 
   So the auth process of 2.4.5 may open up to 16 auth-worker connections
-  even when `process_limit` is lower, and stays within the limit from 16 up.
+  even when `process_limit` is lower, and stays within the limit from 16 up
+  except in the window after a start or reload (next bullets).
   The connections above the limit wait in the listener unserved, and the
   requests sent on them fail after about 10 s. A reload makes it likely
   because the new generation starts without workers, so a burst opens many
@@ -205,8 +211,11 @@ edge 162.5–168.2 MB, 33 pids (window max 37).
   lookup through the new generation's auth (and waits for its answer) before
   it reports the reload as applied; Dovecot 2.4.5 has no setting that bounds
   the auth process's worker connections (`doveconf -a` lists none besides
-  the service's `process_limit`). Logins that fall into the window get a
-  temporary failure and retry.
+  the service's `process_limit`). The warm-up narrows the window but does
+  not close it: lookups that arrive between the reload and the first
+  answered one can still open too many worker connections and lose logins.
+  Its value is that every later burst finds the limit learned. Logins that
+  fall into the window get a temporary failure and retry.
 
 ### M2-CPU (two busy loops per container, pinger on 64 sessions, 6 reloads per role)
 
@@ -269,6 +278,14 @@ generation), waits until it has drained, then reloads. Reloads happen only on
 need (material within 72 h of expiry, own leaf revoked, trust-anchor change).
 #39 and #40 implement the rule; it replaces the plan's generation budget
 p ≤ K_old − 2 with K_old ≥ 3.
+
+For #39/#40: `proxyKick` selects by username, so kicking the users of the
+old generation also ends their sessions in the current generation (a user
+with a phone session from last week and a laptop session from today loses
+both and reconnects both). The fixture's users have one session each, so M2
+cannot show this cost. This measurement used only `proxyKick` with user masks
+and did not look for a kick by destination or process; #39/#40 should check
+whether 2.4.5 offers one before accepting the cost on multi-device users.
 
 **M2 now (local run of the third fix round, arm64).** The K = 1 step starts
 its generation with a 16-wide login burst (16 auth-workers, checked) and
@@ -449,8 +466,12 @@ instead (M4).
 - **M2 load per generation (second fix round).** Each step starts its
   generation with one 16-wide login burst (16 auth-workers, checked) and
   spreads its other sessions over 8 imap-login and 3 pop3-login processes
-  with filler connections that are closed again; the window maxima are taken
-  before and after the fillers, not during them. Once the generation is old,
+  with filler connections that are closed again. The window maxima cover the
+  reload and the 16-wide burst, and then everything after the spread; they
+  exclude the spread phase itself, both the filler connections and the
+  transient of the 61 logins spread among them. The heap that phase leaves
+  behind stays in the login processes and is measured (the fillers inflate
+  it by about 14–20 MB per generation), so the figures err high. Once the generation is old,
   every login process it keeps must hold a session (`who`) and it must keep
   at least 10 (g0 keeps 10–11); either miss fails the step.
 - **Wrong and missing key** are checked for an HTTP 401, not for any non-200
