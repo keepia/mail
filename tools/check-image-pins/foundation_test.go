@@ -58,7 +58,7 @@ func TestDovecotCIInventory(t *testing.T) {
 			strings.Contains(step.Run, "for n in mail mail-postfix mail-unbound mail-olefy mail-sogo mail-dovecot; do") {
 			bundle = i
 		}
-		for _, script := range []string{"scripts/edge-password-test.sh", "scripts/edge-postfix-test.sh", "scripts/edge-test.sh"} {
+		for _, script := range []string{"scripts/edge-password-test.sh", "scripts/edge-postfix-test.sh", "scripts/edge-test.sh", "scripts/dovecot-reload-test.sh"} {
 			if strings.Contains(step.Run, script) {
 				if step.Env["KEEPIA_DOVECOT_TEST_IMAGE"] != verified {
 					t.Errorf("%s runs without the verified mail-dovecot ID", script)
@@ -72,7 +72,7 @@ func TestDovecotCIInventory(t *testing.T) {
 			t.Errorf("compose step %d starts Compose without KEEPIA_DOVECOT_IMAGE = %s", i, verified)
 		}
 	}
-	if load < 0 || verify <= load || bundle <= verify || len(users) != 3 {
+	if load < 0 || verify <= load || bundle <= verify || len(users) != 4 {
 		t.Fatalf("load, verify, then the Dovecot users: load=%d verify=%d bundle=%d users=%v", load, verify, bundle, users)
 	}
 	for script, i := range users {

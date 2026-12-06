@@ -207,7 +207,13 @@ edge 162.5–168.2 MB, 33 pids (window max 37).
     was starting;
   - CI on 5a211bc (per trial ok/drops/connect errors): amd64 24/6/2, 27/4/1,
     9/0/23; arm64 2/0/30, 1/0/31, 12/0/20, where nearly every lookup arrived
-    before the new auth process listened and none met the worker window.
+    before the new auth process listened and none met the worker window;
+  - CI on 7e3c8a0: amd64 4/0/28, 5/1/26, 4/0/28; arm64 13/0/19, 7/0/25,
+    5/0/27.
+
+  On the runners most post-reload lookup failures were `auth-client`
+  connect errors while the new auth process was starting, not worker drops.
+  Both are temporary failures for #40.
 - **A warm-up lookup does not close the window.** Locally a warm-up (one
   lookup answered first, then the same 32) passed 32 of 32 in 5 of 5 and 3
   of 3 trials, and a one-second pause 3 of 3. #48's second review repeated
@@ -221,8 +227,8 @@ edge 162.5–168.2 MB, 33 pids (window max 37).
 - **Open for #40:** how to bound or accept the post-reload window, for
   example a probe login through the protocol listeners after each reload, or
   accepting the temporary failures. Dovecot 2.4.5 has no setting that bounds
-  the auth process's worker connections (`doveconf -a` lists none besides
-  the service's `process_limit`); `service auth-worker { process_min_avail
+  the auth process's worker connections: `doveconf -a` lists none besides
+  the service's `process_limit`. `service auth-worker { process_min_avail
   = N }`, which starts workers with each generation, was not measured. The
   bound "auth-worker `process_limit` at least 16" stands.
 
@@ -315,17 +321,15 @@ a session and at least 10 must remain. Then the kick-then-reload step
 then the next M2 step without the kick as the counter-proof. Not measured
 at Q2's ceiling of 16 login processes per generation.
 
-| Step | CI arm64 (run 47681505464) | Local arm64 (OrbStack) | Result |
-|---|---|---|---|
-| K = 1 (g0's generation old, g1 current) | 288.1 MB = 71.5 %, 57 pids, tmpfs 6.2 MiB; `kernel` 14.0 MB, `sock` 40.5 MB | 320.7 MB = 79.7 %, 75 pids | pass |
-| Kick-then-reload (435 users of generation 0 in 9 `proxyKick` calls, generation 0 drained, reload, all 435 logged in again) | 297.6 MB = 73.9 %, 72 pids, tmpfs 10.4 MiB; g1's generation kept 12 pinned login processes | 301.2 MB = 74.8 %, 72 pids | pass |
-| Next M2 step without the kick (K = 2) | 402.6 MB = 99.99 %, 105 pids, 48 of 384 sessions ended | 402.6 MB = 99.99 %, 104 pids | fail (counter-proof) |
+| Step | CI amd64 (run 47690339866) | CI arm64 (runs 47681505464, 47690339866) | Local arm64 (OrbStack) | Result |
+|---|---|---|---|---|
+| K = 1 (g0's generation old, g1 current) | 291.5 MB = 72.4 %, 58 pids; `kernel` 14.5 MB, `sock` 39.5 MB | 288.1–288.7 MB = 71.5–71.7 %, 57–58 pids, tmpfs 6.2 MiB; `kernel` 14.0–14.2 MB, `sock` 38.8–40.5 MB | 320.7 MB = 79.7 %, 75 pids | pass |
+| Kick-then-reload (435 users of generation 0 in 9 `proxyKick` calls, generation 0 drained, reload, all 435 logged in again) | 301.8 MB = 75.0 %, 73 pids; g1's generation kept 13 pinned login processes | 296.3–297.6 MB = 73.6–73.9 %, 72 pids, tmpfs 10.4 MiB; 12 pinned login processes | 301.2 MB = 74.8 %, 72 pids | pass |
+| Next M2 step without the kick (K = 2) | 402.7 MB = 100 %, 105 pids, 3 OOM kills | 400.7–402.6 MB = 99.5–99.99 %, 104–105 pids | 402.6 MB = 99.99 %, 104 pids | fail (counter-proof) |
 
-amd64 has no valid M2 figure yet: in every CI run so far the fixture's edge
-gate (32 MiB then) died under the K = 1 load (see below); the figures follow
-from CI. OrbStack does not charge kernel and socket memory to the cgroup
-(`kernel` and `sock` read 0 locally), the runners' kernels do; the local
-column therefore omits them.
+OrbStack does not charge kernel and socket memory to the cgroup (`kernel`
+and `sock` read 0 locally), the runners' kernels do; the local column
+therefore omits them.
 
 **The fixture's gates (finding for #44).** In CI the edge gate, at the
 production-like 32 MiB with `GOMEMLIMIT 24MiB`, was gone after the K = 1
@@ -337,9 +341,12 @@ at 256 MiB (`GOMEMLIMIT 192MiB`) now, the script asserts in every M2 step
 and at each phase start that every gate runs and was not OOM-killed, records
 the edge gate's memory peak with its `sock` share, and prints the gates'
 state and logs on failure. #44 should check the production gate's limit
-against 64 slow 1 MiB fetches; the edge gate's peak in CI is the figure for
-that. Locally (no socket memory charged) the edge gate peaked at 13–18 MB
-through M2 and its counter-proofs.
+against 64 slow 1 MiB fetches. In CI (run 47690339866, fixture gate at
+256 MiB) the edge gate's lifetime memory peak was **40.9 MB on amd64 and
+35.7 MB on arm64**, both above the production gate's 32 MiB (33.5 MB); its
+`sock` share at the M2 evaluation points was 7.5–8.8 MB (the peak itself is
+not split by phase). Locally (no socket memory charged) the edge gate peaked
+at 13–18 MB through M2 and its counter-proofs.
 
 **K_old = 1 measured.** In the second fix round's local run with the same load,
 K = 2 reached the limit (402.6 MB) with 83 of 384 sessions ended, and K = 3
@@ -381,7 +388,18 @@ above is authoritative.
   stay, new connections still get public leaf B, and sessions continue.
 - (d) `users` and `master` replaced atomically are used without a reload; the
   store neither reloads nor restarts. N1: an equal-size rewrite in the same
-  second is used once its mtime is raised by 1 s.
+  second is used once its mtime is raised by 1 s. The script logs in until
+  the new password is accepted, starting retries for up to 3 s, and records
+  the time. In the local run on the main-built image: new user password
+  0.028 s, new master password 0.024 s; the raised-mtime rewrite only at
+  **4.0 s**: the first login, right after the write, still met the old file
+  and was refused, and a refusal costs the store's `auth_failure_delay`
+  (2 s) before the retry is accepted. One CI run on amd64 failed this way
+  before the retry existed (one immediate attempt). **For #40:** a client
+  that logs in right after a `users` change can be refused once (the file is
+  reread at most once a second) and then waits out the failure delay; the
+  data latency the agent should assume is about 1 s plus one failure delay,
+  about 3–4 s.
 - (e) Starting from one generation with its own sessions (see Deviations):
   a mismatched leaf and key (TLS reset or EOF) and a garbled public certificate
   (store login `UNAVAILABLE`): in both cases the marker advances although new

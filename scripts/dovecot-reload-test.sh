@@ -17,6 +17,18 @@ set -euo pipefail
 : "${KEEPIA_DOVECOT_TEST_IMAGE:?set the verified mail-dovecot image ID}"
 : "${KEEPIA_GATE_TEST_IMAGE:?set the verified Keepia image ID}"
 cd "$(dirname "$0")/.."
+# Both images by their verified ID (sha256:<64 hex>), never a tag: the
+# source-built mail-dovecot and the Keepia image (#50).
+for id in "$KEEPIA_DOVECOT_TEST_IMAGE" "$KEEPIA_GATE_TEST_IMAGE"; do
+	id_hex=${id#sha256:}
+	case "$id ${#id_hex}" in
+	sha256:*' 64') ;;
+	*) id_hex=x ;;
+	esac
+	case $id_hex in
+	*[!0-9a-f]*) echo "expected a verified image ID (sha256:<64 hex>), got $id" >&2; exit 1 ;;
+	esac
+done
 dimg=$KEEPIA_DOVECOT_TEST_IMAGE
 gimg=$KEEPIA_GATE_TEST_IMAGE
 fixture=scripts/testdata/dovecot-reload
@@ -1213,30 +1225,59 @@ put_users() {
 			'umask 077; cat >/v/users.tmp && chmod 0440 /v/users.tmp && touch -d "@$1" /v/users.tmp && mv -f /v/users.tmp /v/users' _ "$2"
 }
 login_as() { ctl "$(cmd --arg u "$1" --arg pw "$2" '{cmd:"login",users:[$u],password:$pw}')" | jq -r .result; }
+# login_poll <user> <password>: logs in until the answer is OK, starting
+# retries for up to 3 s (the passwd-file is reread at most once a second;
+# design 3). A refused attempt takes the store's 2 s auth_failure_delay, so
+# an OK can come at up to about 5 s. Sets $login_answer (the last answer)
+# and $login_s (seconds until OK, or until it gave up); status 0 on OK.
+login_poll() {
+	local start=$EPOCHREALTIME
+	while :; do
+		login_answer=$(login_as "$1" "$2")
+		login_s=$(jq -n --argjson a "$start" --argjson b "$EPOCHREALTIME" '($b - $a) * 1000 | round / 1000')
+		[ "$login_answer" != OK ] || return 0
+		jq -e --argjson s "$login_s" '$s >= 3' <<<null >/dev/null && return 1
+		sleep 0.1
+	done
+}
 m3d() {
-	local t0 p1 p2 p3 m2 t s0
+	local t0 p1 p2 p3 m2 s0
 	t0=$(date +%s)
 	s0=$(ctl '{"cmd":"greeting","target":"store"}' | jq -c '{t,s}')
 	p1=$(rand_hex) p2=$(rand_hex) p3=$(rand_hex)
 	put_users "$p1" "$t0"
-	if [ "$(login_as s063@example.org "$p1")" = OK ]; then pass "M3d: new user password used without a reload"; else fail "M3d: new password refused"; fi
+	if login_poll s063@example.org "$p1"; then
+		pass "M3d: new user password used without a reload (after $login_s s)"
+	else
+		fail "M3d: new password refused for $login_s s (last answer: $login_answer)"
+	fi
+	result "M3d: new user password took $login_s s"
 	# Master data: a new master password for keepia-probe.
 	m2=$(rand_hex)
 	local mh
 	mh=$(docker run --rm --pull never --network none --entrypoint doveadm "$dimg" -O pw -s SSHA256 -p "$m2")
 	printf 'keepia-proxy:%s::::::\nkeepia-probe:%s::::::\n' "$master_hash" "$mh" | put "$p-store-agent" master 65532:1000 0440
-	if [ "$(login_as 's000@example.org*keepia-probe' "$m2")" = OK ]; then pass "M3d: new master password used without a reload"; else fail "M3d: new master password refused"; fi
-	# N1: the same size within the same second. The counter-proof first:
-	# the mtime is not raised, so the cached file stays in use.
-	put_users "$p2" "$t0"
-	t=$(login_as s063@example.org "$p2")
-	if [ "$t" = OK ]; then
-		fail "counter-proof N1 without raised mtime: the new password was used"
+	if login_poll 's000@example.org*keepia-probe' "$m2"; then
+		pass "M3d: new master password used without a reload (after $login_s s)"
 	else
-		proof "N1 rewrite (same size, same second) without raising the mtime → M3d fails (login: $t)"
+		fail "M3d: new master password refused for $login_s s (last answer: $login_answer)"
+	fi
+	# N1: the same size within the same second. The counter-proof first:
+	# the mtime is not raised, so the cached file stays in use for the
+	# whole bound.
+	put_users "$p2" "$t0"
+	if login_poll s063@example.org "$p2"; then
+		fail "counter-proof N1 without raised mtime: the new password was used after $login_s s"
+	else
+		proof "N1 rewrite (same size, same second) without raising the mtime → M3d fails for $login_s s (login: $login_answer)"
 	fi
 	put_users "$p3" $((t0 + 1))
-	if [ "$(login_as s063@example.org "$p3")" = OK ]; then pass "M3d N1: same-size rewrite with the mtime raised by 1 s is used"; else fail "M3d N1: raised mtime not used"; fi
+	if login_poll s063@example.org "$p3"; then
+		pass "M3d N1: same-size rewrite with the mtime raised by 1 s is used (after $login_s s)"
+		result "M3d: raised-mtime rewrite took $login_s s"
+	else
+		fail "M3d N1: raised mtime not used for $login_s s (last answer: $login_answer)"
+	fi
 	if [ "$(ctl '{"cmd":"greeting","target":"store"}' | jq -c '{t,s}')" = "$s0" ]; then pass "M3d: store neither reloaded nor restarted"; else fail "M3d: store marker or token changed"; fi
 }
 
