@@ -473,7 +473,7 @@ func (d *driver) api(ctx context.Context, q request) (reply, error) {
 		defer cancel()
 	}
 	start := time.Now()
-	res, err := doveadmCall(ctx, a, key, q.Name, params)
+	res, err := doveadmCallConn(ctx, a, key, q.Name, params, q.KeepAlive)
 	r := reply{"status": res.Status, "kind": res.Kind, "data": res.Data, "seconds": time.Since(start).Seconds()}
 	if err != nil {
 		r["transport_error"] = err.Error()

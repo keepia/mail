@@ -34,6 +34,9 @@ type request struct {
 	Body     string   `json:"body"`
 	Size     int      `json:"size"`
 	Flip     bool     `json:"flip"`
+	// KeepAlive sends the doveadm API request without "Connection:
+	// close" (api command).
+	KeepAlive bool `json:"keepalive"`
 }
 
 type reply map[string]any

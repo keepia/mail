@@ -24,9 +24,18 @@ type apiResult struct {
 	Data   json.RawMessage `json:"data,omitempty"`
 }
 
-// doveadmCall posts one command. key "" sends no Authorization header.
-// Redirects are refused and no proxy or compression is used.
+// doveadmCall posts one command with "Connection: close". key "" sends no
+// Authorization header. Redirects are refused and no proxy or compression
+// is used.
 func doveadmCall(ctx context.Context, addr, key, command string, params map[string]any) (apiResult, error) {
+	return doveadmCallConn(ctx, addr, key, command, params, false)
+}
+
+// doveadmCallConn is doveadmCall; keepAlive leaves out "Connection: close".
+// Dovecot 2.4.5 never answers a refused (401) request that asks to close
+// the connection, and the doveadm process stays busy with it
+// (dovecot-reload.md, M4).
+func doveadmCallConn(ctx context.Context, addr, key, command string, params map[string]any, keepAlive bool) (apiResult, error) {
 	if params == nil {
 		params = map[string]any{}
 	}
@@ -48,7 +57,7 @@ func doveadmCall(ctx context.Context, addr, key, command string, params map[stri
 	if key != "" {
 		req.Header.Set("Authorization", "X-Dovecot-API "+base64.StdEncoding.EncodeToString([]byte(key)))
 	}
-	tr := &http.Transport{Proxy: nil, DisableCompression: true, DisableKeepAlives: true,
+	tr := &http.Transport{Proxy: nil, DisableCompression: true, DisableKeepAlives: !keepAlive,
 		DialContext: (&net.Dialer{Timeout: 5 * time.Second}).DialContext}
 	defer tr.CloseIdleConnections()
 	client := &http.Client{Transport: tr, CheckRedirect: func(*http.Request, []*http.Request) error {

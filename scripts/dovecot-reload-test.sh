@@ -20,6 +20,11 @@ cd "$(dirname "$0")/.."
 dimg=$KEEPIA_DOVECOT_TEST_IMAGE
 gimg=$KEEPIA_GATE_TEST_IMAGE
 fixture=scripts/testdata/dovecot-reload
+# Edge limits (maintainer, #2, 2026-12-06): 384 MiB, pids 200, and a
+# 32 MiB base_dir tmpfs, where every generation keeps a configuration dump.
+edge_mem=384m
+edge_pids=200
+base_dir_size=32m
 p="keepia-reload-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
 failures=0
 containers=()
@@ -208,7 +213,7 @@ setup() {
 
 	dovecot_create store "$sn" "$store_ip" 512m 256
 	dovecot_create sink "$kn" "$sink_ip" 2g 1024
-	dovecot_create edge "$en" "$edge_ip" 256m 160
+	dovecot_create edge "$en" "$edge_ip" "$edge_mem" "$edge_pids"
 	docker create --name "$p-driver" --pull never --network "$p-edge" --ip "$driver_edge" --user 65532:65532 \
 		--cap-drop ALL --security-opt no-new-privileges:true --read-only --memory 1g --pids-limit 256 \
 		--tmpfs /tmp:rw,size=8m,mode=1777 -v "$p-state:/state:ro" -v "$p-bin:/probe:ro" \
@@ -301,7 +306,7 @@ write_store_conf() {
 }
 # dovecot_static <yes|no>: the static dovecot.conf with shutdown_clients.
 dovecot_static() {
-	sed -e "s/@EDGE@/$edge_ip/g" -e "s/@SHUTDOWN@/$1/" "$fixture/edge.conf" | put "$p-edge-static" dovecot.conf 0:0 0444
+	sed -e "s/@EDGE@/$edge_ip/g" -e "s/@SHUTDOWN@/$1/" -e "s/@AUTH_WORKERS@/${2:-16}/" "$fixture/edge.conf" | put "$p-edge-static" dovecot.conf 0:0 0444
 	sed -e "s/@LISTEN@/$store_ip/g" -e "s/@GATE@/$store_gate/" -e "s/@SHUTDOWN@/$1/" -e 's/@IMAP_CLIENT_LIMIT@/1/' \
 		"$fixture/store.conf" | put "$p-store-static" dovecot.conf 0:0 0444
 	sed -e "s/@LISTEN@/$sink_ip/g" -e "s/@GATE@/$sink_gate/" -e "s/@SHUTDOWN@/$1/" -e 's/@IMAP_CLIENT_LIMIT@/64/' \
@@ -318,7 +323,7 @@ dovecot_create() {
 	docker create --name "$p-$role" --pull never --network "$p-$role" --ip "$3" --user 1000:1000 \
 		--cap-drop ALL --cap-add SYS_CHROOT --security-opt no-new-privileges:true --read-only \
 		--memory "$4" --memory-swap "$4" --pids-limit "$5" --cpus 2 \
-		--tmpfs /run/dovecot:uid=1000,gid=1000,mode=0700,size=16m --tmpfs /tmp:uid=1000,gid=1000,mode=0700,size=16m \
+		--tmpfs /run/dovecot:uid=1000,gid=1000,mode=0700,size="$base_dir_size" --tmpfs /tmp:uid=1000,gid=1000,mode=0700,size=16m \
 		-v "$p-$role-static:/etc/dovecot:ro" -v "$p-$role-agent:/var/lib/keepia/$dir:ro" "${mail[@]}" \
 		"$dimg" sh /etc/dovecot/keepia-dovecot-start >/dev/null
 	containers+=("$p-$role")
@@ -478,7 +483,7 @@ phase_workload() {
 	result "workload opened in $((SECONDS - t0)) s; edge mem=$(val "$se" '."memory.current"') window_max=$(val "$se" .window_max_memory) pids=$(val "$se" '."pids.current"') window_max_pids=$(val "$se" .window_max_pids) procs=$(val "$se" -c .by_generation) memory.stat=$(val "$se" -c '."memory.stat"')"
 	result "workload store mem=$(val "$ss" '."memory.current"') pids=$(val "$ss" '."pids.current"') procs=$(val "$ss" -c .by_generation)"
 	result "per-session edge memory: $(jq -n --argjson a "$(val "$base_snap_edge" '."memory.current"')" --argjson b "$(val "$se" '."memory.current"')" '(($b - $a) / 512 / 1024) | floor') KiB"
-	result "auth-worker processes after the login burst (cap 8): $(val "$se" '[.processes[] | select(.name == "auth-worker")] | length'); window pids max $(val "$se" .window_max_pids)"
+	result "auth-worker processes after the login burst (cap 16): $(val "$se" '[.processes[] | select(.name == "auth-worker")] | length'); window pids max $(val "$se" .window_max_pids)"
 	g0_snap_edge=$se
 	expect_ok "workload check" '{"cmd":"check"}' || true
 }
@@ -555,6 +560,37 @@ phase_marker() {
 		proof "marker unchanged → new-marker check fails (generation $gen runs, greeting still $(val "$r" .t), expected $want)"
 	fi
 	if reload_to edge; then pass "new-marker check restored: marker $(val "$r" .t) after $(val "$r" .since_reload)s"; else fail "new-marker restore: $r"; fi
+	burst_proof
+}
+
+# burst_ok: 16 concurrent logins right after an edge reload (M1's burst).
+burst_ok() {
+	local rc=0
+	reload_to edge || return 1
+	r=$(ctl "$(cmd --argjson u "$(jq -sc add <(uj s 46 53) <(uj k 477 484))" '{cmd:"open",proto:"imap",group:"burst",users:$u}')") || rc=1
+	ctl '{"cmd":"close","group":"burst"}' >/dev/null
+	return $rc
+}
+# burst_proof: auth-worker process_limit 8, below the auth process's 16
+# worker connections, makes M1's login burst fail; 16 passes again. The
+# failure depends on timing (how many workers are busy when the burst
+# arrives), so up to five reloads.
+burst_proof() {
+	local i hit=""
+	dovecot_static no 8
+	for i in 1 2 3 4 5; do
+		if ! burst_ok; then
+			hit="attempt $i: $(val "$r" -c '{opened,failed,first:.failures[0].err}')"
+			break
+		fi
+	done
+	if [ -n "$hit" ]; then
+		proof "auth-worker process_limit 8 → M1 login burst after a reload fails ($hit)"
+	else
+		fail "counter-proof auth-worker process_limit 8: five bursts after reloads passed"
+	fi
+	dovecot_static no
+	if burst_ok && burst_ok; then pass "M1 login burst restored with process_limit 16 (two reloads)"; else fail "M1 login burst after restoring 16: $r"; fi
 }
 
 # M2-CPU: the same under two CPU-bound loops in each container's cgroup.
@@ -710,8 +746,12 @@ phase_m2() {
 		if m2_step "K=$k" "g$k" "$k"; then
 			pass "M2 K=$k: peaks ≤ 90 % of the limits, no OOM, no pids events, no restart, sessions and LMTP intact"
 			[ "$stop" = 1 ] || kold=$k
-		else
+		elif [ "$k" -le 3 ]; then
 			fail "M2 K=$k: criterion missed"
+			stop=1
+		else
+			# Beyond the required K_old = 3: a figure, not a failure.
+			result "M2 K=$k: criterion missed (above the required 3)"
 			stop=1
 		fi
 		gen_of_group[g$k]=${last_gen[edge]}
@@ -773,10 +813,10 @@ phase_m2_proofs() {
 	else
 		proof "pids limit at baseline+1 ($((base + 1))) → M2 fails"
 	fi
-	docker update --pids-limit 160 "$p-edge" >/dev/null
+	docker update --pids-limit "$edge_pids" "$p-edge" >/dev/null
 	m2_recover cppids
 	m2_baseline
-	if m2_step "pids-limit restored" cppids2 1; then pass "M2 passes again with pids limit 160"; else fail "M2 after restoring the pids limit"; fi
+	if m2_step "pids-limit restored" cppids2 1; then pass "M2 passes again with pids limit $edge_pids"; else fail "M2 after restoring the pids limit"; fi
 	m2_unwind_group cppids2
 	lim=$((peak - 1048576))
 	docker update --memory "$lim" --memory-swap "$lim" "$p-edge" >/dev/null
@@ -786,10 +826,10 @@ phase_m2_proofs() {
 	else
 		proof "memory limit just below the peak ($lim, peak $peak) → M2 fails"
 	fi
-	docker update --memory 256m --memory-swap 256m "$p-edge" >/dev/null
+	docker update --memory "$edge_mem" --memory-swap "$edge_mem" "$p-edge" >/dev/null
 	m2_recover cpmem
 	m2_baseline
-	if m2_step "memory-limit restored" cpmem2 1; then pass "M2 passes again with 256 MiB"; else fail "M2 after restoring the memory limit"; fi
+	if m2_step "memory-limit restored" cpmem2 1; then pass "M2 passes again with $edge_mem"; else fail "M2 after restoring the memory limit"; fi
 	m2_unwind_group cpmem2
 }
 # m2_unwind_group <group>: close it and wait until its generation is gone.
@@ -1068,7 +1108,7 @@ phase_m4() {
 
 	# Close every session first, so that the kick step pins only its own
 	# three generations: each pinned generation keeps a configuration dump
-	# in the edge's 16 MiB base_dir tmpfs, and four fill it (M2).
+	# in the edge's base_dir tmpfs (M2).
 	ctl '{"cmd":"close"}' >/dev/null
 	unwind_old edge
 	unwind_old store
@@ -1113,17 +1153,45 @@ phase_m4() {
 		fail "M4 lag: $r"
 	fi
 
-	# Wrong and missing keys last: on 2.4.5 such a request got no answer
-	# and kept its doveadm process (client_limit 1), so the API can stay
-	# blocked until the restart below.
+	# Wrong and missing keys. A request that keeps the connection open is
+	# refused with 401. Dovecot 2.4.5 never answers a refused request that
+	# asks to close the connection ("Connection: close", as HTTP/1.0 does)
+	# and keeps its doveadm process busy with it (client_limit 1), so two of
+	# them block the API until a reload or restart (dovecot-reload.md, M4).
+	# They run last, before the restart below.
+	local n0 n1
 	for key in wrong none; do
-		r=$(ctl "$(cmd --arg k "$key" '{cmd:"api",target:"edge",name:"who",key:$k,timeout:90}')")
+		r=$(ctl "$(cmd --arg k "$key" '{cmd:"api",target:"edge",name:"who",key:$k,keepalive:true,timeout:10}')")
 		# A refusal is an HTTP answer (401), not a timeout or a dropped connection.
-		if [ "$(val "$r" .status)" = 401 ]; then pass "M4 $key key refused ($(val "$r" -c '{status,kind}'))"; else fail "M4 $key key not refused with 401: $(val "$r" -c '{status,seconds,transport_error}')"; fi
-		echo "RESULT M4 edge processes after the $key key: $(val "$(snap edge)" -c .by_generation)"
+		if [ "$(val "$r" .status)" = 401 ]; then pass "M4 $key key refused ($(val "$r" -c '{status,seconds}'))"; else fail "M4 $key key not refused with 401: $(val "$r" -c '{status,seconds,transport_error}')"; fi
+	done
+	expect_ok "M4 who with the key after the refusals" '{"cmd":"who","target":"edge"}' || true
+	for key in wrong none; do
+		n0=$(val "$(snap edge)" '[.processes[] | select(.name == "doveadm-server")] | length')
+		r=$(ctl "$(cmd --arg k "$key" '{cmd:"api",target:"edge",name:"who",key:$k,timeout:10}')")
+		n1=$(val "$(snap edge)" '[.processes[] | select(.name == "doveadm-server")] | length')
+		if [ "$(val "$r" .status)" = 0 ] && [ "$n1" -gt "$n0" ]; then
+			pass "M4 $key key with Connection: close: no answer within $(val "$r" .seconds) s, doveadm-server processes $n0 → $n1 (Dovecot 2.4.5, documented)"
+		else
+			fail "M4 $key key with Connection: close: not the documented behaviour: $(val "$r" -c '{status,seconds,transport_error}'), doveadm-server $n0 → $n1"
+		fi
 	done
 	r=$(ctl '{"cmd":"api","target":"edge","name":"who","key":"good","timeout":10}')
-	echo "RESULT M4 who with the key after the wrong and missing keys: $(val "$r" -c '{status,kind,seconds,transport_error}')"
+	if [ "$(val "$r" .kind)" != doveadmResponse ]; then
+		pass "M4 the API is blocked after two unanswered refusals ($(val "$r" -c '{status,seconds,transport_error}'))"
+	else
+		fail "M4 the API still answers after two unanswered refusals"
+	fi
+	# A reload over the Unix socket (the agent's path) starts a new doveadm
+	# service; the stuck processes stay in the old generation.
+	docker exec "$p-edge" doveadm reload
+	if r=$(ctl '{"cmd":"api","target":"edge","name":"who","key":"good","timeout":10}') && [ "$(val "$r" .kind)" = doveadmResponse ]; then
+		pass "M4 the API answers again after a reload over the Unix socket"
+	else
+		# No retry loop: the new generation's listener is up once the
+		# command returns; a miss is recorded.
+		fail "M4 the API after a reload over the Unix socket: $(val "$r" -c '{status,seconds,transport_error}')"
+	fi
 
 	# Restart: a new S; classification starts again from generation 0.
 	s0=$(ctl '{"cmd":"greeting","target":"edge"}' | jq -r .s)
