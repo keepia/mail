@@ -218,6 +218,8 @@ func (d *driver) handle(ctx context.Context, q request) (reply, error) {
 		return reply{"status": res.Status, "kind": res.Kind, "data": res.Data}, err
 	case "kick-check":
 		return d.kickCheck(ctx, q)
+	case "kick-gen":
+		return d.kickGen(ctx, q)
 	case "lmtp-hold":
 		return d.lmtpHold(ctx, q)
 	case "lmtp-finish":
@@ -870,4 +872,58 @@ func (d *driver) waitEnded(ctx context.Context, q request) (reply, error) {
 		s.close()
 	}
 	return reply{"ended": len(ss), "latest_after_reload_seconds": latest.Seconds(), "reasons": reasons}, nil
+}
+
+// kickGen kicks, with proxyKick in batches of 50 usernames, every user
+// whose edge session the classification (design 4) puts in generation
+// q.Gen: the agent's kick-then-reload rule (maintainer, #2, 2026-12-06).
+// proxyKick is by username, so it also ends that user's sessions in other
+// generations; the fixture's users have one session each. The reply lists
+// the kicked users by the protocol of the driver's session.
+func (d *driver) kickGen(ctx context.Context, q request) (reply, error) {
+	start, err := d.currentStart(ctx, "edge")
+	if err != nil {
+		return nil, err
+	}
+	rows, err := d.who(ctx, "edge")
+	if err != nil {
+		return nil, err
+	}
+	t := d.trackers["edge"]
+	set := map[string]bool{}
+	for _, r := range rows {
+		if t.classify(start, newIdentity(start, r["pid"], r["username"], r["ip"])) == q.Gen {
+			set[r["username"]] = true
+		}
+	}
+	users := make([]string, 0, len(set))
+	for u := range set {
+		users = append(users, u)
+	}
+	slices.Sort(users)
+	a, err := d.addr("edge", 8080)
+	if err != nil {
+		return nil, err
+	}
+	batches := 0
+	for i := 0; i < len(users); i += 50 {
+		res, err := doveadmCall(ctx, a, d.key, "proxyKick", map[string]any{"mask": users[i:min(i+50, len(users))]})
+		if err != nil {
+			return nil, err
+		}
+		if res.Kind != "doveadmResponse" {
+			return reply{"kind": res.Kind, "data": res.Data}, fmt.Errorf("proxyKick answered %s", res.Kind)
+		}
+		batches++
+	}
+	byProto := map[string][]string{"imap": {}, "pop3": {}}
+	for _, s := range d.sessions {
+		if set[s.user] {
+			byProto[s.proto] = append(byProto[s.proto], s.user)
+		}
+	}
+	for _, l := range byProto {
+		slices.Sort(l)
+	}
+	return reply{"kicked": len(users), "batches": batches, "who_rows": len(rows), "imap": byProto["imap"], "pop3": byProto["pop3"]}, nil
 }

@@ -12,14 +12,17 @@ changes production: the fixture configurations live in
 failed in part. The maintainer's decisions on #2 (2026-12-06) and the fix
 round give:
 
-- **M2: K_old = 2 measured at 256 MiB; K_old = 1 measured at the new edge
-  limits** (384 MiB, pids 200, 32 MiB `base_dir` tmpfs, auth-worker 16, as
-  on `main`) with the corrected M2 load: each pinned generation starts 16
-  auth-workers and keeps 8–11 login processes, and costs about 100 MB
-  ([figures](#old-generations-at-the-new-limits)). **K_old ≥ 3 does not hold
-  at 384 MiB.** The first fix round's computed K_old = 4 left out the login
-  processes a generation keeps. One local run (arm64); CI runs the same
-  step on both architectures.
+- **M2: K_old = 1 at the edge limits of 384 MiB, pids 200, 32 MiB
+  `base_dir` tmpfs, auth-worker 16** (as on `main`), measured with a
+  realistic load: each pinned generation starts 16 auth-workers, keeps 10–12
+  login processes and costs about 100 MB
+  ([figures](#old-generations-at-the-new-limits)). **Maintainer decision
+  (#2, 2026-12-06): keep these limits with a budget of one old generation.
+  Before a reload, if an older generation still holds sessions, the agent
+  kicks that generation's sessions first, then reloads** (#39, #40). M2
+  requires K_old ≥ 1 and measures kick-then-reload: K stays 1 at 74 % of
+  384 MiB, while the same reload without the kick reaches 98 %. This
+  replaces the plan's budget p ≤ K_old − 2 with K_old ≥ 3.
 - **M1: the failed logins after an edge reload are a Dovecot 2.4.5 auth
   limit, not a reload effect.** The auth process opens up to 16 auth-worker
   connections even when the service's `process_limit` is lower; the
@@ -258,56 +261,55 @@ on as a signal.
 Edge 384 MiB (402,653,184 bytes; 90 % = 362.4 MB), pids 200 (90 % = 180),
 `base_dir` tmpfs 32 MiB, auth-worker `process_limit` 16.
 
-**The first fix round computed K_old = 4; that computation left out a term.**
-It took the measured cost of a pinned generation from the runs above, whose
-steps pinned only 4 login processes per generation (the `process_min_avail`
-pair of each service) and started 8 auth-workers. A generation that served
-the workload keeps about as many login processes as g0 (7 + 3 to 4 here;
-ceil(512 / 64) + POP3) as long as one session per process lives, and Q2's
-ceiling is 12 + 4. With 1.3 MB and 1 pid per added login process (idle
-`imap-login`/`pop3-login` of this image, `smaps_rollup`; a lower bound, since
-an edge login process also holds client TLS state):
+**Decision (maintainer, #2, 2026-12-06):** keep 384 MiB, pids 200 and the
+32 MiB tmpfs, with a budget of **one old generation**. Before a reload, if an
+older generation than the current one still holds sessions, the agent kicks
+that generation's sessions (the clients reconnect into the current
+generation), waits until it has drained, then reloads. Reloads happen only on
+need (material within 72 h of expiry, own leaf revoked, trust-anchor change).
+#39 and #40 implement the rule; it replaces the plan's generation budget
+p ≤ K_old − 2 with K_old ≥ 3.
 
-- about 10 login processes per generation (6 more than measured): K = 3:
-  313.2 + 3 × 6 × 1.3 = 336.6 MB = 83.6 %; K = 4: 351.0 + 4 × 6 × 1.3 =
-  382.2 MB = 94.9 % (fail): **K_old = 3**;
-- Q2's ceiling, 16 per generation: K = 3: 313.2 + (6 + 3 × 12) × 1.3 =
-  367.8 MB = 91.3 % (fail): **K_old = 2**.
+**M2 now (local run of the third fix round, arm64).** The K = 1 step starts
+its generation with a 16-wide login burst (16 auth-workers, checked) and
+spreads 48 IMAP and 13 POP3 sessions over 8 + 3 login processes (filler
+connections, closed again; maxima taken before and after them); once old,
+every login process of the generation must hold a session and at least 10
+must remain. Then the kick-then-reload step, then the reload without the
+kick as the counter-proof.
 
-**Measured with the corrected M2 load (second fix round, one local run,
-arm64): K_old = 1.** Each step now starts its generation with a 16-wide
-login burst (16 auth-workers, checked) and spreads 48 IMAP and 13 POP3
-sessions over 8 + 3 login processes (filler connections, closed again);
-once old, the generation kept 11, 11, 8, 7 and 8 login processes, every one
-with a session.
-
-| K old | Edge memory peak | % of 384 MiB | Edge pids peak | `memory.events` oom / oom_kill | tmpfs | Result |
+| Step | Edge memory peak | % of 384 MiB | Edge pids peak | oom / oom_kill | Edge tmpfs | Result |
 |---|---|---|---|---|---|---|
-| 1 | 320.2 MB | 79.5 % | 75 | 0 / 0 | 6.2 of 32 MiB | pass |
-| 2 | 402.6 MB | 100 % | 105 | 0 / 0 (152 `max` events) | 10.4 MiB | **fail**; 83 of 384 checked sessions ended (EOF) |
-| 3 | 402.6 MB | 100 % | 127 | 62 / 9 | 14.6 MiB | **fail** |
-| 4 | 402.7 MB | 100 % | 145 | 173 / 21 | 18.7 MiB | fail (recorded) |
-| 5 | 402.7 MB | 100 % | 145 | 1936 / 31 | 22.9 MiB | fail (recorded) |
+| K = 1 (g0's generation old, g1 current) | 319.7 MB | 79.4 % | 75 | 0 / 0 | 6.2 of 32 MiB | pass |
+| Kick-then-reload (435 users of generation 0 kicked in 9 `proxyKick` calls, generation 0 drained, reload, all 435 logged in again; g1's generation old) | 299.2 MB | 74.3 % | 72 | 0 / 0 | 10.4 MiB | pass: only g1's and the new generation have processes, g1's sessions and the 435 again work, held LMTP 250 |
+| Reload without the kick (K = 2) | 396.1 MB | 98.4 % | 104 | 0 / 0 | 14.6 MiB | fail (counter-proof) |
+
+g1's generation kept 12 login processes, every one with a session (required:
+10; g0 has 10). The store stayed below 76 MB of 512 MiB throughout. After the
+unwind, pids returned to the baselines (11, 7).
+
+**K_old = 1 measured.** In the second fix round's run with the same load,
+K = 2 reached the limit (402.6 MB) with 83 of 384 sessions ended, and K = 3
+to 5 OOM-killed 9 to 31 processes; M2 now stops at the counter-proof instead
+of measuring K ≥ 3, so that no later check depends on sessions an OOM kill
+may end.
 
 Where the memory goes, from a focused run of one such step (fresh
 generation, `smaps_rollup` `Pss_Anon` by process): the 16-wide burst adds
 the auth process and 16 workers (20 MB) and 4 MB in the two login processes;
 the spread brings imap-login to 9 processes with 61 MB and pop3-login to 4
-with 21 MB. The edge's anonymous memory rose from 9.5 to 111.5 MB: **about
-100 MB for one generation with 77 sessions.** Login processes do not return
-heap they once used: 448 filler connections alone (no sessions) left 14 MB in
-the login processes after they closed, and closing 48 sessions released
-nothing measurable. Part of the step's cost is therefore the filler
+with 21 MB: **about 100 MB for one generation with 77 sessions.** Login
+processes do not return heap they once used: 448 filler connections alone
+(no sessions) left 14 MB behind after they closed, and closing 48 sessions
+released nothing measurable. Part of the step's cost is the filler
 connections (about 20 MB); the rest is what a generation that served real
-logins keeps. A production generation that served the whole workload for
-days keeps the heap of its busiest hour in every login process that still
-holds a session, so this load is not the upper end.
+logins keeps.
 
-**Result: at 384 MiB, under this load, K_old = 1 < 3.** Without the filler
-share (about 20 MB per generation) K = 2 would still peak near 360–380 MB
-(89–94 %). The limits were not changed (stop rule); the figures go to the
-maintainer. Pids (145 at most) and the tmpfs (2.1 MiB plus 4.3 MiB per old
-generation, so it fills at K = 7) are not the bound; memory is.
+Historical note: the first fix round computed K_old = 4 from the first
+load's per-generation cost, which pinned only 4 login processes and started
+8 workers; with the login processes a generation keeps, the computation
+gave 3 (about 10 per generation) or 2 (Q2's ceiling of 16). The measurement
+above is authoritative.
 
 ### M3: material
 
@@ -416,6 +418,7 @@ Each mutation made the named check fail; after the restore the check passed.
 | One session misattributed (edge and store) | M4 classification names the session | passes |
 | `proxyKick` with a probe that wrongly expects survival | kick check (3 sessions ended) | passes |
 | N1: same-size rewrite without raising the mtime | M3d: old password still used (`AUTHENTICATIONFAILED` for the new one) | used after raising the mtime by 1 s |
+| Reload without kicking the older generation (third fix round) | M2 gates: edge peak 98.4 % of 384 MiB with two old generations | kick-then-reload: 74.3 %, one old generation |
 | No warm-up lookup after the reload (second fix round) | auth-client burst of 32 right after a reload: 3–16 lookups lost to worker drops in each of 3 trials (recorded, since this is Dovecot's behaviour) | with one answered lookup first: 32 of 32 in 3 trials |
 | auth-worker `process_limit` 8, below the auth process's 16 connections (fix rounds) | login burst after a reload (32 at once, up to five reloads): logins fail with `Temporary authentication failure` | M1's 16-wide burst passes again with 16, two reloads |
 
@@ -438,10 +441,9 @@ instead (M4).
 - **`base_dir` tmpfs.** The plan fixes a read-only root but no size for
   `base_dir`; the measurement used 16 MiB, which fills at K = 4. The
   maintainer set 32 MiB (2026-12-06), which holds K = 6 and fills at K = 7.
-- **K_old at the new limits** was first computed (maintainer, 2026-12-06);
-  the first review found a missing term, and the second fix round measured
-  it once locally with the corrected load (K_old = 1). CI measures it on both
-  architectures.
+- **M2 criterion K_old ≥ 1 and kick-then-reload** (maintainer, 2026-12-06),
+  instead of K = 1 to 5 with K_old ≥ 3. The reload without the kick (K = 2)
+  is the counter-proof and the last load step of M2.
 - **M2-CPU CPU per reload** includes the competitor, which runs in the same
   cgroup; the reload's own CPU time is taken from M1.
 - **M2 load per generation (second fix round).** Each step starts its
@@ -470,7 +472,6 @@ instead (M4).
 
 - amd64: the CI job `compose` runs the same script; its figures are added here
   from that run.
-- M2 at the new edge limits (384 MiB, pids 200, 32 MiB tmpfs, 16 workers) on
-  both architectures: CI.
+- M2 and kick-then-reload at the new edge limits on amd64: CI.
 - A freshly built image in CI: the local run used images built from this tree
   with `check-image-pins -bake-local`.

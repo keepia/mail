@@ -859,49 +859,94 @@ m2_step() {
 }
 
 # M2: K = 1…5 old generations holding sessions over their login processes.
+# m2_kick_then_reload: the agent's rule (maintainer, #2, 2026-12-06). With
+# g0's generation old and g1's current, the next reload would pin a second
+# old generation; instead every session of the old generation is kicked
+# first (by generation, from the classification), the generation drains,
+# then the reload. The kicked clients log in again into the new generation.
+# Criteria: K stays 1 (no process of the kicked generation left), the M2
+# gates hold, g1's sessions survive, every kicked client logs in again.
+m2_kick_then_reload() {
+	local rc=0 kicked imap pop3 gens
+	sctl edge '{"cmd":"window"}' >/dev/null
+	sctl store '{"cmd":"window"}' >/dev/null
+	pre_mem=() pre_pids=()
+	if ! kicked=$(ctl '{"cmd":"kick-gen","gen":0}'); then
+		echo "kick-then-reload: kick: $(head -c 1000 <<<"$kicked")"
+		rc=1
+	fi
+	result "M2 kick-then-reload: kicked $(val "$kicked" .kicked) users of generation 0 in $(val "$kicked" .batches) proxyKick calls"
+	if r=$(sctl edge '{"cmd":"wait-gen-gone","gen":0,"timeout":120}'); then
+		result "M2 kick-then-reload: generation 0 drained after $(val "$r" .seconds)s"
+	else
+		echo "kick-then-reload: generation 0 stays: $(head -c 1000 <<<"$r")"
+		rc=1
+	fi
+	ctl '{"cmd":"close","group":"g0"}' >/dev/null || true
+	reload_to edge || { echo "kick-then-reload: edge marker"; rc=1; }
+	reload_to store || { echo "kick-then-reload: store marker"; rc=1; }
+	imap=$(val "$kicked" -c '.imap // []')
+	pop3=$(val "$kicked" -c '.pop3 // []')
+	if ! r=$(ctl "$(cmd --argjson u "$imap" '{cmd:"open",proto:"imap",group:"g0b",users:$u}')"); then echo "kick-then-reload: IMAP log-in again: $(head -c 1000 <<<"$r")"; rc=1; fi
+	if ! r=$(ctl "$(cmd --argjson u "$pop3" '{cmd:"open",proto:"pop3",group:"g0b",users:$u}')"); then echo "kick-then-reload: POP3 log-in again: $(head -c 1000 <<<"$r")"; rc=1; fi
+	result "M2 kick-then-reload: logged in again: $(ctl '{"cmd":"count","group":"g0b"}' | jq -c '{live,ended}') of $(jq -n --argjson a "$imap" --argjson b "$pop3" '($a + $b) | length')"
+	gens=$(snap edge | jq -c '[.by_generation | keys[] | select(. != "shared")]')
+	result "M2 kick-then-reload: edge generations with processes: $gens"
+	if jq -e 'index("0")' <<<"$gens" >/dev/null; then echo "kick-then-reload: generation 0 still has processes"; rc=1; fi
+	if ! r=$(ctl "$(cmd --argjson u "$(lmtp_users)" '{cmd:"lmtp-hold",name:"m2",users:$u}')"); then echo "kick-then-reload: LMTP hold: $r"; rc=1; fi
+	m2_eval "kick-then-reload" || rc=1
+	if ! r=$(ctl '{"cmd":"lmtp-finish","name":"m2"}') || [ "$(val "$r" '[.codes[] | select(startswith("250"))] | length')" != 10 ]; then echo "kick-then-reload: held LMTP: $r"; rc=1; fi
+	expect_ok "M2 kick-then-reload: g1's sessions survive" '{"cmd":"check","group":"g1"}' || rc=1
+	expect_ok "M2 kick-then-reload: the clients that logged in again work" '{"cmd":"check","group":"g0b"}' || rc=1
+	if [ "$rc" = 0 ]; then
+		pass "M2 kick-then-reload: K stays 1, peaks ≤ 90 % of the limits, no OOM, g1 kept, kicked clients logged in again"
+	else
+		fail "M2 kick-then-reload"
+	fi
+}
 phase_m2() {
-	echo '---- M2: old generations at capacity'
+	echo '---- M2: old generations at capacity (budget: one old generation)'
 	m2_baseline
-	local k kold=0 stop=0 ok
-	declare -A step_ok=()
-	for k in 1 2 3 4 5; do
-		# Move the step's users from g0 into a new generation.
-		need "M2 K=$k rotate" "$(cmd --argjson u "$(m2_step_users "$k")" '{cmd:"close",group:"g0",users:$u}')"
-		step_ok[$k]=1
-		m2_step "K=$k" "g$k" "$k" || step_ok[$k]=0
-		gen_of_group[g$k]=${last_gen[edge]}
-		# The previous step's generation is old now: is it pinned?
-		if [ "$k" -gt 1 ] && ! m2_pinned "${gen_of_group[g$((k - 1))]}" "K=$((k - 1))"; then step_ok[$((k - 1))]=0; fi
-	done
-	# One more reload so that every group's generation is old.
-	reload_to edge || fail "M2 unwind: edge marker"
-	reload_to store || fail "M2 unwind: store marker"
-	m2_pinned "${gen_of_group[g5]}" "K=5" || step_ok[5]=0
-	for k in 1 2 3 4 5; do
-		ok=${step_ok[$k]}
-		if [ "$ok" = 1 ]; then
-			pass "M2 K=$k: peaks ≤ 90 % of the limits, no OOM, no pids events, no restart, sessions and LMTP intact, 16 auth-workers, every login process pinned"
-			[ "$stop" = 1 ] || kold=$k
-		elif [ "$k" -le 3 ]; then
-			fail "M2 K=$k: criterion missed"
-			stop=1
-		else
-			# Beyond the required K_old = 3: a figure, not a failure.
-			result "M2 K=$k: criterion missed (above the required 3)"
-			stop=1
-		fi
-	done
-	K_old=$kold
-	result "K_old=$K_old (old generations at capacity that met every M2 criterion)"
-	[ "$K_old" -ge 3 ] && pass "M2: K_old ≥ 3" || fail "M2: K_old $K_old < 3"
+	local k
+	# K = 1: the workload's generation g0 old, g1 current.
+	need "M2 K=1 rotate" "$(cmd --argjson u "$(m2_step_users 1)" '{cmd:"close",group:"g0",users:$u}')"
+	K_old=0
+	if m2_step "K=1" g1 1; then
+		gen_of_group[g1]=${last_gen[edge]}
+		pass "M2 K=1: peaks ≤ 90 % of the limits, no OOM, no pids events, no restart, sessions and LMTP intact, 16 auth-workers"
+		K_old=1
+	else
+		gen_of_group[g1]=${last_gen[edge]}
+		fail "M2 K=1: criterion missed"
+	fi
+	m2_kick_then_reload
+	# The g1 generation is old after the kick step's reload: pinned?
+	if m2_pinned "${gen_of_group[g1]}" "K=1"; then pass "M2 K=1: every login process of g1's generation pinned (at least 10)"; else fail "M2 K=1: g1's generation not pinned as required"; K_old=0; fi
+	result "K_old=$K_old (old generations at capacity that met every M2 criterion; budget: 1)"
+	[ "$K_old" -ge 1 ] && pass "M2: K_old ≥ 1" || fail "M2: K_old $K_old < 1"
+	# Counter-proof: the next reload without the kick pins a second old
+	# generation (K = 2). It is the last load step of M2: what it ends is
+	# closed below, and the recovery restarts a Dovecot that no longer
+	# greets.
+	need "M2 K=2 rotate" "$(cmd --argjson u "$(m2_step_users 2)" '{cmd:"close",group:"g0b",users:$u}')"
+	if m2_step "K=2 without the kick" g2 2; then
+		fail "counter-proof reload without the kick (K = 2): M2 still passed"
+	else
+		proof "reload without the kick (K = 2) → M2 fails"
+	fi
+	gen_of_group[g2]=${last_gen[edge]}
 	# Unwind: close group by group and wait for each generation's
 	# processes to go.
-	for k in 5 4 3 2 1; do
-		need "M2 close g$k" "$(cmd --arg g "g$k" '{cmd:"close",group:$g}')"
-		if r=$(sctl edge "$(cmd --argjson g "${gen_of_group[g$k]}" '{cmd:"wait-gen-gone",gen:$g,timeout:120}')"); then
-			result "M2 unwind: edge generation ${gen_of_group[g$k]} gone after $(val "$r" .seconds)s"
+	reload_to edge || true
+	reload_to store || true
+	for k in g2 g0b g1; do
+		ctl "$(cmd --arg g "$k" '{cmd:"close",group:$g}')" >/dev/null || true
+	done
+	for k in g2 g1; do
+		if r=$(sctl edge "$(cmd --argjson g "${gen_of_group[$k]}" '{cmd:"wait-gen-gone",gen:$g,timeout:120}')"); then
+			result "M2 unwind: edge generation ${gen_of_group[$k]} gone after $(val "$r" .seconds)s"
 		else
-			fail "M2 unwind: generation ${gen_of_group[g$k]}: $(head -c 2000 <<<"$r")"
+			fail "M2 unwind: generation ${gen_of_group[$k]}: $(head -c 2000 <<<"$r")"
 		fi
 	done
 	need "M2 close g0" '{"cmd":"close"}'
