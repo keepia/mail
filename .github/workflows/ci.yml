@@ -309,8 +309,11 @@ jobs:
     # About 21 minutes with the edge tests of keepia/mail#34 (CI run
     # 47558544915: 20.5 on amd64, 21.2 on arm64; 9 before them);
     # keepia/mail#35's workload, Dovecot pair and tests 12 and 22 add
-    # about 3 minutes locally (arm64: workload 71 s, Dovecot pair 43 s).
-    timeout-minutes: 40
+    # about 3 minutes locally (arm64: workload 71 s, Dovecot pair 43 s);
+    # the Dovecot reload measurement of #37 took 18.6 minutes on arm64 (full
+    # run) and 26.6 minutes on amd64 (until an early exit) in CI run
+    # 47681505464, after about 17 minutes of earlier steps.
+    timeout-minutes: 75
     # The template's variables for the run (.env.example). Placeholders:
     # the edge addresses are RFC 5737 and RFC 3849 documentation
     # addresses, put on the runner's loopback by compose-test.sh; the
@@ -408,6 +411,17 @@ jobs:
         env:
           KEEPIA_EDGE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
         run: bash scripts/edge-workload-test.sh
+      # Stock Dovecot reload under load (keepia/mail#37, part 1 of #2) with
+      # the verified mail-dovecot image and the real gates of the verified
+      # Keepia image; results in docs/development/dovecot-reload.md.
+      - name: Native Dovecot reload measurement
+        env:
+          KEEPIA_DOVECOT_TEST_IMAGE: ${{ steps.dovecot.outputs.image }}
+          KEEPIA_GATE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
+          GOENV: "off"
+          GOFLAGS: -mod=readonly
+          GOWORK: "off"
+        run: bash scripts/dovecot-reload-test.sh
       - name: Compose template (tests 6, 8-14, 22)
         env:
           KEEPIA_IMAGE: ${{ steps.keepia.outputs.image }}
