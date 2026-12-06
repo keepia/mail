@@ -13,8 +13,10 @@ FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f0
 
 # Fixed ids, created before the package would pick its own (Debian picked
 # uid 100; coordinator decision C7): postfix 10025, postdrop 10026, and
-# keepia-auth 2525, the group of the edge's auth sockets that Postfix and
-# the edge Dovecot share (R-AUTH-SOCKET).
+# 2525 (named keepia-auth for history), the group of keepia-edge's map
+# socket, which only Postfix gets (keepia/mail#35). Edge Dovecot's auth
+# socket has its own group 2526; a socket between Dovecot and Postfix
+# (keepia/mail#5) must not reuse 2525, or edge Dovecot would reach the maps.
 RUN --network=none groupadd --system --gid 2525 keepia-auth \
  && groupadd --system --gid 10025 postfix \
  && groupadd --system --gid 10026 postdrop \

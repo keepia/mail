@@ -303,7 +303,7 @@ func startEdgeService(t *testing.T) *edgeService {
 	e.run("65532:65532", e.statusVo, "-mode", "init-ipc", "-dir-mode", "0700")
 	e.run("65532:65532", e.replica, "-mode", "init-ipc", "-dir-mode", "0700")
 	must(t, "run", "-d", "--pull", "never", "--name", prefix, "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
-		"--memory", "384m", "--cpus", "2", "--pids-limit", "128", "--user", "65532:65532", "--group-add", "2525", "--group-add", "2526", "-e", "GOMAXPROCS=2", "-e", "GOMEMLIMIT=256MiB",
+		"--memory", "384m", "--memory-swap", "384m", "--cpus", "2", "--pids-limit", "128", "--user", "65532:65532", "--group-add", "2525", "--group-add", "2526", "-e", "GOMAXPROCS=2", "-e", "GOMEMLIMIT=256MiB",
 		"-v", binary+":/keepia-mail:ro", "-v", e.probe+":/probe:ro", "-v", e.replica+":/var/lib/keepia-edge:ro", "-v", e.authVol+":/run/keepia-edge-auth", "-v", e.mapsVol+":/run/keepia-edge-maps", "-v", e.statusVo+":/run/keepia-edge-status",
 		"--entrypoint", "/keepia-mail", image, "edge", "--edge-gate-ip", "172.30.1.2")
 	t.Cleanup(func() {

@@ -9,12 +9,12 @@ listener beyond loopback, contacts no agent or control endpoint and writes
 no credentials. Without a pinned identity and a valid, fresh replica every
 answer is a temporary failure.
 
-This page covers parts 1 and 2 of keepia/mail#4: the core, the maps and
-the status socket (keepia/mail#33), and Dovecot authentication over the
-Lua passdb (keepia/mail#34). The Compose service, its volumes and groups
-are part 3 (keepia/mail#35). The agent's replica writer and status reader
-are keepia/mail#2; production Postfix map and SASL wiring is
-keepia/mail#5.
+This page covers keepia/mail#4: the core, the maps and the status socket
+(part 1, keepia/mail#33), Dovecot authentication over the Lua passdb
+(part 2, keepia/mail#34), and the Compose service with its volumes,
+groups and workload (part 3, keepia/mail#35). The agent's replica writer
+and status reader are keepia/mail#2; production Postfix map and SASL
+wiring is keepia/mail#5.
 
 ## Startup and private paths
 
@@ -66,11 +66,18 @@ absent identity is *waiting*; a present but unusable one is *refused*
 pinned, the loader watches atomic renames of `replica.json` and rereads it
 every minute ([edge contracts](edge-contracts.md), "Bounds and atomicity").
 
-`GET /healthz` on the loopback address is liveness for Docker. It returns
-JSON with `Generation`, `Loaded`, `StoreReady` and `ReloadError`; HTTP 200
-needs a loaded replica and a ready store, everything else is 503. A
-refused later candidate keeps the applied replica and health stays as it
-was; the status socket reports the refusal.
+`GET /healthz` on the loopback address is readiness, not liveness: it
+returns JSON with `Generation`, `Loaded`, `StoreReady` and `ReloadError`;
+HTTP 200 needs a loaded replica and a ready store, everything else is
+503. Docker's healthcheck runs it, so `keepia-edge` is unhealthy while it
+waits for its first replica and past the store deadline. That is
+deliberate: nothing restarts it (Docker never restarts on unhealthy), no
+service waits for it (edge Dovecot and Postfix depend on it with
+`service_started` and answer temporary failures by themselves), and an
+operator sees an edge that cannot answer. A process that is alive but
+stuck shows as unhealthy too. A refused later candidate keeps the applied
+replica and health stays as it was; the status socket reports the
+refusal.
 
 ## Dovecot authentication
 
@@ -287,10 +294,9 @@ The script runs these variants on every CI run in the `compose` job,
 natively on amd64 and arm64; the chosen variant must pass, with the
 384 MiB limit and a nonzero peak read from the cgroup, and the others are
 reported. `memory.peak` includes building the replica fixture, so it is
-an upper bound. Not measured here: Dovecot and Postfix competing for the
-same two vCPUs and the full workload with replica reloads and slow
-clients; part 3 checks the `gc` strategy under reloads, with `os` as the
-fallback.
+an upper bound. Dovecot and Postfix competing for the same CPUs and the
+full workload with reloads and slow clients are in "Workload" below; the
+`gc` strategy holds there too.
 
 A wrong-password flood costs the same Argon2id as valid logins: it fills
 the two workers and the queue of eight, so other users' logins wait up
@@ -326,8 +332,12 @@ deadlines are two seconds per request.
 map answers `TEMP`, `domains` and `sender_logins` included, and also keys
 that would be `NOTFOUND`. Readiness is checked before and after each
 lookup, so a deadline crossed during a lookup tempfails it too. Postfix
-then defers every recipient, also foreign ones, so a stale edge neither
-rejects nor relays. A valid higher publication restores the maps.
+then defers every recipient, so a stale edge neither rejects a valid
+recipient nor relays. Foreign recipients are deferred too by an smtpd
+process that starts after the deadline; a long-lived smtpd process keeps
+the foreign-domain resolutions it cached before and still refuses those
+with `554` (no relay), which relays nothing either. A valid higher
+publication restores the maps.
 
 Recipient semantics as Postfix applies them (tested with real Postfix,
 below): a disabled exact mailbox is not rescued by the catch-all; an
@@ -336,6 +346,208 @@ targets are all disabled is unknown; an alias with an unroutable active
 target defers as a whole; unknown, disabled and inactive-domain recipients
 get the same `550 5.1.1` text (R-DISABLED-AS-UNKNOWN); unauthenticated
 foreign recipients get `554` (no relay), also with the null sender.
+
+## Compose service
+
+`keepia-edge` (profile `edge`) runs the Keepia image as `edge
+--edge-gate-ip <edge-gate>` with uid 65532 and the supplementary groups
+2525 and 2526, a read-only root, `network_mode: none` (no interface but
+loopback; the health endpoint is loopback only), no capability,
+`no-new-privileges`, 384 MiB without swap (`memswap_limit` equal to
+`mem_limit`; Compose would otherwise allow as much swap again), 2 CPUs at
+weight 256 (the
+other roles keep the default 1024, so under contention they come first),
+pids 128, `GOMAXPROCS=2` and `GOMEMLIMIT=256MiB`.
+
+| Volume | Mounted by | Mode |
+|---|---|---|
+| `edge-replica` | `keepia-edge` at `/var/lib/keepia-edge` | read-only (the agent's read-write mount comes with keepia/mail#2) |
+| `edge-auth-http` | `keepia-edge` at `/run/keepia-edge-auth`; `edge-dovecot` there too | edge read-write; Dovecot read-only, with group 2526 |
+| `edge-socketmaps` | `keepia-edge` at `/run/keepia-edge-maps`; `edge-postfix` there too | edge read-write; Postfix read-only (its `postfix` user has group 2525 in the image) |
+| `edge-status` | `keepia-edge` at `/run/keepia-edge-status` | edge read-write (the agent's read-only mount comes with keepia/mail#2) |
+
+The image creates the four mount points with the owners and modes of
+"Startup and private paths" (replica and status 65532 0700, auth
+65532:2526 0750, maps 65532:2525 0750); a new named volume takes them on
+its first mount. No other container mounts any of the four, and with no
+network and no shared namespace a volume is the only way in: the mounts
+are the boundary. Inside the containers the socket modes add to it (a
+process of `edge-postfix` without group 2525 gets `EACCES`), but
+Postfix's master runs as root with `DAC_OVERRIDE` and is held back by the
+mounts alone. Edge Dovecot gets only group 2526, kept by every Dovecot
+process, so it shares no group with Postfix.
+
+The boundary is the edge Dovecot container, not its auth process: every
+process in it runs as uid 1000 with group 2526, the internet-facing,
+unchrooted login processes (`imap-login`, `pop3-login`,
+`submission-login`) included, so each can open the auth socket. A
+pre-authentication compromise of a login process can therefore ask
+`/v1/lookup` for any mailbox's route and master credential. This is the
+accepted risk N18 of [architecture](architecture.md) (login processes are
+inside their unit; the same uid already reaches Dovecot's own auth
+sockets); keepia/mail#38 separates the login processes from the auth
+socket.
+
+Edge Dovecot and Postfix depend on `keepia-edge` with `service_started`
+and never wait for its health. Until the agent of keepia/mail#2 writes
+the identity and replica, `keepia-edge` waits (status `waiting`), every
+lookup is temporary and its healthcheck fails, so `docker compose up
+--wait` with the edge profile fails. `scripts/edge-bootstrap-test.sh`
+is the tests' stand-in for the agent: it writes a synthetic signed
+replica into `edge-replica` from a disposable container with the agent's
+future access (uid 65532, `edge-replica` read-write, `edge-status`
+read-only, no network, no capability) and waits for `ready` and for
+Docker's `healthy` (the check runs every second in the 60 s start period,
+then every 60 s, and `up --wait` refuses an unhealthy container instead
+of waiting). It is never part of the release bundle; CI's bundle test
+(15b) runs it from the checkout.
+
+`scripts/compose-test.sh` checks the service in the template:
+
+- **Test 12** before provisioning: status `waiting`, the healthcheck exits
+  1, LMTP RCPT through edge Dovecot gets `451 4.3.0` and IMAP LOGIN
+  `NO [UNAVAILABLE]`.
+- **Test 22** after it: the mount matrix of all four volumes over every
+  container of the template, and that `keepia-edge` mounts nothing else;
+  its runtime (user, groups, network, read-only, capabilities,
+  `no-new-privileges`, memory, CPUs, weight, pids, `GOMAXPROCS`,
+  `GOMEMLIMIT`); `edge-dovecot`'s only added group 2526; a wrong
+  password through edge Dovecot refused by `keepia-edge` and a valid one
+  verified there (the proxy then fails without keepia/mail#2's store-client
+  TLS material: `NO [UNAVAILABLE]`); `postmap` as Postfix's user; the
+  probe (`tools/edge-probe -mode boundary`, bind-mounted read-only into
+  the three edge containers by a test-only Compose file) inside
+  `keepia-edge`, `edge-dovecot` and `edge-postfix` as root, as `postfix`
+  and as nobody, with each container's own credentials: which sockets
+  connect and which are refused (`ENOENT` or `EACCES`), their owners and
+  modes, the consumers' read-only mounts, the replica directory read-only
+  in `keepia-edge` with no interface but `lo`, group 2526 in every edge
+  Dovecot process; a stale replica turns the healthcheck red and a fresh
+  one green; no restart or OOM kill.
+
+### Workload
+
+`scripts/edge-workload-test.sh` runs `TestEdgeWorkload`: the real service
+with the largest replica (as in "Throughput tuning", Argon2id at today's
+parameters) in a fresh container with `keepia-edge`'s Compose budget
+(384 MiB without swap, 2 CPUs at weight 256, pids 128, `GOMAXPROCS=2`,
+read-only, uid 65532, no network), with everything at once: a
+distributed login flood of 16 clients (Dovecot's auth worker limit; half
+with a wrong password) for 10 s and through six higher publications of
+the largest replica, each encoded and loaded under the flood; 80
+slow-header and 8 slow-body clients and 4 idle keep-alive clients on the
+auth socket, 140 idle clients on the map socket, all reconnecting as soon
+as they are cut; a 16 KiB header and a 4097-byte body. It requires
+exactly 64 accepted auth and 128 accepted map connections at the peak
+(the rest wait in the kernel's backlog); slow headers, slow bodies and
+idle map connections cut by the service at 2 s (2.0–2.6 s from accept),
+idle auth connections at 10 s; `431` and `400` for the oversized
+requests; at most 2 verifications at once and 10 admitted, with
+`queue_full`; no wrong password accepted; maps, the LMTP lookup, loopback
+health and status each answered within 1 s throughout; generation 8
+applied; then five concurrent logins of one user all `ok`; the live heap
+after a full collection at most one replica (8 MiB) above its value
+before the reloads, since the service then holds one applied replica as
+before and a replica kept per reload would add about 7.8 MiB each (a peak
+gate does not see that: the collector under `GOMEMLIMIT` absorbs it); and
+a peak at most 90 % of 384 MiB without an OOM event. The bounds are
+literals in the test and the listeners are Run's own (`authListener`,
+`mapListener`, `healthServer`), so changing a constant or the wiring of
+the service fails it. Variants:
+`gc` (the service's strategy) and `gc-cpu` (the same with
+`TestEdgeCPUCompetitor` spinning two CPUs at weight 1024 on the same two
+CPUs, standing in for busy edge Dovecot and Postfix) must pass; `os`
+(the fallback) is reported.
+
+Native arm64 (Apple silicon host, Linux container, nproc 10), ranges
+over the runs; the peak includes the test's own clients, the encoding of
+six replicas and the payload kept for them, so it is an upper bound:
+
+| Variant | Runs | Logins/s | CPU per login | Map / LMTP / health / status max | Peak MiB | Result |
+|---|---|---|---|---|---|---|
+| **gc** | 4 | 11.84–13.25 | 150–167 ms | 61–89 / 71–80 / 113–146 / 70–83 ms | 309–329 (81–86 %) | pass |
+| gc-cpu | 2 | 1.63–1.71 | 239–243 ms | 135–140 / 99–125 / 174–192 / 99–104 ms | 296–306 (77–80 %) | pass |
+| os | 2 | 10.30–10.73 | 184–192 ms | 51–75 / 46–52 / 107–110 / 60–74 ms | 259–260 (67–68 %) | reported |
+
+The live heap was 17.6 MiB before and 12.4 MiB after the reloads (a
+replica kept per reload, as a counter-proof: 25.4 and 67.1 MiB). The
+`gc` strategy stays below 90 % under the reloads, so it is kept (the
+margin to the 345.6 MiB gate is 15–37 MiB locally, with a review run at
+330.9 MiB; GitHub's runners peaked at 302–303 MiB); the
+fallback would cost about a fifth of the logins. With a competitor at
+four times its weight on both CPUs, `keepia-edge` gets about a fifth of
+them: logins slow to under 2 per second, but every bound and every
+lookup within 1 s holds. Most of the flood's answers are immediate
+`tempfail`s (`queue_full`), as designed.
+
+`TestDovecotWorkload` (in `scripts/edge-test.sh`) runs the pair: the real
+`keepia-edge` (384 MiB without swap, 2 CPUs, pids 128) with a replica of
+production-cost Argon2id hashes (`edge-probe -mode init-local
+-argon2id`; the writer hashes each distinct password once and returns
+each 64 MiB array before the next, peak 68–70 MiB in its 128 MiB
+container) and the pinned Dovecot with the production `dovecot.conf` in
+`edge-dovecot`'s limits (256 MiB, pids 128, group 2526). After one LMTP
+lookup, for 30 s, 40 real IMAP connections log in and stay open (an
+`imap-login` process each), one probe process floods Dovecot's
+`auth-client` socket with 16 concurrent clients (every login from its
+own address, half with a wrong password), and LMTP sessions time RCPT,
+the edge's lookup through the auth workers the flood keeps busy. The load
+comes from three long-lived processes, so the test does not spend the
+pids it measures. It requires every RCPT answered `451 4.4.0` (the lookup
+succeeded; the proxy to the store gate cannot connect before
+keepia/mail#2's TLS material) within 1 s, `queue_full` at the edge,
+every IMAP connection still open after the hold, no refused fork and no
+dropped or aborted auth worker in Dovecot's log, edge Dovecot's pids peak
+at most 90 % of 128, both memory peaks at most 90 % of their limits, and
+no OOM, restart or exit.
+
+The 1 s RCPT bound follows from the admission design: at most 10 of
+Dovecot's 16 auth workers can be held at the edge (2 verifying, 8
+queued), the edge answers every further login at once with `queue_full`,
+so at least 6 workers keep cycling and a lookup waits behind fast answers
+only. Two Dovecot mechanisms break that, and the test rules both out
+instead of loosening the bound:
+
+- A fork refused by the pids limit makes Dovecot's master throttle that
+  service for 2 s. An auth worker that cannot start then holds the
+  lookups queued for it about 2 s, and an `imap-login` that cannot start
+  drops its connection. The first version of this test drove the flood
+  with 16 concurrent `docker exec doveadm` calls, whose runtime threads
+  counted against the 128 pids; that caused the 2.1 s RCPT outlier and
+  CI's `imap-login` fork failure.
+- Dovecot's auth process learns the auth workers' process limit from its
+  first worker. A burst of more concurrent requests than the limit,
+  before any worker has answered, opens more worker connections than the
+  limit. The master drops the excess (`process_limit (16) reached`), and
+  the requests already queued on them are aborted as temporary failures
+  after 10–12 s ("Worker process died unexpectedly"); lookups wait about
+  5 s. The window opens at every start **and every reload** of edge
+  Dovecot (`doveadm reload` makes the auth process new). Seen in 2 of 6
+  local runs without the warm-up lookup (RCPT 5.1 s and 12.5 s) and in
+  none of 15 with it; the review reproduced it in 3 of 3 runs without
+  the warm-up and in 3 of 3 runs with a reload after the warm-up (RCPT
+  5.0–5.2 s, about 17 aborted logins each). The effect is temporary
+  failures only: the aborted logins and lookups are retried, never
+  refused or bounced. In production a reload under load (the agent of
+  keepia/mail#2 reloads edge Dovecot whenever it applies `keepia.conf`,
+  and operators reload too) therefore aborts the requests queued in that
+  window. The mitigation belongs to the reload path of keepia/mail#2 and
+  keepia/mail#40 (one lookup right after each start or reload, before
+  the load reaches the new auth process, or a Dovecot setting that bounds
+  the worker connections before the first handshake), tracked on
+  keepia/mail#37. The test's warm-up lookup stands in for it.
+
+Native arm64, 10 consecutive passing runs: 13.6–17.2 logins/s at the edge
+(refusals are slowed by Dovecot's 2 s failure delay, so about five in six
+answered logins are `ok`), RCPT median 12–16 ms and maximum 104–236 ms
+over 1,192–1,518 sessions, edge Dovecot peak 123–152 MiB of 256 (48–59 %)
+and 88–95 pids of 128 (at most 74 %), `keepia-edge` peak 277–290 MiB of
+384 (72–76 %). The 40 IMAP connections answered `NO [UNAVAILABLE]`
+(verified, proxy unavailable) and stayed open. The memory and pids
+figures are a lower bound for production: the connections are plaintext
+on loopback and never proxied, while production adds TLS and long-lived
+proxied sessions with TLS to the store gate (to measure again with
+keepia/mail#2).
 
 ## Status socket
 
@@ -449,7 +661,8 @@ and 1024-byte passwords, the LMTP credential, five concurrent logins from
 one source, stale and fresh generations and the status counters;
 `TestDovecotConfiguration`: the production `dovecot.conf` and the include
 hardening; `TestDovecotIdleCloseOrder`; `TestDovecotLoginFlood`: the
-production `dovecot.conf` under a login flood, and edge Dovecot's memory).
+production `dovecot.conf` under a login flood, and edge Dovecot's memory;
+`TestDovecotWorkload`: the pair under load, "Workload").
 With `KEEPIA_EDGE_SOAK=<rounds>`
 (default 5, `0` skips it) it also runs `TestDovecotSoak`: per round and
 protocol one valid login and five refusals in a row, each operation from its own
@@ -463,7 +676,12 @@ KEEPIA_EDGE_TEST_IMAGE=sha256:<verified keepia image ID> sh scripts/edge-test.sh
 KEEPIA_EDGE_TEST_IMAGE=sha256:<verified keepia image ID> bash scripts/edge-throughput-test.sh
 ```
 
-`scripts/edge-throughput-test.sh` runs `TestEdgeThroughput` (above). CI
-runs all three scripts natively on amd64 and arm64 in the `compose` job.
-Socket access from other containers, the Compose service and the native
-384 MiB workload with reloads and slow clients come with part 3.
+`scripts/edge-throughput-test.sh` runs `TestEdgeThroughput` and
+`scripts/edge-workload-test.sh` runs `TestEdgeWorkload` (above). CI runs
+all four scripts natively on amd64 and arm64 in the `compose` job, and
+`scripts/compose-test.sh` there checks the Compose service (tests 12 and
+22, "Compose service").
+
+```sh
+KEEPIA_EDGE_TEST_IMAGE=sha256:<verified keepia image ID> bash scripts/edge-workload-test.sh
+```

@@ -757,10 +757,18 @@ docker compose up -d --wait --no-build --pull never
 ./km migrate status
 ```
 
+With the edge profile, `--wait` fails until `keepia-edge` has a replica:
+its health is readiness (a loaded, fresh replica), and the agent that
+writes the replica comes with keepia/mail#2. Until then start the edge
+role with `up -d` and expect `keepia-edge` unhealthy, every edge lookup
+temporary (`451 4.3.0`, `NO [UNAVAILABLE]`). Tests provision a synthetic
+replica with `scripts/edge-bootstrap-test.sh`
+([edge service](edge-service.md), "Compose service").
+
 | Role | Containers | Network (internal) |
 |---|---|---|
 | control | `keepia`, `postgres`, `valkey`, `control-unbound` | `control-private` |
-| edge | `edge-postfix`, `edge-dovecot`, `edge-unbound` | `edge-private`; `edge-postfix` also on `edge-public`, the only network with a way out |
+| edge | `edge-postfix`, `edge-dovecot`, `edge-unbound`, `keepia-edge` | `edge-private`; `edge-postfix` also on `edge-public`, the only network with a way out; `keepia-edge` on none (Unix sockets only) |
 | store | `store-dovecot` | `store-private` |
 | filter | `filter-rspamd`, `filter-clamd`, `filter-olefy`, `filter-unbound` | `filter-private`; `filter-olefy` (olefy has no authentication) holds only rspamd and olefy |
 | groupware | `groupware-sogo`, `groupware-memcached` | `groupware-private` |
@@ -826,12 +834,13 @@ docker compose up -d --wait --no-build --pull never
   that drops the IPv6 subnets and addresses with `!reset`/`!override`.
 
 [`scripts/compose-test.sh`](../../scripts/compose-test.sh) starts the
-template (`up -d --wait --no-build --pull never`) and checks it. First, a
+template (`up -d`, then test 12 and the test-only provisioning of
+`keepia-edge`, then `up -d --wait --no-build --pull never`) and checks it. First, a
 start with `EDGE_IPV4=0.0.0.0` and then `EDGE_IPV6=::` must fail in
 `edge-addresses` without `edge-postfix` ever running, and a `docker
 start` of the `edge-postfix` that the refusal left behind must exit 1 on
 its own check, before Postfix (test 14). Then:
-exactly the 14 containers, each with a healthcheck and healthy, the guard
+exactly the 18 planned containers, each with a healthcheck and healthy, the guard
 exited 0, and an olefy scan (test 6); every listening socket either on
 loopback or exactly one of the container's planned listeners (protocol,
 address and port), each planned one present, none on 8080/9090 in Dovecot, read by a
@@ -848,7 +857,10 @@ it) and run with no active profile, lists exactly the internal subnets
 edge address check after `tini --` (test 10); a message over LMTP into
 the named volume `store-mail`, an empty `edge-vmail` and no anonymous
 volume (test 11); the edge's `451 4.3.0` and `NO [UNAVAILABLE]` (test
-12); and the edge SNAT and DNAT rules (test 13). At its end it stops the
+12, before `keepia-edge` is provisioned); the edge SNAT and DNAT rules
+(test 13); and `keepia-edge`'s boundary: who mounts its four volumes and
+how, its runtime, and its sockets as seen from inside each edge container
+(test 22, [edge service](edge-service.md), "Compose service"). At its end it stops the
 running `edge-postfix`, which must exit 0 and not be OOM-killed (test
 14b); the other services keep running for test 7. It runs every test and
 names each failure; every helper run is bounded by a timeout. It still

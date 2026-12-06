@@ -166,13 +166,13 @@ func run(ctx context.Context, cfg Config, opt Options, bind func(string, socketP
 		return errors.New("edge health listener unavailable")
 	}
 	defer func() { _ = health.Close() }()
-	healthServer := &http.Server{Handler: http.HandlerFunc(s.healthHTTP), ReadHeaderTimeout: ioTimeout, ReadTimeout: ioTimeout, WriteTimeout: ioTimeout, IdleTimeout: ioTimeout, MaxHeaderBytes: 1024, ErrorLog: log.New(io.Discard, "", 0)}
+	healthServer := s.healthServer()
 	statusServer := s.statusServer()
 	authServer := s.authServer()
 	results := make(chan error, 5)
 	go func() { results <- authServer.Serve(s.authListener(auth)) }()
-	go func() { results <- s.serveMaps(ctx, limitListener(maps, maxMapConnections)) }()
-	go func() { results <- healthServer.Serve(limitListener(health, 8)) }()
+	go func() { results <- s.serveMaps(ctx, s.mapListener(maps)) }()
+	go func() { results <- healthServer.Serve(healthListener(health)) }()
 	go func() { results <- statusServer.Serve(newStatusListener(status)) }()
 	go func() { results <- s.load(ctx, cfg) }()
 	if opt.Ready != nil {
@@ -208,6 +208,19 @@ func run(ctx context.Context, cfg Config, opt Options, bind func(string, socketP
 	}
 	return nil
 }
+
+// mapListener bounds the map socket's accepted connections before Accept.
+func (s *service) mapListener(l net.Listener) net.Listener {
+	return limitListener(l, maxMapConnections)
+}
+
+// healthServer serves the loopback health endpoint with short deadlines.
+func (s *service) healthServer() *http.Server {
+	return &http.Server{Handler: http.HandlerFunc(s.healthHTTP), ReadHeaderTimeout: ioTimeout, ReadTimeout: ioTimeout, WriteTimeout: ioTimeout, IdleTimeout: ioTimeout, MaxHeaderBytes: 1024, ErrorLog: log.New(io.Discard, "", 0)}
+}
+
+// healthListener bounds the health endpoint's accepted connections.
+func healthListener(l net.Listener) net.Listener { return limitListener(l, 8) }
 
 func (s *service) healthHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet || r.URL.Path != "/healthz" || r.URL.RawQuery != "" {
