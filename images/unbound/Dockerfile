@@ -7,7 +7,7 @@
 # net.ipv4.ip_unprivileged_port_start to 0 in the container, so port 53
 # needs none (#5 plan, M4). Every RUN that needs no download runs with
 # --network=none (#59, as #55 did for olefy and SOGo).
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 # The fixed id before the package would pick its own (coordinator
 # decision C7).
