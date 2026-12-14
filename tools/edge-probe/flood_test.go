@@ -81,45 +81,38 @@ func (p *floodPeer) state() (held, refused, lookups, abandoned int) {
 }
 
 // startProductionDovecot runs mail-dovecot with the production
-// dovecot.conf and keepia.lua at /etc/dovecot, keepia-edge-dovecot's
-// Compose limits (256 MiB, pids 128) and the auth socket directory ipc.
-func startProductionDovecot(t *testing.T, ipc string, groups ...string) *dovecotProbe {
+// dovecot.conf and keepia.lua under the production runtime (keepia/mail#49),
+// edge-dovecot's Compose limits (256 MiB, pids 128) and keepia-edge's auth
+// socket volume authVol.
+func startProductionDovecot(t *testing.T, authVol string) *dovecotProbe {
 	t.Helper()
+	return startEdgeDovecot(t, edgeDovecot{authVol: authVol})
+}
+
+// relayPeer puts a socket in the host directory dir (where the test's
+// in-process peer listens on peer.sock) behind auth.sock in a fresh volume
+// with keepia-edge's owner and group (65532:2526 0750): the production
+// runtime's start check requires them, and only the auth workers (group
+// 2526) reach the socket.
+func relayPeer(t *testing.T, dir string) string {
+	t.Helper()
+	vol := authVolume(t)
 	image := dovecotImage(t)
-	etc := t.TempDir()
-	if err := os.Chmod(etc, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	for _, name := range []string{"dovecot.conf", "keepia.lua"} {
-		raw, err := os.ReadFile(filepath.Join("../../deploy/edge/dovecot", name))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err = os.WriteFile(filepath.Join(etc, name), raw, 0o644); err != nil { // #nosec G306 -- synthetic fixture configuration
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(etc, "keepia-listen.conf"), []byte("listen = 127.0.0.1\n"), 0o644); err != nil { // #nosec G306 -- synthetic fixture configuration
-		t.Fatal(err)
-	}
 	probe := build(t, ".")
-	p := &dovecotProbe{t: t, name: fmt.Sprintf("keepia-edge-dovecot-%d-%d", os.Getpid(), time.Now().UnixNano())}
-	args := []string{"run", "-d", "--pull", "never", "--name", p.name, "--network", "none", "--cap-drop", "ALL", "--cap-add", "SYS_CHROOT", "--security-opt", "no-new-privileges", "--read-only",
-		"--memory", "256m", "--memory-swap", "256m", "--pids-limit", "128", "--user", "1000:1000"}
-	for _, g := range groups {
-		args = append(args, "--group-add", g)
-	}
-	must(t, append(args, "--tmpfs", "/run/dovecot:uid=1000,gid=1000,mode=0700,size=16m", "--tmpfs", "/tmp:rw,noexec,nosuid,size=8m,mode=1777", "--tmpfs", "/srv/vmail:rw,noexec,nosuid,size=1m,uid=1000,gid=1000,mode=0700",
-		"-v", etc+":/etc/dovecot:ro", "-v", probe+":/probe:ro", "-v", ipc+":/run/keepia-edge-auth:ro", "--entrypoint", "dovecot", image, "-F")...)
+	name := fixtureName("relay")
+	must(t, "run", "-d", "--pull", "never", "--name", name, "--network", "none", "--user", "65532:65532", "--group-add", "2526", "--cap-drop", "ALL",
+		"--security-opt", "no-new-privileges", "--read-only", "--no-healthcheck", "--memory", "64m", "--pids-limit", "64",
+		"-v", vol+":/run/keepia-edge-auth", "-v", dir+":/host", "-v", probe+":/probe:ro", "--entrypoint", "/probe", image,
+		"-mode", "relay", "-listen", "/run/keepia-edge-auth/auth.sock", "-target", "/host/peer.sock")
 	t.Cleanup(func() {
 		if t.Failed() {
-			out, _ := docker(t, "logs", p.name)
+			out, _ := docker(t, "logs", name)
 			t.Log(out)
 		}
-		_, _ = docker(t, "rm", "-f", "-v", p.name)
+		_, _ = docker(t, "rm", "-f", name)
 	})
-	waitLog(t, p.name, "starting up")
-	return p
+	waitLog(t, name, "relay ready")
+	return vol
 }
 
 // TestDovecotLoginFlood is review finding B1 of keepia/mail#46 through the
@@ -132,14 +125,15 @@ func startProductionDovecot(t *testing.T, ipc string, groups ...string) *dovecot
 func TestDovecotLoginFlood(t *testing.T) {
 	dovecotImage(t)
 	ipc := t.TempDir()
-	if err := os.Chmod(ipc, 0o750); err != nil {
+	if err := os.Chmod(ipc, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	l, err := net.Listen("unix", filepath.Join(ipc, "auth.sock"))
+	l, err := net.Listen("unix", filepath.Join(ipc, "peer.sock"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = os.Chmod(filepath.Join(ipc, "auth.sock"), 0o660); err != nil {
+	// The relay (uid 65532) connects; Dovecot's side is the relay's socket.
+	if err = os.Chmod(filepath.Join(ipc, "peer.sock"), 0o666); err != nil { // #nosec G302 -- a test peer socket reached only through the relay container
 		t.Fatal(err)
 	}
 	peer := &floodPeer{release: make(chan struct{})}
@@ -148,7 +142,7 @@ func TestDovecotLoginFlood(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 	release := sync.OnceFunc(func() { close(peer.release) })
 	t.Cleanup(release)
-	p := startProductionDovecot(t, ipc, strconv.Itoa(os.Getgid()))
+	p := startProductionDovecot(t, relayPeer(t, ipc))
 	t.Cleanup(func() {
 		if t.Failed() {
 			held, refused, lookups, abandoned := peer.state()
@@ -177,7 +171,12 @@ func TestDovecotLoginFlood(t *testing.T) {
 	var answered atomic.Int32
 	for i := range flood {
 		go func() {
-			out, code := docker(t, "exec", p.name, "doveadm", "auth", "test", "-x", "service=imap", "-x", fmt.Sprintf("rip=10.79.0.%d", i+1), fmt.Sprintf("flood%d@example.test", i), "flood-password")
+			// The probe, not doveadm: each doveadm run as vmail parses
+			// the configuration into the 8 MiB /tmp of the production
+			// runtime (the config socket is root's), and 20 at once do
+			// not fit.
+			out, code := docker(t, "exec", "-u", "1000:1000", p.name, "/probe", "-mode", "sasl", "-protocol", "imap", "-phase", "tempfail",
+				"-rip", fmt.Sprintf("10.79.0.%d", i+1), "-user", fmt.Sprintf("flood%d@example.test", i), "-password-b64", base64.StdEncoding.EncodeToString([]byte("flood-password")))
 			results <- result{code, out}
 			answered.Add(1)
 			peer.sig.Notify()
@@ -202,8 +201,8 @@ func TestDovecotLoginFlood(t *testing.T) {
 	for range flood - edgeAdmission {
 		select {
 		case r := <-results:
-			if r.code != 75 {
-				t.Fatalf("an excess login during the flood: exit %d, want 75 (temporary failure): %s", r.code, r.out)
+			if r.code != 0 {
+				t.Fatalf("an excess login during the flood: exit %d, want a temporary failure: %s", r.code, r.out)
 			}
 			excess = append(excess, r.out)
 		case <-limit:
@@ -225,8 +224,8 @@ func TestDovecotLoginFlood(t *testing.T) {
 	for range edgeAdmission {
 		select {
 		case r := <-results:
-			if r.code != 75 {
-				t.Fatalf("a held login after release: exit %d, want 75: %s", r.code, r.out)
+			if r.code != 0 {
+				t.Fatalf("a held login after release: exit %d, want a temporary failure: %s", r.code, r.out)
 			}
 		case <-limit:
 			t.Fatal("held logins not answered after release")

@@ -93,7 +93,9 @@ The edge limits are the maintainer's decision of 2026-12-06 on #2 (they
 supersede 256 MiB and pids 160 of Q2); the store keeps its limits, with the
 same 32 MiB `base_dir` tmpfs. Production Compose today has no read-only root
 and no tmpfs there. The figures under Results were measured at the first
-limits, where marked.
+limits, where marked. Since keepia/mail#49 the production edge
+(`deploy/edge/dovecot/dovecot.conf`, read-only root with tmpfs, root master)
+uses these login values; no new figures were measured.
 
 Material is agent-shaped: `keepia.conf` (written last, atomically) points to a
 material set directory and carries the API key and `login_greeting = Keepia

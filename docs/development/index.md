@@ -593,7 +593,7 @@ release (#5):
 | `ghcr.io/keepia/mail-unbound` | [`images/unbound/Dockerfile`](../../images/unbound/Dockerfile) | 10053, no capabilities | `unbound-control status` |
 | `ghcr.io/keepia/mail-olefy` | [`images/olefy/Dockerfile`](../../images/olefy/Dockerfile) | 10055, no capabilities | olefy's `PING` answered by `PONG` |
 | `ghcr.io/keepia/mail-sogo` | [`images/sogo/Dockerfile`](../../images/sogo/Dockerfile) | 10060, no capabilities | `GET /SOGo/` answered by an HTTP status line |
-| `ghcr.io/keepia/mail-dovecot` (edge and store Dovecot, `edge-addresses`; keepia/mail#38) | [`images/dovecot/Dockerfile`](../../images/dovecot/Dockerfile) | 1000:1000, `SYS_CHROOT` ceiling | IMAP `* OK ` and LMTP `220 ` greetings |
+| `ghcr.io/keepia/mail-dovecot` (edge and store Dovecot, `edge-addresses`; keepia/mail#38) | [`images/dovecot/Dockerfile`](../../images/dovecot/Dockerfile) | 1000:1000, no setuid or setgid file; edge Dovecot runs `keepia-dovecot-start edge` as 0:0 with five capabilities (keepia/mail#49) | IMAP `* OK ` and LMTP `220 ` greetings |
 
 Each Debian-based image lists its installed packages in
 `/usr/share/keepia/packages.txt`; the Keepia image has none, because it is
@@ -799,15 +799,20 @@ replica with `scripts/edge-bootstrap-test.sh`
   edge Dovecot answers every lookup with a temporary failure, and every
   Unbound refuses everything but its health zone.
 - **Every container** drops all capabilities, runs with
-  `no-new-privileges` and a fixed non-root uid (Postfix's master aside),
+  `no-new-privileges` and a fixed non-root uid. Two exceptions run a root
+  master: Postfix, and edge Dovecot (keepia/mail#49: root master with
+  CHOWN KILL SETGID SETUID SYS_CHROOT, read-only root and mounts, login
+  processes as their own uid in a chroot; [edge
+  service](edge-service.md#privileges)). Each
   has its memory limit (architecture section 9), a process limit
   (`pids_limit`), a protocol healthcheck, and fixed addresses; it listens only on them or on loopback
   (R-BIND-PRIVATE). Programs that read their address from the
   environment or the command line (Keepia, Postgres, Valkey, memcached,
-  rspamd, olefy, SOGo) keep a read-only root file system. Postfix,
-  Dovecot, ClamAV and Unbound read it only from their configuration, so a
-  `configs:` entry with the address is mounted there, which Compose does
-  not allow on a read-only root.
+  rspamd, olefy, SOGo, and edge Dovecot through `import_environment`) keep
+  a read-only root file system. Postfix, store Dovecot, ClamAV and Unbound
+  read it only from their configuration, so a `configs:` entry with the
+  address is mounted there, which Compose does not allow on a read-only
+  root.
 - **Static configuration** lives in [`deploy/`](../../deploy)
   (`deploy/<role>/<service>/`); the agent replaces it in 0.2.0.
 - **Volumes** are named; every image `VOLUME` is covered, so Compose

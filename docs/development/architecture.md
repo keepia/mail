@@ -249,6 +249,10 @@ their source and the milestone test that proves them.
   `inet_listener`. The client-asserted fields, `rip` for bans included, are
   then as trustworthy as those two containers. **Test (0.2.0):** no other
   container can connect (measured as enforceable, review 3, probe 1).
+  Inside edge Dovecot only the auth workers have the HTTP auth socket's
+  group 2526; the login processes run as their own uid in a chroot and get
+  `EACCES` (keepia/mail#49; [edge service](edge-service.md#privileges);
+  `TestEdgeDovecotPrivileges`, compose test 22).
 - **R-STORE-KEY-EDGE-DOVECOT** (review 2, B4): the edge's client key for
   the stores' listeners (section 4) is mounted **only** into the edge Dovecot
   container (the agent writes it into a volume no other container mounts),
@@ -608,12 +612,22 @@ These risks are accepted by the maintainer: M1 (comment
   unit and can use its egress gate identity, for example a compromised clamd
   reaching Valkey and the quarantine intake (N18). Egress gates never hold
   the `edge-dovecot` or front keys. On the edge, Dovecot's login processes
-  run as the same uid 1000, with the auth socket's group 2526, as its auth
-  workers, so a compromised login process can ask keepia-edge for any
-  mailbox's route and master credential: a rootless Dovecot master cannot
-  separate them, also with the source-built `mail-dovecot` (keepia/mail#38;
-  [edge service](edge-service.md#compose-service)). keepia/mail#49
-  gives them their own uid with a root master on the edge only.
+  run as their own uid (`dovenull`) in a chroot under a root master with
+  five capabilities (keepia/mail#49; [edge
+  service](edge-service.md#privileges)): they cannot open the auth socket,
+  the agent's files or the doveadm socket. What remains of N18 there: in
+  the high-performance login mode (keepia/mail#2) one login process serves
+  up to 64 connections, so a compromised one sees the master credential in
+  the proxy replies of the sessions it serves (per-mailbox credentials:
+  keepia/mail#69); login processes can write anvil's `who`, so the agent
+  treats it as untrusted; and a forged pid there lets a kick signal any
+  uid 1000 process, anvil itself included, which empties `who` and leaves
+  sessions open across the restart un-kickable until they end (the agent
+  then falls back to a forced close, keepia/mail#44). C13 (nothing
+  chroots) ends on the edge; store Dovecot stays rootless without
+  capabilities. Ports below 1024 bind without `NET_BIND_SERVICE` because
+  Docker sets `net.ipv4.ip_unprivileged_port_start=0` in the container
+  (measured); another runtime would need it.
 - Quarantined message bodies leave the stores and live in Postgres on
   control, encrypted under the quarantine key; control can read them.
 - If 0.5.0 shows that SOGo does not pass the token on to IMAP, the fallback is
@@ -883,10 +897,17 @@ Dovecot 2.4.5, no source patch (maintainer, 2026-12-03).
   #48). The agent sends one HTTP/1.1 request per connection without
   `Connection: close`, reads one exact answer and closes the connection.
   `authTest` and `authLookup` answer `unknownMethod` there.
-  "Agent-only" fully holds only after keepia/mail#49: today every Dovecot
-  process of the role, `imap-login` and `pop3-login` included, runs as uid
-  1000 and could open the 0660 socket, so until then the socket keeps out
-  every other container, not Dovecot's own login processes.
+  On the edge the listener is `user = root`, `group = keepia-dovecot-api`
+  (2528), `mode = 0660`, in a volume directory root:2528 0750 that only
+  the agent (`group_add: ["2528"]`) shares; `service doveadm` stays root
+  (`reload` needs it). The login processes (uid 2527, chrooted) and the
+  vmail processes get `EACCES` (keepia/mail#49). The agent's volume with `keepia.conf` and the
+  client key is 65532:1000 0750 with files 0640, read-only in edge
+  Dovecot, read there by the root `config` process through its vmail
+  group. A kick reaches proxied sessions through the login processes'
+  admin sockets, which needs the high-performance login mode
+  (`client_limit > 1`, `mail_max_userip_connections > 0`); after a kick
+  the agent checks for an anvil restart (N18) before it relies on it.
 - **Generation budget: one old generation** (maintainer, 2026-12-06,
   replaces "p ≤ K_old−2 with K_old ≥ 3"): on the edge every old generation
   keeps its login processes and their heap, about 100 MB per generation at

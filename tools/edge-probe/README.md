@@ -71,9 +71,10 @@ for the agent's authenticated replica delivery. All records are synthetic.
   status socket inside the edge container.
 - `-mode counters` prints the status socket's counters as one JSON line for
   every line read from stdin (the tests' long-lived counter reader).
-- `-mode sasl -user U -password-b64 P -phase ok|failed` runs one SASL PLAIN
-  exchange on Dovecot's `/run/dovecot/auth-client` inside the Dovecot
-  container, with exact password bytes.
+- `-mode sasl -user U -password-b64 P -phase ok|failed|tempfail [-rip A]`
+  runs one SASL PLAIN exchange on Dovecot's `/run/dovecot/auth-client`
+  inside the Dovecot container, with exact password bytes, optionally from
+  the client address A (Dovecot's auth penalty counts by it).
 - `-mode cgroup` prints the container's `memory.peak` and `memory.max` (the
   Dovecot image has no `cat`).
 - `-mode boundary -service keepia-edge|edge-dovecot|edge-postfix|other` runs
@@ -81,8 +82,32 @@ for the agent's authenticated replica delivery. All records are synthetic.
   credentials and mounts: the intended sockets connect with their owners and
   modes, every other is refused with `ENOENT` or `EACCES`, consumers' socket
   directories are read-only; in `keepia-edge` the replica directory is
-  read-only and `lo` the only interface, in edge Dovecot every process keeps
-  group 2526 (`scripts/compose-edge-test.sh`, test 22).
+  read-only and `lo` the only interface, in edge Dovecot the process table
+  of keepia/mail#49 (root only tini, the master, `config` and
+  `doveadm-server` with exactly the five capabilities, everything else
+  without; login processes 2527:2527 [2527]; anvil 1000; group 2526 only on
+  the auth workers; `scripts/compose-edge-test.sh`, test 22).
+- `-mode identities [-user U] [-agent-dir D] [-api-socket S -api-key K]`
+  runs as root inside edge Dovecot, checks the same process table and
+  replays every distinct non-root identity it finds (and 65532 with group
+  2528 when `-api-socket` is given) by running itself as
+  `-mode identity-check` under that identity: every socket in
+  `/run/dovecot`, held open during the replay, the auth socket, a `PASS`
+  lookup on `auth-userdb`, every `srv.*-login/<pid>` socket, `keepia.conf`
+  and `client.key` in D, and a `reload` over the doveadm socket S. Only an
+  identity with group 2526 reaches the auth socket, no identity reaches an
+  admin socket, a login identity gets no userdb answer and cannot read D,
+  vmail's lookup is answered (positive control), only the agent identity
+  reloads (200), and no replay starts a root process other than the
+  agent's `doveadm-server` and `config` (`TestEdgeDovecotPrivileges`,
+  test 22).
+- `-mode imap-keep -addr A:P -user U -password-b64 P -hold D` logs one IMAP
+  session in and sends `NOOP` until the server ends it, printing
+  `greeting`, `login`, `noop N` and `ended <line>`; it fails if the session
+  is still open after D (the kick checks).
+- `-mode relay -listen L -target T` relays connections from the socket L
+  (mode 0660) to the socket T (the flood test's stand-in edge, reached as
+  uid 65532 with group 2526).
 - `-mode imap-hold -count N -hold D -user U -password-b64 P` opens N IMAP
   connections to `127.0.0.1:143` inside the Dovecot container, logs each in,
   keeps them open for D and requires a `NOOP` answer afterwards; it also
@@ -102,18 +127,29 @@ Passwords are `short` for every mailbox except `unicode@` (`päss🔐`) and
 
 ## Dovecot tests (keepia/mail#34)
 
-`scripts/edge-test.sh` runs the `TestDovecot*` tests with the Dovecot image
-Compose pins (`docker-compose.yml`) and the verified Keepia image as runtime
-root for the `keepia-mail` binary built from the checkout. The Dovecot
-container runs as 1000 with only the auth socket's group (2526, or the
-test's own group against the fake peer), read-only, `network=none`, without
-capabilities except `SYS_CHROOT`. The Lua script is always
+`scripts/edge-test.sh` runs the `TestDovecot*` and `TestEdgeDovecot*` tests
+with the Dovecot image Compose pins (`docker-compose.yml`) and the verified
+Keepia image as runtime root for the `keepia-mail` binary built from the
+checkout. The tests of the production `dovecot.conf` start it as Compose
+does since keepia/mail#49 (`runtime_test.go`: 0:0 with CHOWN KILL SETGID
+SETUID SYS_CHROOT, read-only with the two tmpfs, `edge-vmail` and the auth
+directory read-only, `keepia-dovecot-start edge`). The adapter and soak
+tests run a rootless fixture configuration as 1000 with only the auth
+socket's group (2526, or the test's own group against the fake peer),
+read-only, `network=none`, without capabilities. The Lua script is always
 `deploy/edge/dovecot/keepia.lua`; fixture-only suffixes wrap its functions
 to feed exact password bytes and to report whether the LMTP lookup's
 password field is `{PLAIN}<pass>` (doveadm does not print that field).
 `TestDovecotLoginFlood` runs the production `dovecot.conf` instead, with
-edge Dovecot's Compose limits, against a stand-in for the edge that holds
-its admission's 10 verifications. `TestDovecotWorkload` runs it against the
+edge Dovecot's Compose runtime, against a stand-in for the edge that holds
+its admission's 10 verifications (reached through the relay; the logins
+come from the probe's `sasl` mode, since each `doveadm` run as vmail would
+write a parsed configuration into the 8 MiB `/tmp`).
+`TestEdgeDovecotPrivileges` runs it against the real service and a TLS
+store Dovecot (process table, login chroot, identity replay, kick before
+and after a reload, forged `CONNECT` with the master's and anvil's pid, a
+clean stop); `TestEdgeDovecotListeners` checks its services and listeners
+statically and in a running container. `TestDovecotWorkload` runs it against the
 real service with Argon2id hashes under a login flood from one process,
 40 held IMAP connections and LMTP probes (keepia/mail#35).
 `TestDovecotSoak` is opt-in (`KEEPIA_EDGE_SOAK=<rounds>`); its factor arms

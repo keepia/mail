@@ -33,6 +33,9 @@ type settings struct {
 	mode, dir, edgeIP, storeIP, phase, dirMode string
 	user, password64, protocol, service        string
 	rcptReply                                  string
+	agentDir, apiSocket, apiKey, srv, addr     string
+	rip, sockets                               string
+	listen, target                             string
 	generation                                 uint64
 	stale, partialRoute, argon2id              bool
 	count                                      int
@@ -41,7 +44,7 @@ type settings struct {
 
 func main() {
 	var s settings
-	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health, status, counters, sasl, cgroup, boundary, imap-hold, lmtp-latency or auth-flood (synthetic fixtures only)")
+	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health, status, counters, sasl, cgroup, boundary, identities, imap-hold, imap-keep, lmtp-latency, auth-flood or relay (synthetic fixtures only)")
 	flag.StringVar(&s.dir, "dir", "/var/lib/keepia-edge", "owned private directory (replica or socket parent)")
 	flag.StringVar(&s.dirMode, "dir-mode", "0750", "init-ipc: socket parent mode, 0750 (auth, maps) or 0700 (status)")
 	flag.StringVar(&s.edgeIP, "edge-gate-ip", "172.30.1.2", "configured private edge-gate IPv4")
@@ -57,7 +60,16 @@ func main() {
 	flag.StringVar(&s.user, "user", "one@example.test", "sasl: synthetic login")
 	flag.StringVar(&s.password64, "password-b64", "c2hvcnQ=", "sasl: synthetic password bytes, base64")
 	flag.StringVar(&s.protocol, "protocol", "smtp", "sasl: service")
+	flag.StringVar(&s.rip, "rip", "", "sasl: the client address Dovecot's auth penalty counts by (optional)")
 	flag.StringVar(&s.service, "service", "", "boundary: the template service this runs in (keepia-edge, edge-dovecot, edge-postfix or other)")
+	flag.StringVar(&s.agentDir, "agent-dir", "/var/lib/keepia/edge-dovecot", "identities: the agent directory (keepia.conf, client.key), if present")
+	flag.StringVar(&s.apiSocket, "api-socket", "", "identities: the agent-only doveadm HTTP socket, if any")
+	flag.StringVar(&s.apiKey, "api-key", "", "identities: the doveadm API key (base64) for -api-socket")
+	flag.StringVar(&s.srv, "srv", "", "identity-check (internal): per-pid admin sockets, comma separated")
+	flag.StringVar(&s.sockets, "sockets", "", "identity-check (internal): every other socket in /run/dovecot, comma separated")
+	flag.StringVar(&s.addr, "addr", "", "imap-keep: IMAP host:port")
+	flag.StringVar(&s.listen, "listen", "", "relay: the unix socket to listen on")
+	flag.StringVar(&s.target, "target", "", "relay: the unix socket to copy to")
 	flag.Parse()
 	if err := run(s); err != nil {
 		fmt.Fprintln(os.Stderr, "FAIL edge-probe:", err)
@@ -83,8 +95,16 @@ func run(s settings) error {
 		return cgroupMemory()
 	case "boundary":
 		return boundary(s)
+	case "identities":
+		return identities(s)
+	case "identity-check":
+		return identityCheck(s)
 	case "imap-hold":
 		return imapHold(s)
+	case "imap-keep":
+		return imapKeep(s)
+	case "relay":
+		return relay(s)
 	case "lmtp-latency":
 		return lmtpLatency(s)
 	case "auth-flood":

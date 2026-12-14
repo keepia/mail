@@ -1,0 +1,154 @@
+#!/bin/sh
+# shellcheck disable=SC2086 # /proc fields are split on purpose; no globbing (set -f)
+# keepia-dovecot-start edge: the edge Dovecot's start check (keepia/mail#49,
+# design 4; edge-service.md, "Privileges"). It refuses a runtime that is not
+# the template's and never repairs one: one line
+# "keepia-dovecot-start: <check>: <observed>" on stderr, exit 1. Then it runs
+# the root master in the foreground. Process state comes from /proc/self by
+# shell redirection; any helper that fails is a refusal.
+#
+# The runtime it requires (docker-compose.yml, edge-dovecot): uid and gid 0
+# with no supplementary group; exactly CHOWN KILL SETGID SETUID SYS_CHROOT
+# (effective, permitted and bounding), nothing inheritable or ambient,
+# no-new-privileges; a read-only root file system; /run/dovecot (0:0 0755)
+# and /tmp as nosuid,nodev,noexec tmpfs; every other mount under /run, /srv,
+# /var and /etc read-only; the empty edge-vmail (1000:1000, no group or
+# other write); keepia-edge's auth socket directory 65532:2526 0750; the
+# agent directory, when present, readable by the config process's identity;
+# KEEPIA_DOVECOT_LISTEN one IPv4 address; the image's users and groups.
+set -uf
+
+refuse() {
+	printf 'keepia-dovecot-start: %s: %s\n' "$1" "$2" >&2
+	exit 1
+}
+
+[ "$#" = 1 ] && [ "$1" = edge ] || refuse role "want exactly the argument edge"
+
+caps=00000000000400e1 # CHOWN KILL SETGID SETUID SYS_CHROOT
+
+# 1, 2: identity and capabilities of this process (and so of the master).
+uid='' gid='' groups=x nnp='' capinh='' capprm='' capeff='' capbnd='' capamb=''
+while IFS= read -r line; do
+	case $line in
+	Uid:*) uid=${line#Uid:} ;;
+	Gid:*) gid=${line#Gid:} ;;
+	Groups:*) groups=${line#Groups:} ;;
+	NoNewPrivs:*) nnp=${line#NoNewPrivs:} ;;
+	CapInh:*) capinh=${line#CapInh:} ;;
+	CapPrm:*) capprm=${line#CapPrm:} ;;
+	CapEff:*) capeff=${line#CapEff:} ;;
+	CapBnd:*) capbnd=${line#CapBnd:} ;;
+	CapAmb:*) capamb=${line#CapAmb:} ;;
+	esac
+done </proc/self/status || refuse identity "/proc/self/status unreadable"
+set -- $uid
+[ "$*" = '0 0 0 0' ] || refuse identity "uid $*, want 0"
+set -- $gid
+[ "$*" = '0 0 0 0' ] || refuse identity "gid $*, want 0"
+set -- $groups
+[ "$*" = 0 ] || refuse identity "supplementary groups [$*], want [0]"
+for pair in "CapEff $capeff" "CapPrm $capprm" "CapBnd $capbnd"; do
+	set -- $pair
+	[ "${2:-}" = "$caps" ] || refuse capabilities "$1 ${2:-none}, want $caps"
+done
+for pair in "CapAmb $capamb" "CapInh $capinh"; do
+	set -- $pair
+	[ "${2:-}" = 0000000000000000 ] || refuse capabilities "$1 ${2:-none}, want 0"
+done
+set -- $nnp
+[ "${1:-}" = 1 ] || refuse no-new-privileges "NoNewPrivs ${1:-none}, want 1"
+
+# 3: mounts. mountinfo: id parent dev root mountpoint options [optional] -
+# fstype source superoptions. Mount points with blanks are escaped (\040).
+root_ro='' run_ok='' tmp_ok=''
+while read -r _ _ _ _ point options rest; do
+	fstype=${rest#*- }
+	fstype=${fstype%% *}
+	case ,$options, in *,ro,*) ro=1 ;; *) ro='' ;; esac
+	case $point in
+	/)
+		[ -n "$ro" ] || refuse mounts "/ is $options, want ro"
+		root_ro=1
+		;;
+	/run/dovecot | /tmp)
+		[ "$fstype" = tmpfs ] || refuse mounts "$point is $fstype, want tmpfs"
+		for o in nosuid nodev noexec; do
+			case ,$options, in *,$o,*) ;; *) refuse mounts "$point is $options, want $o" ;; esac
+		done
+		[ "$point" = /tmp ] && tmp_ok=1 || run_ok=1
+		;;
+	/run/* | /srv/* | /var/* | /etc/*)
+		[ -n "$ro" ] || refuse mounts "$point is $options, want ro"
+		;;
+	esac
+done </proc/self/mountinfo || refuse mounts "/proc/self/mountinfo unreadable"
+[ -n "$root_ro" ] || refuse mounts "no root mount"
+[ -n "$run_ok" ] || refuse mounts "/run/dovecot is not a tmpfs mount"
+[ -n "$tmp_ok" ] || refuse mounts "/tmp is not a tmpfs mount"
+owner=$(stat -c '%u:%g %a' /run/dovecot) || refuse mounts "/run/dovecot: stat failed"
+[ "$owner" = '0:0 755' ] || refuse mounts "/run/dovecot is $owner, want 0:0 755"
+
+# 4: edge-vmail stays empty (R-EDGE-NO-STORAGE): owner 1000:1000, no group
+# or other write, nothing in it that vmail can see. Both historical shapes
+# (0700, 0750) pass.
+owner=$(stat -c '%u:%g %a' /srv/vmail) || refuse vmail "/srv/vmail: stat failed"
+case $owner in
+'1000:1000 '[0-7][0145][0145]) ;;
+*) refuse vmail "/srv/vmail is $owner, want 1000:1000 without group or other write" ;;
+esac
+found=$(setpriv --reuid=1000 --regid=1000 --clear-groups find /srv/vmail -mindepth 1 -print -quit 2>&1) ||
+	refuse vmail "find as vmail failed: $(printf '%s\n' "$found" | head -n 1 | cut -b 1-200)"
+[ -z "$found" ] || refuse vmail "/srv/vmail is not empty"
+
+# 5: keepia-edge's auth socket directory.
+owner=$(stat -c '%u:%g %a' /run/keepia-edge-auth) || refuse auth-socket "/run/keepia-edge-auth: stat failed"
+[ "$owner" = '65532:2526 750' ] || refuse auth-socket "/run/keepia-edge-auth is $owner, want 65532:2526 750"
+
+# 6: the agent directory (keepia/mail#44), checked only with the config
+# process's identity (uid 0, groups 0 and vmail): the root shell itself
+# cannot see into a 65532:1000 0750 directory.
+agent=/var/lib/keepia/edge-dovecot
+if [ -e "$agent" ]; then
+	setpriv --groups=0,1000 test -x "$agent" ||
+		refuse agent "agent directory not searchable by the config identity"
+	if setpriv --groups=0,1000 test -e "$agent/keepia.conf"; then
+		err=$(setpriv --groups=0,1000 doveconf -x -c /etc/dovecot/dovecot.conf 2>&1 >/dev/null) ||
+			refuse agent "doveconf: $(printf '%s\n' "$err" | head -n 1 | cut -b 1-200)"
+		ca=$(setpriv --groups=0,1000 doveconf -c /etc/dovecot/dovecot.conf -h ssl_client_ca_file 2>/dev/null) ||
+			refuse agent "doveconf -h ssl_client_ca_file failed"
+		[ -n "$ca" ] || refuse agent "keepia.conf not read (ssl_client_ca_file empty)"
+	fi
+fi
+
+# 7: the listen address (docker-compose.yml: one IPv4 literal).
+listen=${KEEPIA_DOVECOT_LISTEN:-}
+case $listen in
+*[!0-9.]* | '' | .* | *. | *..*) refuse listen "KEEPIA_DOVECOT_LISTEN [$listen], want one IPv4 address" ;;
+esac
+old_ifs=$IFS
+IFS=.
+set -- $listen
+IFS=$old_ifs
+[ "$#" = 4 ] || refuse listen "KEEPIA_DOVECOT_LISTEN [$listen], want one IPv4 address"
+for o in "$@"; do
+	case $o in 0 | [1-9] | [1-9][0-9] | 1[0-9][0-9] | 2[0-4][0-9] | 25[0-5]) ;;
+	*) refuse listen "KEEPIA_DOVECOT_LISTEN [$listen], want one IPv4 address" ;;
+	esac
+done
+
+# 8: the image's names and ids, which dovecot.conf uses by name.
+for want in passwd:vmail:1000:1000 passwd:dovenull:2527:2527 group:keepia-edge-auth:2526 group:keepia-dovecot-api:2528; do
+	db=${want%%:*}
+	rest=${want#*:}
+	name=${rest%%:*}
+	ids=${rest#*:}
+	entry=$(getent "$db" "$name") || refuse identities "$db $name missing"
+	case $db in
+	passwd) got=$(printf '%s\n' "$entry" | cut -d: -f3,4) ;;
+	group) got=$(printf '%s\n' "$entry" | cut -d: -f3) ;;
+	esac
+	[ "$got" = "$ids" ] || refuse identities "$db $name is $got, want $ids"
+done
+
+exec /usr/sbin/dovecot -F -c /etc/dovecot/dovecot.conf

@@ -34,7 +34,7 @@ A configuration outside these rules is refused before anything is bound.
 
 | Socket | Parent | Socket mode | Group |
 |---|---|---|---|
-| auth | owner 65532, group 2526, mode 0750 | 0660 | 2526 (edge Dovecot's supplementary group) |
+| auth | owner 65532, group 2526, mode 0750 | 0660 | 2526 (edge Dovecot's auth workers only, "Privileges") |
 | maps | owner 65532, group 2525, mode 0750 | 0660 | 2525 (Postfix's supplementary group) |
 | status | owner 65532, mode 0700 | 0600 | unchanged (owner only) |
 
@@ -172,8 +172,8 @@ keepia/mail#2's typed writer, not by this include order.
 
 The protocol name is the caller's claim: any process that can open the
 auth socket can ask as `imap`. The boundary is the socket's group 2526,
-given only to edge Dovecot, and the store-client key, mounted only into
-edge Dovecot.
+given only to edge Dovecot's auth workers ("Privileges"), and the
+store-client key, mounted only into edge Dovecot.
 
 ### Idle connections: the client closes first
 
@@ -371,7 +371,7 @@ pids 128, `GOMAXPROCS=2` and `GOMEMLIMIT=256MiB`.
 | Volume | Mounted by | Mode |
 |---|---|---|
 | `edge-replica` | `keepia-edge` at `/var/lib/keepia-edge` | read-only (the agent's read-write mount comes with keepia/mail#2) |
-| `edge-auth-http` | `keepia-edge` at `/run/keepia-edge-auth`; `edge-dovecot` there too | edge read-write; Dovecot read-only, with group 2526 |
+| `edge-auth-http` | `keepia-edge` at `/run/keepia-edge-auth`; `edge-dovecot` there too | edge read-write; Dovecot read-only, reached by its auth workers (group 2526) |
 | `edge-socketmaps` | `keepia-edge` at `/run/keepia-edge-maps`; `edge-postfix` there too | edge read-write; Postfix read-only (its `postfix` user has group 2525 in the image) |
 | `edge-status` | `keepia-edge` at `/run/keepia-edge-status` | edge read-write (the agent's read-only mount comes with keepia/mail#2) |
 
@@ -383,22 +383,120 @@ network and no shared namespace a volume is the only way in: the mounts
 are the boundary. Inside the containers the socket modes add to it (a
 process of `edge-postfix` without group 2525 gets `EACCES`), but
 Postfix's master runs as root with `DAC_OVERRIDE` and is held back by the
-mounts alone. Edge Dovecot gets only group 2526, kept by every Dovecot
-process, so it shares no group with Postfix.
+mounts alone. In edge Dovecot only the auth workers have group 2526
+("Privileges"), so it shares no group with Postfix.
 
-The boundary is the edge Dovecot container, not its auth process: every
-process in it runs as uid 1000 with group 2526, the internet-facing,
-unchrooted login processes (`imap-login`, `pop3-login`,
-`submission-login`) included, so each can open the auth socket. A
-pre-authentication compromise of a login process can therefore ask
-`/v1/lookup` for any mailbox's route and master credential. This is the
-accepted risk N18 of [architecture](architecture.md) (login processes are
-inside their unit; the same uid already reaches Dovecot's own auth
-sockets). The source-built `mail-dovecot` (keepia/mail#38) does not change
-this: with a rootless master Dovecot cannot run the login processes under
-another uid (it stops with `fchown() failed for /run/dovecot/login`),
-cannot drop the container's group 2526 for them and cannot chroot them.
-keepia/mail#49 separates them with a root master on the edge only.
+### Privileges
+
+Since keepia/mail#49 edge Dovecot separates its processes with a root
+master; store Dovecot stays rootless and gets no capability. Before it, every
+edge Dovecot process ran as uid 1000 with group 2526, and a compromised
+login process could ask `/v1/lookup` for any mailbox's route and master
+credential (a rootless master cannot give login processes another uid,
+drop a group for them or chroot them).
+
+**Runtime** (`docker-compose.yml`, `edge-dovecot`): `user: "0:0"`,
+`cap_drop: ALL`, `cap_add` exactly CHOWN, KILL, SETGID, SETUID and
+SYS_CHROOT (CapEff `0x400e1`), `no-new-privileges`, `read_only: true`, no
+Compose group, the command `/usr/local/bin/keepia-dovecot-start edge` after
+tini, the listen address in `KEEPIA_DOVECOT_LISTEN` (`listen =
+$ENV:KEEPIA_DOVECOT_LISTEN` with `import_environment`, so a reload keeps
+it), tmpfs `/run/dovecot` (0:0 0755, `nosuid,nodev,noexec`, 32 MiB, about
+2.2 MB per configuration generation) and `/tmp` (8 MiB), `edge-vmail` and
+`edge-auth-http` read-only, and the two `configs:` (`dovecot.conf`,
+`keepia.lua`) only. The health probe drops to nobody (`setpriv
+--reuid=65534`) before it connects. Binding 24 and 143 needs no
+`NET_BIND_SERVICE`: Docker sets `net.ipv4.ip_unprivileged_port_start=0` in
+the container (measured 0); another runtime would need it.
+
+| Process | uid:gid [groups] | Capabilities |
+|---|---|---|
+| tini, `dovecot` (master), `config` | 0:0 [0]; `config` [0 1000] (`extra_groups = vmail`, it reads the agent's `keepia.conf`) | CHOWN KILL SETGID SETUID SYS_CHROOT |
+| `doveadm-server` (only while a doveadm request runs) | 0:0 [0] | the same |
+| `auth-worker` | 1000:1000 [1000 2526] | none |
+| `auth`, `anvil`, `log`, `stats`, `dns-client`, `lmtp` (proxy only) | 1000:1000 [1000] | none |
+| `imap-login`, `pop3-login` | 2527:2527 [2527] (`dovenull`), chrooted to `/run/dovecot/login` | none |
+
+The image adds the groups `keepia-edge-auth` (2526) and
+`keepia-dovecot-api` (2528, the agent's doveadm socket of keepia/mail#44)
+and the user `dovenull` (2527, no home, no shell), and strips every setuid
+and setgid bit (`check-install` and `image-test.sh` refuse one).
+
+Sockets in `/run/dovecot` (measured, upstream defaults apart from the
+disabled listeners below):
+
+| Owner:group mode | Sockets |
+|---|---|
+| root:root 0600 | `config`, `master`, `doveadm-server`, `auth-master`, `log-errors`, `stats-reader`, `srv.imap-login/<pid>` (one per login process: the master's kick path; never vmail) |
+| vmail:root 0600 | `auth-client`, `auth-login`, `auth-worker` |
+| root:vmail 0660 | `anvil`, `anvil-auth-penalty`, `anvil-connect-limit`, `stats-writer` |
+| 0666 | `auth-userdb` (vmail; a `PASS` lookup from the login or the agent identity is refused, measured), `auth-token`, `dns-client`, `login/login`, `login/dns-client`, `token-login/tokenlogin` |
+| dovenull:root 0600 | `login/stats-writer` |
+
+Every other listener is off with `mode = 0` (`imap`, `imap-hibernate`,
+`imap-urlauth*`, `indexer*`, `dict*`, `lmtp`'s unix listener):
+`TestEdgeDovecotListeners` compares the running list with the planned one.
+
+**Login mode.** keepia/mail#2's high-performance mode stays: `client_limit
+= 64`, `restart_request_count = unlimited`, `process_min_avail = 2`,
+`process_limit` 12 (`imap-login`) and 4 (`pop3-login`). Kick depends on it:
+Dovecot 2.4.5 kicks a proxied session through the login process's
+`srv.*-login/<pid>` admin socket only with `client_limit > 1` and
+`mail_max_userip_connections > 0` (10 here); otherwise anvil signals the
+pid, which it cannot as vmail (`kill(...) failed`), and a failed connect
+to the admin socket panics anvil (upstream defect, avoided by this mode).
+**Anvil runs as vmail**, not root: login processes can write anvil's
+session list (`who`) with forged `CONNECT` lines, and anvil kills the
+named pid on a kick without checking it. As vmail that reaches only uid
+1000 processes, never the master.
+
+**Start check** (`images/dovecot/keepia-dovecot-start`). Before `exec
+dovecot -F` it refuses, with one line `keepia-dovecot-start: <check>:
+<observed>` and exit 1, and never repairs: uid and gid other than 0 or any
+supplementary group but 0 (`identity`); capabilities other than the five
+in the effective, permitted and bounding sets, or any inheritable or
+ambient one (`capabilities`); `NoNewPrivs` 0; a writable root, a
+writable mount under `/run`, `/srv`, `/var` or `/etc`, or `/run/dovecot`
+and `/tmp` that are not `nosuid,nodev,noexec` tmpfs or `/run/dovecot`
+not 0:0 0755 (`mounts`); `edge-vmail` not 1000:1000 without group or
+other write, or not empty for vmail (`vmail`); the auth directory not
+65532:2526 0750 (`auth-socket`); with the agent directory
+`/var/lib/keepia/edge-dovecot` present, a directory the config identity
+(groups 0 and vmail) cannot search, or a `keepia.conf` that `doveconf -x`
+cannot read with the files it references (the line carries `doveconf`'s
+first stderr line only, never a file's content), or one without
+`ssl_client_ca_file` (`agent`); a listen address that is not one IPv4
+literal (`listen`); and the image's names and ids (`identities`). A
+Compose override of user, capabilities, mounts or command is refused or
+skips the start check, which `scripts/compose-test.sh` test 10 catches.
+
+**Upgrade.** Image and template must match. A new template with an old
+image exits 127 (no `keepia-dovecot-start`) and fails closed; an old
+template with a new image runs the old rootless mode, with the exposure
+above. `edge-vmail` from 0.1.0 or later (1000:1000, 0700 or 0750) needs no
+step.
+
+**Diagnostics.** `docker compose exec edge-dovecot` is root with the five
+capabilities, but without `DAC_OVERRIDE` it cannot open vmail's 0600
+sockets: run `doveadm auth`, `who` and similar as vmail (`docker compose
+exec -u 1000:1000 edge-dovecot doveadm ...`; each run as vmail parses the
+configuration into the 8 MiB `/tmp`, so a few at a time), and `doveadm
+reload` or `kick` as root.
+
+**Residual (accepted risk N18, [architecture](architecture.md)).** In
+high-performance mode one login process serves up to 64 connections, so a
+compromised one sees the other sessions it serves, the master credential
+in their proxy replies included; per-mailbox credentials are
+keepia/mail#69. The login processes can write anvil's `who` (forged or
+dropped sessions), so keepia/mail#44's agent treats `who` as untrusted. A
+forged pid lets a kick signal any uid 1000 process, anvil itself
+included; the master restarts it, but a restarted anvil has an empty `who`
+and sessions open across it can no longer be kicked until they end. The
+agent of keepia/mail#44 detects an anvil restart around a kick and then
+falls back to a forced close (reload with `shutdown_clients = yes` or a
+restart of edge Dovecot). `TestEdgeDovecotPrivileges` pins both: a forged
+`CONNECT` with the master's pid gets `kill(<pid>) failed: Operation not
+permitted` and changes nothing, one with anvil's pid restarts anvil.
 
 Edge Dovecot and Postfix depend on `keepia-edge` with `service_started`
 and never wait for its health. Until the agent of keepia/mail#2 writes
@@ -423,7 +521,11 @@ of waiting). It is never part of the release bundle; CI's bundle test
   container of the template, and that `keepia-edge` mounts nothing else;
   its runtime (user, groups, network, read-only, capabilities,
   `no-new-privileges`, memory, CPUs, weight, pids, `GOMAXPROCS`,
-  `GOMEMLIMIT`); `edge-dovecot`'s only added group 2526; a wrong
+  `GOMEMLIMIT`); `edge-dovecot` without a Compose group and with
+  `edge-vmail` and `edge-auth-http` read-only; `edge-probe -mode
+  identities` inside it (each process identity replayed: only the auth
+  worker reaches the auth socket, no login identity gets a userdb answer or
+  reads the agent's files, no replay starts a root process); a wrong
   password through edge Dovecot refused by `keepia-edge` and a valid one
   verified there (the proxy then fails without keepia/mail#2's store-client
   TLS material: `NO [UNAVAILABLE]`); `postmap` as Postfix's user; the
@@ -433,9 +535,10 @@ of waiting). It is never part of the release bundle; CI's bundle test
   and as nobody, with each container's own credentials: which sockets
   connect and which are refused (`ENOENT` or `EACCES`), their owners and
   modes, the consumers' read-only mounts, the replica directory read-only
-  in `keepia-edge` with no interface but `lo`, group 2526 in every edge
-  Dovecot process; a stale replica turns the healthcheck red and a fresh
-  one green; no restart or OOM kill.
+  in `keepia-edge` with no interface but `lo`, edge Dovecot's process table
+  ("Privileges"); after `doveadm reload` edge Dovecot logs no error and
+  listens as in test 8; a stale replica turns the healthcheck red and a
+  fresh one green; no restart or OOM kill.
 
 ### Workload
 
@@ -498,7 +601,7 @@ production-cost Argon2id hashes (`edge-probe -mode init-local
 -argon2id`; the writer hashes each distinct password once and returns
 each 64 MiB array before the next, peak 68–70 MiB in its 128 MiB
 container) and `mail-dovecot` with the production `dovecot.conf` in
-`edge-dovecot`'s limits (256 MiB, pids 128, group 2526). After one LMTP
+`edge-dovecot`'s runtime and limits (256 MiB, pids 128; "Privileges"). After one LMTP
 lookup, for 30 s, 40 real IMAP connections log in and stay open (an
 `imap-login` process each), one probe process floods Dovecot's
 `auth-client` socket with 16 concurrent clients (every login from its
@@ -675,7 +778,14 @@ one source, stale and fresh generations and the status counters;
 `TestDovecotConfiguration`: the production `dovecot.conf` and the include
 hardening; `TestDovecotIdleCloseOrder`; `TestDovecotLoginFlood`: the
 production `dovecot.conf` under a login flood, and edge Dovecot's memory;
-`TestDovecotWorkload`: the pair under load, "Workload").
+`TestDovecotWorkload`: the pair under load, "Workload";
+`TestEdgeDovecotPrivileges` and `TestEdgeDovecotListeners`: the privilege
+split of "Privileges" under the production runtime against the real
+service and a TLS store Dovecot, with the process table, the login chroot,
+every identity replayed, kick before and after a reload, the forged
+`CONNECT` checks and a clean stop). The production-configuration tests
+start `keepia-dovecot-start edge` with the Compose runtime; the adapter
+and soak tests keep a rootless fixture configuration.
 With `KEEPIA_EDGE_SOAK=<rounds>`
 (default 5, `0` skips it) it also runs `TestDovecotSoak`: per round and
 protocol one valid login and five refusals in a row, each operation from its own

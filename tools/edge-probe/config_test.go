@@ -29,16 +29,13 @@ func doveconf(t *testing.T, keepiaConf string, args ...string) string {
 			t.Fatal(err)
 		}
 	}
-	if err := os.WriteFile(filepath.Join(etc, "keepia-listen.conf"), []byte("listen = 127.0.0.1\n"), 0o640); err != nil {
-		t.Fatal(err)
-	}
 	if keepiaConf != "" {
 		if err := os.WriteFile(filepath.Join(agent, "keepia.conf"), []byte(keepiaConf), 0o640); err != nil {
 			t.Fatal(err)
 		}
 	}
 	run := []string{"run", "--rm", "--pull", "never", "--network", "none", "--read-only", "--tmpfs", "/tmp:rw,noexec,nosuid,size=8m,mode=1777",
-		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m", "--pids-limit", "32", "--user", "1000:1000", "--group-add", strconv.Itoa(os.Getgid()),
+		"--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "128m", "--pids-limit", "32", "--user", "1000:1000", "--group-add", strconv.Itoa(os.Getgid()), "-e", "KEEPIA_DOVECOT_LISTEN=127.0.0.1",
 		"-v", etc + ":/etc/dovecot:ro", "-v", agent + ":/var/lib/keepia/edge-dovecot:ro", "--entrypoint", "doveconf", image}
 	out, code := docker(t, append(run, args...)...)
 	if code != 0 {

@@ -12,8 +12,11 @@ import (
 // TestDovecotWorkload is the edge pair under load (keepia/mail#35): the real
 // keepia-edge (384 MiB, 2 CPUs, pids 128) with a replica of production-cost
 // Argon2id hashes, and mail-dovecot with the production dovecot.conf
-// in edge-dovecot's limits (256 MiB, pids 128, group 2526). For 30 s, 40
-// real IMAP connections log in and stay open (an imap-login process each),
+// under the production runtime and edge-dovecot's limits (256 MiB, pids
+// 128; keepia/mail#49). For 30 s, 40 real IMAP connections log in and stay
+// open (since keepia/mail#49 the login processes serve up to 64 connections
+// each, #2's high-performance mode, so the 40 fit into the two
+// process_min_avail processes),
 // one probe process floods Dovecot's auth-client socket with 16 concurrent
 // clients (Dovecot's auth worker limit; every login from its own address,
 // half with a wrong password), and LMTP sessions time RCPT, the edge's
@@ -23,12 +26,14 @@ import (
 // to the store gate cannot connect before keepia/mail#2) within 1 s; the
 // flood's logins verified or refused at the edge, with queue_full there;
 // every IMAP connection still open after the hold; no fork refused in edge
-// Dovecot and its pids peak at most 90 % of 128; both memory peaks at most
+// Dovecot and its pids peak at most 90 % of 128 (with 64 connections per
+// login process a regression guard: it fails if the login processes fall
+// back to one per connection); both memory peaks at most
 // 90 % of their limits; no OOM, restart or exit.
 func TestDovecotWorkload(t *testing.T) {
 	e := startEdgeService(t)
 	e.load("1", "-argon2id")
-	p := startProductionDovecot(t, e.authVol, "2526")
+	p := startProductionDovecot(t, e.authVol)
 	counters := e.counters()
 	before := counters.read()
 	const hold = 30 * time.Second
@@ -40,7 +45,9 @@ func TestDovecotWorkload(t *testing.T) {
 	run := func(args ...string) chan result {
 		c := make(chan result, 1)
 		go func() {
-			out, code := docker(t, append([]string{"exec", p.name, "/probe"}, args...)...)
+			// As vmail: the auth flood uses Dovecot's auth-client socket, which
+			// the container's root (no DAC_OVERRIDE) cannot open.
+			out, code := docker(t, append([]string{"exec", "-u", "1000:1000", p.name, "/probe"}, args...)...)
 			c <- result{out, code}
 		}()
 		return c

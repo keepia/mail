@@ -20,4 +20,16 @@ while IFS= read -r f; do
     case $out in *'not found'*) echo 'missing ELF dependency' >&2; exit 1 ;; esac
 done < "$base/native-files.txt"
 test -z "$(find /usr/lib/dovecot /usr/libexec/dovecot /usr/bin/doveadm /usr/bin/doveconf /usr/sbin/dovecot \( -type f -o -type d \) \( -perm /022 -o -perm /6000 \))"
+# No setuid or setgid file anywhere in the image (keepia/mail#49: the edge
+# master runs as root). find must read every directory: a failed scan fails.
+suid=$(find / -xdev -type f -perm /6000 -print)
+[ -z "$suid" ] || { printf 'setuid or setgid files: %s\n' "$suid" >&2; exit 1; }
+# Names and ids (images/dovecot/Dockerfile; keepia-dovecot-start checks them too).
+[ "$(getent passwd vmail | cut -d: -f3,4)" = 1000:1000 ]
+[ "$(getent passwd dovenull | cut -d: -f3,4,7)" = 2527:2527:/usr/sbin/nologin ]
+[ "$(getent group dovenull | cut -d: -f3,4)" = 2527: ]
+[ "$(getent group keepia-edge-auth | cut -d: -f3,4)" = 2526: ]
+[ "$(getent group keepia-dovecot-api | cut -d: -f3,4)" = 2528: ]
+[ "$(stat -c '%u:%g %a' /run/dovecot)" = '1000:1000 755' ]
+test -x /usr/local/bin/keepia-dovecot-start
 printf '%s\n' 'Dovecot foundation install verified; lifetime capability: none'

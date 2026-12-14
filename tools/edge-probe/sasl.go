@@ -44,7 +44,14 @@ func saslProbe(s settings) error {
 		return fmt.Errorf("no bounded auth handshake")
 	}
 	plain := append([]byte("\x00"+s.user+"\x00"), pw...)
-	if _, err = fmt.Fprintf(c, "AUTH\t1\tPLAIN\tservice=%s\tresp=%s\n", s.protocol, base64.StdEncoding.EncodeToString(plain)); err != nil {
+	rip := ""
+	if s.rip != "" {
+		if net.ParseIP(s.rip) == nil {
+			return fmt.Errorf("invalid synthetic client address")
+		}
+		rip = "\trip=" + s.rip
+	}
+	if _, err = fmt.Fprintf(c, "AUTH\t1\tPLAIN\tservice=%s%s\tresp=%s\n", s.protocol, rip, base64.StdEncoding.EncodeToString(plain)); err != nil {
 		return err
 	}
 	if !scan.Scan() {

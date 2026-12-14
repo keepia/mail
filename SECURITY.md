@@ -32,6 +32,9 @@ In scope, for example:
 - An open relay
 - Reading mail at rest without the keys
 - Bypassing the mutual TLS between the control plane and the agents
+- Escaping the isolation of the edge's Dovecot login processes (their own
+  uid and chroot) to reach the authentication service or other users'
+  credentials
 
 Out of scope:
 
