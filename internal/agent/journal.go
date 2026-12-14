@@ -9,8 +9,11 @@ import (
 	"errors"
 	"io/fs"
 	"slices"
+	"strings"
 	"sync"
 
+	"github.com/keepia/mail/internal/agentprotocol"
+	"github.com/keepia/mail/internal/dovecotset"
 	"github.com/keepia/mail/internal/gatebundle"
 	"github.com/keepia/mail/internal/privatefile"
 )
@@ -58,9 +61,83 @@ type Progress struct {
 	Applied  bool   `json:"applied"`
 }
 
-// State is the fixed v1 journal. Generations are logical signed-int64 values;
+// JournalVersion is the journal schema. Version 1 is upgraded once on open;
+// an older image refuses a version 2 journal, so the upgrade blocks an image
+// downgrade (plan of keepia/mail#2, design 6, N12).
+const JournalVersion = 2
+
+// Dovecot apply phases of one Dovecot volume (plan, design 6).
+const (
+	PhaseSetWritten     = "set_written"
+	PhasePointerWritten = "pointer_written"
+	PhaseReloadSent     = "reload_sent"
+	PhaseObserved       = "observed"
+)
+
+// DovecotProgress is the apply state of one Dovecot volume: the target G, the
+// set the pointer names (or is about to name) with its digest, the marker T,
+// the last seen per-start token S, the previous set and the phase.
+type DovecotProgress struct {
+	Target    int64  `json:"target_generation"`
+	Set       uint64 `json:"set"`
+	SetSHA256 string `json:"set_sha256"`
+	Marker    string `json:"marker"`
+	Start     string `json:"start"`
+	Previous  uint64 `json:"previous_set"`
+	Phase     string `json:"phase"`
+}
+
+// Floor is the last accepted report of one component, so reports stay
+// monotone across restarts (plan, design 10). Applied 0 is null (watchers).
+// A floor's presence records that the component was reported.
+type Floor struct {
+	Written int64  `json:"written_generation"`
+	Applied int64  `json:"applied_generation"`
+	Counter uint64 `json:"counter"`
+	SHA256  string `json:"sha256"`
+}
+
+// Revocation phases (plan, design 9).
+const (
+	RevocationIdle           = "idle"
+	RevocationIndexed        = "indexed"
+	RevocationReplicaPending = "replica_pending"
+)
+
+// Revocation is the fixed-size revocation record (plan, design 9). Digests of
+// files that do not exist are empty; Pass1DoneAt is Unix seconds, 0 if not.
+type Revocation struct {
+	Phase            string `json:"phase"`
+	AppliedIndex     string `json:"applied_idx_sha256"`
+	NextIndex        string `json:"next_idx_sha256"`
+	KickSet          string `json:"kicks_set_sha256"`
+	TargetReplica    string `json:"target_replica_sha256"`
+	TargetGeneration int64  `json:"target_generation"`
+	FullKick         bool   `json:"full_kick"`
+	Pass1DoneAt      int64  `json:"pass1_done_at"`
+}
+
+// State is the fixed v2 journal. Generations are logical signed-int64 values;
 // Progress.Reserved is an independent 19-digit local writer counter.
 type State struct {
+	Version           int                        `json:"version"`
+	DeploymentID      string                     `json:"deployment_id"`
+	ServerID          int64                      `json:"server_id"`
+	HighestGeneration int64                      `json:"highest_generation"`
+	Digests           []Receipt                  `json:"digests"`
+	NonemptyHistory   bool                       `json:"nonempty_history"`
+	PendingGeneration int64                      `json:"pending_generation"`
+	Volumes           map[Volume]Progress        `json:"volumes"`
+	Trust             []TrustReceipt             `json:"trust"`
+	Certificates      []Receipt                  `json:"certificates"`
+	ErrorCode         string                     `json:"error_code"`
+	Dovecot           map[Volume]DovecotProgress `json:"dovecot"`
+	Floors            map[string]Floor           `json:"floors"`
+	Revocation        *Revocation                `json:"revocation,omitempty"`
+}
+
+// stateV1 is the version 1 journal, read only to upgrade it.
+type stateV1 struct {
 	Version           int                 `json:"version"`
 	DeploymentID      string              `json:"deployment_id"`
 	ServerID          int64               `json:"server_id"`
@@ -72,6 +149,19 @@ type State struct {
 	Trust             []TrustReceipt      `json:"trust"`
 	Certificates      []Receipt           `json:"certificates"`
 	ErrorCode         string              `json:"error_code"`
+}
+
+// journalNames is the closed name set of the journal directory: the journal,
+// its initialization marker, the revocation files (design 9) and the session
+// snapshot files (design 4), each with its temporary name. Anything else
+// refuses recovery.
+var journalNames = []string{
+	"journal.json", "journal.json.tmp", "initialized", "initialized.tmp",
+	"revocation-applied.idx", "revocation-applied.idx.tmp",
+	"revocation-next.idx", "revocation-next.idx.tmp",
+	"revocation-kicks.set", "revocation-kicks.set.tmp",
+	"dovecot-sessions-edge.bin", "dovecot-sessions-edge.bin.tmp",
+	"dovecot-sessions-store.bin", "dovecot-sessions-store.bin.tmp",
 }
 
 // Journal owns one locked identity directory and a durable state snapshot.
@@ -99,7 +189,7 @@ func OpenJournal(dir string, deploymentID string, serverID int64) (*Journal, err
 	if d.Lock() != nil {
 		return nil, ErrRecovery
 	}
-	if d.CheckNames([]string{"journal.json", "journal.json.tmp", "initialized", "initialized.tmp"}) != nil {
+	if d.CheckNames(journalNames) != nil {
 		return nil, ErrRecovery
 	}
 	j := &Journal{dir: d}
@@ -111,7 +201,7 @@ func OpenJournal(dir string, deploymentID string, serverID int64) (*Journal, err
 		if e := d.Check("journal.json.tmp", 0o600); !errors.Is(e, fs.ErrNotExist) {
 			return nil, ErrRecovery
 		}
-		j.state = State{Version: 1, DeploymentID: deploymentID, ServerID: serverID, Digests: []Receipt{}, Volumes: map[Volume]Progress{}, Trust: []TrustReceipt{}, Certificates: []Receipt{}}
+		j.state = State{Version: JournalVersion, DeploymentID: deploymentID, ServerID: serverID, Digests: []Receipt{}, Volumes: map[Volume]Progress{}, Trust: []TrustReceipt{}, Certificates: []Receipt{}, Dovecot: map[Volume]DovecotProgress{}, Floors: map[string]Floor{}}
 		if validate(j.state) != nil {
 			return nil, ErrRecovery
 		}
@@ -124,18 +214,56 @@ func OpenJournal(dir string, deploymentID string, serverID int64) (*Journal, err
 	} else if err != nil {
 		return nil, ErrRecovery
 	} else {
-		if json.Unmarshal(raw, &j.state) != nil || validate(j.state) != nil {
+		state, upgraded, e := decodeJournal(raw)
+		if e != nil || state.DeploymentID != deploymentID || state.ServerID != serverID || d.Check("initialized", 0o600) != nil {
 			return nil, ErrRecovery
 		}
-		canonical, _ := json.Marshal(j.state)
-		// Internally generated canonical JSON makes unknown, duplicate, missing,
-		// null and trailing members unambiguously invalid, including nested ones.
-		if !bytes.Equal(raw, canonical) || j.state.DeploymentID != deploymentID || j.state.ServerID != serverID || d.Check("initialized", 0o600) != nil {
+		j.state = state
+		// The one-way upgrade is durable before anything else runs.
+		if upgraded && j.save(j.state) != nil {
 			return nil, ErrRecovery
 		}
 	}
 	ok = true
 	return j, nil
+}
+
+// decodeJournal accepts exactly the canonical bytes of a valid version 1 or
+// version 2 journal. Internally generated canonical JSON makes unknown,
+// duplicate, missing, null and trailing members unambiguously invalid,
+// including nested ones. Version 1 is upgraded: the new members start empty.
+func decodeJournal(raw []byte) (State, bool, error) {
+	var head struct {
+		Version int `json:"version"`
+	}
+	if json.Unmarshal(raw, &head) != nil {
+		return State{}, false, ErrRecovery
+	}
+	switch head.Version {
+	case 1:
+		var o stateV1
+		if json.Unmarshal(raw, &o) != nil || o.Version != 1 {
+			return State{}, false, ErrRecovery
+		}
+		if canonical, _ := json.Marshal(o); !bytes.Equal(raw, canonical) {
+			return State{}, false, ErrRecovery
+		}
+		s := State{Version: JournalVersion, DeploymentID: o.DeploymentID, ServerID: o.ServerID, HighestGeneration: o.HighestGeneration, Digests: o.Digests, NonemptyHistory: o.NonemptyHistory, PendingGeneration: o.PendingGeneration, Volumes: o.Volumes, Trust: o.Trust, Certificates: o.Certificates, ErrorCode: o.ErrorCode, Dovecot: map[Volume]DovecotProgress{}, Floors: map[string]Floor{}}
+		if validate(s) != nil {
+			return State{}, false, ErrRecovery
+		}
+		return s, true, nil
+	case JournalVersion:
+		var s State
+		if json.Unmarshal(raw, &s) != nil || validate(s) != nil {
+			return State{}, false, ErrRecovery
+		}
+		if canonical, _ := json.Marshal(s); !bytes.Equal(raw, canonical) {
+			return State{}, false, ErrRecovery
+		}
+		return s, false, nil
+	}
+	return State{}, false, ErrRecovery
 }
 
 // Close releases the single-writer lock and directory handle.
@@ -188,6 +316,23 @@ func (j *Journal) Update(s State) error {
 			return ErrRecovery
 		}
 	}
+	// Floors, Dovecot apply records and the revocation record, once written,
+	// are never dropped: their absence means "never reported" or "baseline
+	// lost" to a restart (plan, designs 6, 9 and 10).
+	if o.Revocation != nil && s.Revocation == nil {
+		return ErrRecovery
+	}
+	for v := range o.Dovecot {
+		if _, ok := s.Dovecot[v]; !ok {
+			return ErrRecovery
+		}
+	}
+	for k, f := range o.Floors {
+		n, ok := s.Floors[k]
+		if !ok || n.Written < f.Written || n.Applied < f.Applied || n.Counter < f.Counter || (n.Counter == f.Counter && n.SHA256 != f.SHA256) {
+			return ErrRecovery
+		}
+	}
 	for _, held := range o.Trust {
 		i := slices.IndexFunc(s.Trust, func(t TrustReceipt) bool { return t.Anchor == held.Anchor })
 		if i < 0 {
@@ -234,7 +379,7 @@ func receipts(rs []Receipt, kinds []string) bool {
 	return true
 }
 func validate(s State) error {
-	if s.Version != 1 || !deploymentID(s.DeploymentID) || s.ServerID < 1 || s.HighestGeneration < 0 || s.PendingGeneration < 0 || (s.PendingGeneration != 0 && s.PendingGeneration < s.HighestGeneration) || s.Volumes == nil || len(s.Volumes) > len(volumes) || s.Trust == nil || len(s.Trust) > 4 {
+	if s.Version != JournalVersion || !deploymentID(s.DeploymentID) || s.ServerID < 1 || s.HighestGeneration < 0 || s.PendingGeneration < 0 || (s.PendingGeneration != 0 && s.PendingGeneration < s.HighestGeneration) || s.Volumes == nil || len(s.Volumes) > len(volumes) || s.Trust == nil || len(s.Trust) > 4 {
 		return ErrRecovery
 	}
 	if !receipts(s.Digests, []string{"agent", "edge", "edge-dovecot", "store"}) || !receipts(s.Certificates, []string{"agent", "store-gate", "edge-dovecot"}) {
@@ -254,6 +399,50 @@ func validate(s State) error {
 	}
 	if !slices.Contains([]string{"", "waiting", "control_rollback", "publication_refused", "gate_not_ready", "join_outcome_unknown", "reload_failed"}, s.ErrorCode) {
 		return ErrRecovery
+	}
+	return validateV2(s)
+}
+
+// floorNames is the report vocabulary of agentprotocol.ValidateStatus, as
+// "<role digest kind>/<component>".
+var floorNames = []string{
+	"agent/agent", "agent/tls", "edge/edge", "edge/edge-gate", "edge/postfix", "edge/unbound",
+	"edge-dovecot/dovecot", "edge-dovecot/tls", "store/store-gate", "store/dovecot", "store/tls", "store/unbound",
+}
+
+func hexToken(s string, n int) bool {
+	b, e := hex.DecodeString(s)
+	return e == nil && len(b) == n && hex.EncodeToString(b) == s
+}
+
+// validateV2 checks the members version 2 adds.
+func validateV2(s State) error {
+	if s.Dovecot == nil || s.Floors == nil || len(s.Floors) > len(floorNames) {
+		return ErrRecovery
+	}
+	for v, p := range s.Dovecot {
+		phase := slices.Contains([]string{PhaseSetWritten, PhasePointerWritten, PhaseReloadSent, PhaseObserved}, p.Phase)
+		if (v != EdgeDovecot && v != StoreDovecot) || !phase || p.Target < 1 || p.Target > s.HighestGeneration || p.Set < 1 || p.Set > dovecotset.MaxSet || p.Previous > dovecotset.MaxSet || p.Previous == p.Set || !digest(p.SetSHA256) || !hexToken(p.Marker, 16) || (p.Start != "" && !hexToken(p.Start, 16)) {
+			return ErrRecovery
+		}
+	}
+	for k, f := range s.Floors {
+		watcher := strings.HasSuffix(k, "/postfix") || strings.HasSuffix(k, "/unbound")
+		if !slices.Contains(floorNames, k) || f.Written < 1 || f.Written > s.HighestGeneration || f.Applied < 0 || f.Applied > f.Written || watcher != (f.Applied == 0) || f.Counter < 1 || f.Counter > agentprotocol.MaxCounter || !digest(f.SHA256) {
+			return ErrRecovery
+		}
+	}
+	if r := s.Revocation; r != nil {
+		optional := func(d string) bool { return d == "" || digest(d) }
+		if !slices.Contains([]string{RevocationIdle, RevocationIndexed, RevocationReplicaPending}, r.Phase) || !optional(r.AppliedIndex) || !optional(r.NextIndex) || !optional(r.KickSet) || !optional(r.TargetReplica) || r.TargetGeneration < 0 || r.TargetGeneration > s.HighestGeneration || r.Pass1DoneAt < 0 {
+			return ErrRecovery
+		}
+		if r.Phase != RevocationIdle && (r.AppliedIndex == "" || r.TargetReplica == "" || r.TargetGeneration < 1) {
+			return ErrRecovery
+		}
+		if r.Phase == RevocationIndexed && r.NextIndex == "" {
+			return ErrRecovery
+		}
 	}
 	return nil
 }
