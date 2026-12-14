@@ -1,0 +1,138 @@
+package dovecotapi
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/netip"
+	"strconv"
+	"strings"
+)
+
+// Session is one row of `who` with separate connections. Stock 2.4.5 has the
+// columns username, service, pid, ip and dest_ip and no connection GUID
+// (dovecot-reload.md, M4); store LMTP rows have no ip.
+type Session struct {
+	Username string
+	Service  string
+	PID      int
+	IP       netip.Addr
+	DestIP   netip.Addr
+}
+
+// Who lists the sessions. An answer above the role's row cap or MaxWhoBody is
+// ErrTooLarge, which the caller counts as "budget full" (plan, design 4).
+func (c *Client) Who(ctx context.Context) ([]Session, error) {
+	data, err := c.Call(ctx, "who", map[string]any{"separateConnections": true}, MaxWhoBody)
+	if err != nil {
+		return nil, err
+	}
+	return parseWho(data, c.maxRows)
+}
+
+func parseWho(data json.RawMessage, maxRows int) ([]Session, error) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if t, err := dec.Token(); err != nil || t != json.Delim('[') {
+		return nil, ErrProtocol
+	}
+	var out []Session
+	for dec.More() {
+		if len(out) == maxRows {
+			return nil, ErrTooLarge
+		}
+		var row map[string]string
+		if err := dec.Decode(&row); err != nil {
+			return nil, ErrProtocol
+		}
+		s, ok := session(row)
+		if !ok {
+			return nil, ErrProtocol
+		}
+		out = append(out, s)
+	}
+	if t, err := dec.Token(); err != nil || t != json.Delim(']') {
+		return nil, ErrProtocol
+	}
+	if _, err := dec.Token(); err != io.EOF {
+		return nil, ErrProtocol
+	}
+	return out, nil
+}
+
+// session accepts exactly the stock columns: username, service and pid
+// required, ip and dest_ip optional and empty or an address.
+func session(row map[string]string) (Session, bool) {
+	var s Session
+	for k := range row {
+		switch k {
+		case "username", "service", "pid", "ip", "dest_ip":
+		default:
+			return s, false
+		}
+	}
+	s.Username, s.Service = row["username"], row["service"]
+	if !printable(s.Username, 320) || s.Username == "" || !printable(s.Service, 32) || s.Service == "" || strings.ContainsAny(s.Service, " /") {
+		return s, false
+	}
+	pid, err := strconv.Atoi(row["pid"])
+	if err != nil || pid <= 0 || strconv.Itoa(pid) != row["pid"] {
+		return s, false
+	}
+	s.PID = pid
+	for _, f := range []struct {
+		raw string
+		out *netip.Addr
+	}{{row["ip"], &s.IP}, {row["dest_ip"], &s.DestIP}} {
+		if f.raw == "" {
+			continue
+		}
+		a, err := netip.ParseAddr(f.raw)
+		if err != nil || a.Zone() != "" {
+			return s, false
+		}
+		*f.out = a
+	}
+	return s, true
+}
+
+func printable(s string, limit int) bool {
+	if len(s) > limit {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] <= ' ' || s[i] >= 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
+// ProxyKick ends every proxied session of the given exact usernames, in every
+// generation (M4), and returns Dovecot's count. A name with a mask character
+// (*, ?) or outside printable ASCII is refused before any I/O; the caller
+// validates names against the canonical address grammar first (plan,
+// design 9).
+func (c *Client) ProxyKick(ctx context.Context, users []string) (int, error) {
+	if len(users) == 0 || len(users) > MaxKickBatch {
+		return 0, ErrInvalid
+	}
+	for _, u := range users {
+		if u == "" || !printable(u, 320) || strings.ContainsAny(u, "*?%\\\"'") {
+			return 0, ErrInvalid
+		}
+	}
+	data, err := c.Call(ctx, "proxyKick", map[string]any{"mask": users}, MaxBody)
+	if err != nil {
+		return 0, err
+	}
+	var rows []map[string]string
+	if json.Unmarshal(data, &rows) != nil || len(rows) != 1 || len(rows[0]) != 1 {
+		return 0, ErrProtocol
+	}
+	n, err := strconv.Atoi(rows[0]["count"])
+	if err != nil || n < 0 || strconv.Itoa(n) != rows[0]["count"] {
+		return 0, ErrProtocol
+	}
+	return n, nil
+}
