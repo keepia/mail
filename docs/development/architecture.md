@@ -821,16 +821,91 @@ maintainer (M1, 6816994463).
 
 - Data changes need no reload: socketmap and Lua answers come from the
   reloaded replica; rspamd reads DKIM keys by path template.
-- Dovecot reloads through its doveadm HTTP API (the image listens on 8080,
-  #3 F8, measured); the same API runs `proxyKick` for moves. It offers
-  every doveadm command (review 1, N2, measured), so the agent uses
-  `doveadm_api_key` (`X-Dovecot-API`), `doveadm_allowed_commands` is limited
-  to `reload`, `proxyKick`, `who`, `authCacheFlush` and quota reading, and the
-  listener is only on the role's private network (never behind a gate).
+- Dovecot reloads through its doveadm HTTP API; the same API runs
+  `proxyKick` for moves and revocation kicks. It offers every doveadm
+  command (review 1, N2, measured), so the agent uses `doveadm_api_key`
+  (`X-Dovecot-API`) and `doveadm_allowed_commands` is limited to `reload`,
+  `who`, `proxyKick` (edge only; a store has no kick command),
+  `authCacheFlush` and quota reading. The listener is the agent-only Unix
+  socket of the next subsection, never a network listener. Details,
+  measured in `docs/development/dovecot-reload.md`:
+  [Dovecot reload and apply](#dovecot-reload-and-apply).
 - Postfix and the other images: the image's entrypoint watches a generation
   file the agent writes and reloads its own service; #5 builds this.
 - Image upgrades and `docker compose up` stay operator actions on each
   server, as in keepia/archive.
+
+### Dovecot reload and apply
+
+Amended by keepia/mail#2 (plan revision 2 with the maintainer's decisions on
+Q1, Q2 and the part 1 results of 2026-12-06; built from keepia/mail#39). Stock
+Dovecot 2.4.5, no source patch (maintainer, 2026-12-03).
+
+- **Old sessions survive a reload:** every Dovecot role sets
+  `shutdown_clients = no`. With the default `yes`, a logged-in session got
+  `BYE` about 15 s after a reload (measured, #37). An old configuration
+  generation lives while any of its sessions does.
+- **Marker and per-start token:** `doveadm reload` exits OK even when Dovecot
+  refuses the new configuration (measured), so the agent proves a reload by
+  its marker. `keepia.conf` sets `login_greeting = Keepia ready <T>
+  %{env:KEEPIA_START}`: T is a random 128-bit marker kept in the agent's
+  journal, and `KEEPIA_START` is a random 128-bit token S that the image's
+  start script exports at every container start and the role's static
+  configuration imports (`import_environment`). "Applied" means a new
+  connection on the role's private plain IMAP listener greets with T; the
+  greeting `Waiting for authentication process` means "not yet". S is
+  unchanged by a reload and changes with a restart (measured), so it tells
+  the agent that every old generation is gone.
+- **The marker proves loaded, not valid:** a readable but garbled PEM or a
+  mismatched key is accepted and the marker advances (measured, M3e). So the
+  agent validates material before it writes it: PEM parse, the key matches
+  the leaf, the leaf chains to an accepted anchor and is valid, the mail_crypt
+  private key matches its public key.
+- **Material sets and one pointer:** each Dovecot volume holds
+  `sets/<seq>/` (edge: `client.pem`, `trust.pem`; store: the mail_crypt pair)
+  and the typed `keepia.conf`, written last (temporary file, fsync, rename,
+  directory fsync); its rename is the commit point. It is a closed template
+  per role: global keys only, no filter block, no passdb or userdb, and on
+  the store the one fixed `crypt_global_private_key main` block. The volume
+  keeps the current set, the previous set and at most one in progress.
+- **No reload for data:** `users`, `master` and the edge replica are reread
+  by their consumers. Dovecot reloads only when the role's set digest
+  (material bytes and `keepia.conf` without marker, set number and API key)
+  changes. The digest leaves the key out, so no reported value derives from
+  it.
+- **The doveadm HTTP API is an agent-only Unix socket**
+  (`service doveadm { unix_listener … { type = http } }`) in a directory
+  shared only by that Dovecot and the agent; file permissions keep every
+  other peer out. Rejected: a network listener, even private with its own
+  `listen` (revision 2): in 2.4.5 a refused request with `Connection:
+  close` (every HTTP/1.0 client) is never answered and holds a doveadm
+  process, and two idle connections block reload, `who` and kick (measured,
+  #48). The agent sends one HTTP/1.1 request per connection without
+  `Connection: close`, reads one exact answer and closes the connection.
+  `authTest` and `authLookup` answer `unknownMethod` there.
+  "Agent-only" fully holds only after keepia/mail#49: today every Dovecot
+  process of the role, `imap-login` and `pop3-login` included, runs as uid
+  1000 and could open the 0660 socket, so until then the socket keeps out
+  every other container, not Dovecot's own login processes.
+- **Generation budget: one old generation** (maintainer, 2026-12-06,
+  replaces "p ≤ K_old−2 with K_old ≥ 3"): on the edge every old generation
+  keeps its login processes and their heap, about 100 MB per generation at
+  a realistic load (measured). Before a reload, if an older generation still
+  holds sessions, the agent first kicks that generation's users
+  (`proxyKick`), then reloads. Edge reloads happen only on need: the loaded
+  edge-Dovecot leaf is revoked in the accepted list, the loaded material
+  expires within 72 h, or the trust anchors change (Q1 (a)); stores never
+  kick (Q1 (c)).
+- **Revocation kicks:** users whose password hash, status, protocol flags,
+  domain state or route changed, and removed or renamed users, lose their
+  proxied sessions after `keepia-edge` applies the new replica. The agent
+  keeps a durable index of the applied replica and the set of users still to
+  kick in its journal directory; a lost baseline ends every proxied session
+  once and is logged, never skipped (plan revision 2, design 9).
+- **Edge Dovecot limits:** 384 MiB, pids 200, a 32 MiB `base_dir` tmpfs
+  (maintainer, 2026-12-06, supersedes 256 MiB and pids 160), login services
+  in high-performance mode with `client_limit = 64` and the per-class caps of
+  Q2 (b) (`docs/development/dovecot-reload.md`).
 
 **Where #5 implements the reload paths** (from the coordinator
 note, which records the approved #5 plan, comment 6811730209, approved in
@@ -907,7 +982,8 @@ internal hop"), as revised by the plan in Revision 4 to one gate per role.
   needs DNS (edge, filter, control), on that role's private and egress
   networks, serving only its private address. It parses internet DNS answers,
   so it is never shared between roles. One agent per server joins the private
-  network of every role on that server (doveadm API, reload signals) and
+  network of every role on that server (reload signals; the doveadm API is
+  a Unix socket, see [Dovecot reload and apply](#dovecot-reload-and-apply)) and
   reaches control through its role's gate in passthrough with its own agent
   key; it is a member of each of those trust units.
 - **DNS** (review 6, N22): every container on a private network resolves
@@ -1018,8 +1094,9 @@ agent's bundle (N4). The control gate's certificate comes from `serve` itself
 
 Review 7 measured the name check with exactly such a certificate.
 
-**Not reachable from other roles at all:** the doveadm HTTP API (local agent
-on the private network only), clamd, olefy, memcached, and the edge auth
+**Not reachable from other roles at all:** the doveadm HTTP API (a Unix
+socket for the local agent only, no network listener; see
+[Dovecot reload and apply](#dovecot-reload-and-apply)), clamd, olefy, memcached, and the edge auth
 sockets (R-AUTH-SOCKET). The edge's public ports (25, 465, 587, 993, 995,
 4190, 443) are internet listeners and do not pass a gate. In 0.2.0, 443
 answers only the ACME `acme-tls/1` challenge (TLS-ALPN-01, RFC 8737;

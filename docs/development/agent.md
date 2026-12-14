@@ -26,8 +26,9 @@ keeps the agent waiting; unsafe files refuse recovery.
 deployment/server identity, the first accepted store ID, held public trust and at
 most one active and one pending P-256 key/CSR per purpose. Unknown files/fields,
 noncanonical bytes, wrong identity, unsafe permissions and a missing state beside
-the initialization marker refuse recovery. The separate journal keeps its existing
-64KiB schema and holds no private key or delivered role secret.
+the initialization marker refuse recovery. The separate journal is bounded to
+64KiB (schema version 2 since keepia/mail#39, below) and holds no private key or
+delivered role secret.
 
 A pending key and CSR are durably written before redemption. `join.Join` retains
 the order: service-anchor SPKI pin, control name/validity, unauthenticated list
@@ -144,6 +145,44 @@ reporting service success; #100 supplies complete policy. No Postfix/Unbound
 configuration is written yet. Their eventual reports must retain the accepted
 `applied_generation:null` watcher contract, never infer application from a greeting.
 The ordinary full Compose template is not activated by this part.
+
+## Dovecot apply primitives (keepia/mail#39)
+
+Part 3 of keepia/mail#2 adds the pieces the agent applies Dovecot with; part 4
+(keepia/mail#40) wires them into reconciliation, so the volumes above still get
+the flat files until then. Architecture, section 5, "Dovecot reload and apply",
+has the design.
+
+- `internal/dovecotset` validates material before any write (PEM, key and leaf,
+  chain to an accepted anchor and validity, mail_crypt pair), writes
+  `sets/<seq>/` (at most three sets: current, previous, one in progress) and the
+  closed `keepia.conf` template last, reads it back (the doveadm API key lives
+  only there) and computes the set digest without marker and set number.
+- `internal/dovecotapi` talks to the doveadm HTTP API on the agent-only Unix
+  socket: one HTTP/1.1 request per connection, never `Connection: close`, a
+  5 s bound, answers at most 64KiB (`who` 512KiB and 1024 rows on the edge,
+  256 on the store; a larger `who` answer is `ErrTooLarge`, whose policy part 4
+  defines), exactly one
+  `doveadmResponse` with the request's tag; every error tuple is refused, also
+  with HTTP 200. Its key never appears in an error or log line. The greeting
+  probe reads T and S from one bounded line and treats `Waiting for
+  authentication process` as "not yet".
+- **Journal version 2** adds per Dovecot volume the target G, set, set digest,
+  marker T, last seen S, previous set and phase; per reported component the
+  floors (written, applied, counter, digest); and the fixed revocation record.
+  Floors never go down, an equal counter keeps its digest, and none of these
+  records is dropped once written. The journal directory's closed name set adds
+  the revocation files and the Dovecot session snapshots, each with its
+  temporary name. A version 1 journal is upgraded once on open, durably, before
+  anything else runs; unknown fields, versions and names still refuse recovery.
+  **An image older than this part refuses a version 2 journal, so the upgrade
+  blocks an image downgrade** (N12; [operator guide](../operations/agent.md)).
+  Version 1 never shipped in a release (v0.1.0 has no journal), so the
+  version 2 schema may still change in place until the first release that
+  contains it (0.2.0). After that release, any schema change needs version 3
+  with its own upgrade.
+- `scripts/dovecot-primitives-test.sh` runs these against the real
+  `mail-dovecot` image in both compose jobs.
 
 ## Resource and verification evidence
 

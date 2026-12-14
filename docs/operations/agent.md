@@ -51,6 +51,12 @@ restore only selected files to make the error disappear. A lower restored contro
 publication remains refused even after agent restart. Recovery of a simultaneous
 control and agent disk rollback is not claimed.
 
+**No image downgrade across the journal upgrade.** A release with journal
+version 2 (keepia/mail#39) upgrades a version 1 journal once when the agent
+starts. An older agent image refuses the upgraded journal with `agent journal
+recovery required`; going back to it is not supported. Keep the journal volume
+and start the newer image again.
+
 `control_rollback: agent journal recovery required` identifies a lower control G,
 conflicting content at an accepted G, or a signed list that regresses or conflicts
 with accepted history. The agent stops and records `control_rollback` locally in

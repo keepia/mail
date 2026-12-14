@@ -422,6 +422,19 @@ jobs:
           GOFLAGS: -mod=readonly
           GOWORK: "off"
         run: bash scripts/dovecot-reload-test.sh
+      # The agent's Dovecot apply primitives (keepia/mail#39, part 3 of #2)
+      # against the verified mail-dovecot image: sets and keepia.conf through
+      # doveconf -n, the doveadm HTTP API on its Unix socket (allowlist, keys,
+      # who, proxyKick), marker and per-start token across reload and
+      # restart. The probe runs in the verified Keepia image.
+      - name: Native Dovecot apply primitives
+        env:
+          KEEPIA_DOVECOT_TEST_IMAGE: ${{ steps.dovecot.outputs.image }}
+          KEEPIA_GATE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
+          GOENV: "off"
+          GOFLAGS: -mod=readonly
+          GOWORK: "off"
+        run: bash scripts/dovecot-primitives-test.sh
       - name: Compose template (tests 6, 8-14, 22)
         env:
           KEEPIA_IMAGE: ${{ steps.keepia.outputs.image }}

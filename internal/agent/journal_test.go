@@ -1,6 +1,8 @@
 package agent
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -178,5 +180,221 @@ func TestReservedPublicationRestart(t *testing.T) {
 	n, e = publish(j, 7)
 	if e != nil || n != 9 {
 		t.Fatalf("retry reused reservation: %d %v", n, e)
+	}
+}
+
+// writeV1 replaces the journal with the canonical bytes of a version 1 state,
+// as an image before keepia/mail#39 wrote it.
+func writeV1(t *testing.T, dir string, s stateV1) []byte {
+	t.Helper()
+	raw, e := json.Marshal(s)
+	if e != nil {
+		t.Fatal(e)
+	}
+	if e := os.WriteFile(filepath.Join(dir, "journal.json"), raw, 0600); e != nil {
+		t.Fatal(e)
+	}
+	return raw
+}
+
+func v1Fixture() stateV1 {
+	return stateV1{Version: 1, DeploymentID: strings.Repeat("ab", 16), ServerID: 2, HighestGeneration: 7, Digests: []Receipt{{Kind: "edge", SHA256: strings.Repeat("a", 64)}}, NonemptyHistory: true, Volumes: map[Volume]Progress{EdgeReplica: {Reserved: 9, Staged: true}}, Trust: []TrustReceipt{{Anchor: "store-client", AnchorSHA256: strings.Repeat("b", 64), ListSHA256: strings.Repeat("c", 64), Number: 3}}, Certificates: []Receipt{}, ErrorCode: "waiting"}
+}
+
+// Counter-proof row: dropping the upgrade (refusing version 1, or not
+// writing version 2) fails this test.
+func TestJournalUpgradesV1Once(t *testing.T) {
+	p := journalDir(t)
+	j, e := OpenJournal(p, strings.Repeat("ab", 16), 2)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_ = j.Close()
+	old := v1Fixture()
+	writeV1(t, p, old)
+	j, e = OpenJournal(p, strings.Repeat("ab", 16), 2)
+	if e != nil {
+		t.Fatalf("version 1 refused: %v", e)
+	}
+	s := j.State()
+	_ = j.Close()
+	if s.Version != JournalVersion || s.HighestGeneration != 7 || !s.NonemptyHistory || s.Volumes[EdgeReplica].Reserved != 9 || s.Trust[0].Number != 3 || s.ErrorCode != "waiting" || len(s.Dovecot) != 0 || len(s.Floors) != 0 || s.Revocation != nil {
+		t.Fatalf("upgrade lost state: %+v", s)
+	}
+	raw, e := os.ReadFile(filepath.Join(p, "journal.json"))
+	if e != nil {
+		t.Fatal(e)
+	}
+	canonical, _ := json.Marshal(s)
+	if !bytes.Equal(raw, canonical) || !bytes.Contains(raw, []byte(`"version":2,`)) {
+		t.Fatalf("upgrade not durable: %s", raw)
+	}
+	// Once: a second open reads version 2 and writes nothing.
+	st, _ := os.Stat(filepath.Join(p, "journal.json"))
+	j, e = OpenJournal(p, strings.Repeat("ab", 16), 2)
+	if e != nil {
+		t.Fatal(e)
+	}
+	_ = j.Close()
+	again, _ := os.Stat(filepath.Join(p, "journal.json"))
+	if raw2, _ := os.ReadFile(filepath.Join(p, "journal.json")); !bytes.Equal(raw, raw2) || !again.ModTime().Equal(st.ModTime()) || !os.SameFile(st, again) {
+		t.Fatal("version 2 rewritten on open")
+	}
+	if len(raw) > MaxJournal {
+		t.Fatal("upgraded journal above its bound")
+	}
+}
+
+func TestJournalRefusesUnknownVersionsFieldsAndNames(t *testing.T) {
+	for _, kind := range []string{"v1-unknown-field", "v1-v2-field", "v1-invalid", "v2-unknown-field", "v2-null-floors", "v3", "v0", "unknown-name", "known-names"} {
+		t.Run(kind, func(t *testing.T) {
+			p := journalDir(t)
+			j, e := OpenJournal(p, strings.Repeat("ab", 16), 2)
+			if e != nil {
+				t.Fatal(e)
+			}
+			_ = j.Close()
+			path := filepath.Join(p, "journal.json")
+			raw, _ := os.ReadFile(path)
+			switch kind {
+			case "v1-unknown-field":
+				raw = writeV1(t, p, v1Fixture())
+				raw = append([]byte(`{"floors":{},`), raw[1:]...)
+			case "v1-v2-field":
+				raw = writeV1(t, p, v1Fixture())
+				// A version 1 journal carrying a version 2 member: insert it
+				// before the final brace only, so the JSON stays valid and only
+				// the unknown member can refuse it.
+				raw = bytes.TrimRight(raw, "\n")
+				raw = append(bytes.TrimSuffix(raw, []byte("}")), []byte(`,"dovecot":{}}`)...)
+			case "v1-invalid":
+				s := v1Fixture()
+				s.ErrorCode = "configuration_incomplete"
+				raw = writeV1(t, p, s)
+			case "v2-unknown-field":
+				raw = append([]byte(`{"password":"fixture",`), raw[1:]...)
+			case "v2-null-floors":
+				raw = bytes.Replace(raw, []byte(`"floors":{}`), []byte(`"floors":null`), 1)
+			case "v3":
+				raw = bytes.Replace(raw, []byte(`"version":2`), []byte(`"version":3`), 1)
+			case "v0":
+				raw = bytes.Replace(raw, []byte(`"version":2`), []byte(`"version":0`), 1)
+			case "unknown-name":
+				must(t, os.WriteFile(filepath.Join(p, "revocation.idx"), nil, 0600))
+			case "known-names":
+				for _, n := range []string{"revocation-applied.idx", "revocation-next.idx.tmp", "revocation-kicks.set", "dovecot-sessions-edge.bin", "dovecot-sessions-store.bin.tmp"} {
+					must(t, os.WriteFile(filepath.Join(p, n), nil, 0600))
+				}
+			}
+			if !json.Valid(raw) {
+				t.Fatalf("%s: fixture is not valid JSON", kind)
+			}
+			must(t, os.WriteFile(path, raw, 0600))
+			j, e = OpenJournal(p, strings.Repeat("ab", 16), 2)
+			if kind == "known-names" {
+				if e != nil {
+					t.Fatalf("closed name set refused its own names: %v", e)
+				}
+				_ = j.Close()
+				return
+			}
+			if e == nil {
+				_ = j.Close()
+				t.Fatal("damaged journal accepted")
+			}
+		})
+	}
+}
+
+func TestJournalV2MembersMonotone(t *testing.T) {
+	p := journalDir(t)
+	j, e := OpenJournal(p, strings.Repeat("ab", 16), 2)
+	if e != nil {
+		t.Fatal(e)
+	}
+	defer j.Close()
+	s := j.State()
+	s.HighestGeneration = 8
+	s.Dovecot[EdgeDovecot] = DovecotProgress{Target: 8, Set: 2, SetSHA256: strings.Repeat("d", 64), Marker: strings.Repeat("1", 32), Start: strings.Repeat("2", 32), Previous: 1, Phase: PhaseReloadSent}
+	s.Floors["edge-dovecot/dovecot"] = Floor{Written: 8, Applied: 7, Counter: 4, SHA256: strings.Repeat("e", 64)}
+	s.Floors["edge/postfix"] = Floor{Written: 8, Counter: 2, SHA256: strings.Repeat("e", 64)}
+	s.Revocation = &Revocation{Phase: RevocationReplicaPending, AppliedIndex: strings.Repeat("f", 64), KickSet: strings.Repeat("a", 64), TargetReplica: strings.Repeat("b", 64), TargetGeneration: 8, Pass1DoneAt: 1700000000}
+	if e := j.Update(s); e != nil {
+		t.Fatal(e)
+	}
+	_ = j.Close()
+	j, e = OpenJournal(p, strings.Repeat("ab", 16), 2)
+	if e != nil {
+		t.Fatal(e)
+	}
+	got := j.State()
+	if got.Dovecot[EdgeDovecot] != s.Dovecot[EdgeDovecot] || got.Floors["edge-dovecot/dovecot"] != s.Floors["edge-dovecot/dovecot"] || *got.Revocation != *s.Revocation {
+		t.Fatalf("v2 members lost: %+v", got)
+	}
+	for _, kind := range []string{"floor-written", "floor-applied", "floor-counter", "floor-same-counter-digest", "floor-removed", "floor-name", "floor-watcher-applied", "floor-non-watcher-null", "floor-above-highest", "dovecot-volume", "dovecot-phase", "dovecot-marker", "dovecot-start", "dovecot-previous", "dovecot-target", "revocation-phase", "revocation-digest", "revocation-indexed-without-next"} {
+		t.Run(kind, func(t *testing.T) {
+			s := j.State()
+			f := s.Floors["edge-dovecot/dovecot"]
+			d := s.Dovecot[EdgeDovecot]
+			r := *s.Revocation
+			switch kind {
+			case "floor-written":
+				f.Written = 7
+			case "floor-applied":
+				f.Applied = 6
+			case "floor-counter":
+				f.Counter = 3
+			case "floor-same-counter-digest":
+				f.SHA256 = strings.Repeat("9", 64)
+			case "floor-removed":
+				delete(s.Floors, "edge-dovecot/dovecot")
+			case "floor-name":
+				s.Floors["edge/dovecot"] = f
+			case "floor-watcher-applied":
+				s.Floors["edge/postfix"] = Floor{Written: 8, Applied: 8, Counter: 2, SHA256: strings.Repeat("e", 64)}
+			case "floor-non-watcher-null":
+				s.Floors["store/dovecot"] = Floor{Written: 8, Counter: 2, SHA256: strings.Repeat("e", 64)}
+			case "floor-above-highest":
+				f.Written, f.Counter = 9, 5
+			case "dovecot-volume":
+				s.Dovecot[StoreGate] = d
+			case "dovecot-phase":
+				d.Phase = "applied"
+			case "dovecot-marker":
+				d.Marker = "secret"
+			case "dovecot-start":
+				d.Start = strings.Repeat("Z", 32)
+			case "dovecot-previous":
+				d.Previous = d.Set
+			case "dovecot-target":
+				d.Target = 9
+			case "revocation-phase":
+				r.Phase = "kicking"
+			case "revocation-digest":
+				r.KickSet = "x"
+			case "revocation-indexed-without-next":
+				r.Phase = RevocationIndexed
+			}
+			if kind != "floor-removed" && kind != "floor-name" && kind != "floor-watcher-applied" && kind != "floor-non-watcher-null" {
+				s.Floors["edge-dovecot/dovecot"] = f
+			}
+			if kind != "dovecot-volume" {
+				s.Dovecot[EdgeDovecot] = d
+			}
+			s.Revocation = &r
+			if e := j.Update(s); !errors.Is(e, ErrRecovery) {
+				t.Fatalf("accepted: %v", e)
+			}
+		})
+	}
+	s = j.State()
+	s.Revocation = nil
+	if e := j.Update(s); !errors.Is(e, ErrRecovery) {
+		t.Fatalf("revocation record dropped: %v", e)
+	}
+	s = j.State()
+	delete(s.Dovecot, EdgeDovecot)
+	if e := j.Update(s); !errors.Is(e, ErrRecovery) {
+		t.Fatalf("Dovecot apply record dropped: %v", e)
 	}
 }
