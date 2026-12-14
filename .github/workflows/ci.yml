@@ -21,7 +21,7 @@ jobs:
   # (scripts/check-links.sh), after the check's self-test.
   links:
     name: links
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,7 +38,7 @@ jobs:
   # its tests), and a valid .github/labels.json.
   workflows:
     name: workflows
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -54,7 +54,7 @@ jobs:
   # (internal/store/storetest), so this job cannot pass with them skipped.
   test:
     name: test
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 20
     services:
       postgres:
@@ -90,7 +90,7 @@ jobs:
   # golangci-lint (.golangci.yml) at the version the Makefile pins.
   lint:
     name: lint
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -122,7 +122,7 @@ jobs:
   # database) on all packages.
   vulncheck:
     name: vulncheck
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -134,7 +134,7 @@ jobs:
       - run: make vuln
 
   # The own images (docker-bake.hcl), one row per image and platform, each on
-  # a native GitHub-hosted runner (no QEMU). A row builds its image into the
+  # a native Ubicloud runner (no QEMU). A row builds its image into the
   # runner's Docker store, then runs scripts/image-test.sh: the smoke command,
   # the package list, user and capabilities, the healthcheck green and red,
   # for Postfix and Unbound the reload watcher, for olefy a scan, and for SOGo
@@ -142,7 +142,7 @@ jobs:
   # registry and never pushes; release.yml (#5 part 4) is the only publisher.
   docker-build:
     name: docker-build (${{ matrix.image }}, ${{ matrix.arch }})
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubicloud-standard-4-arm' || 'ubicloud-standard-4' }}
     # Room for a cold build without the layer cache.
     timeout-minutes: 60
     strategy:
@@ -271,7 +271,7 @@ jobs:
     name: docker
     needs: docker-build
     if: always()
-    runs-on: ubuntu-latest
+    runs-on: ubicloud-standard-2
     timeout-minutes: 10
     steps:
       - name: Every docker-build row passed
@@ -305,7 +305,7 @@ jobs:
       fail-fast: false
       matrix:
         arch: [amd64, arm64]
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubicloud-standard-4-arm' || 'ubicloud-standard-4' }}
     # About 21 minutes with the edge tests of keepia/mail#34 (CI run
     # 47558544915: 20.5 on amd64, 21.2 on arm64; 9 before them);
     # keepia/mail#35's workload, Dovecot pair and tests 12 and 22 add

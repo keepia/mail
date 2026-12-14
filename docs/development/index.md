@@ -867,13 +867,33 @@ names each failure; every helper run is bounded by a timeout. It still
 needs sudo for the NAT rules (test 13) and, in CI, to put the edge
 addresses on loopback.
 
+### Where CI runs
+
+Every job of every workflow runs on Ubicloud's managed runners (#57), not
+on GitHub-hosted runners. The repository is private on GitHub's Free plan,
+where hosted runners are billed beyond 2,000 minutes a month; Ubicloud bills
+per minute at a fraction of that. Each job gets its own VM in Germany, built
+from GitHub's runner-image templates.
+
+- Light jobs (checks, labels, the release's version, index, bundle,
+  attestation and release steps): `ubicloud-standard-2` (2 vCPU, 8 GB).
+- Image builds and Compose (`docker-build`, `compose`, the release's
+  `build`, `push-rehearsal` and `push` rows): `ubicloud-standard-4` (amd64,
+  4 vCPU, 16 GB) and `ubicloud-standard-4-arm` (arm64, 4 vCPU, 12 GB),
+  the size of GitHub's hosted runners for public repositories, so the
+  timings and memory figures measured there stay comparable.
+
+The labels are listed in `.github/actionlint.yaml` so the `workflows` check
+accepts them. Figures in these docs measured before #57 (CI run numbers
+below 2026-12-14) come from GitHub's runners.
+
 ### The docker check
 
 `ci.yml` has three jobs for the images. All run on every pull request; the
 ruleset requires `docker`, `compose` and `compose (arm64)`.
 
 - **`docker-build (<image>, <arch>)`**: one row per image and platform,
-  amd64 on `ubuntu-24.04` and arm64 on `ubuntu-24.04-arm`, natively (no
+  amd64 on `ubicloud-standard-4` and arm64 on `ubicloud-standard-4-arm`, natively (no
   QEMU). It points dockerd and BuildKit at `mirror.gcr.io` with Docker Hub
   as the fallback (`scripts/ci-docker-mirror.sh`). The build's bake inputs
   are defined once, in the job's env (`BAKE_TARGET`, `PLATFORM`,
@@ -1760,8 +1780,9 @@ rebuild differ, and `-verify-pushed` stops the release (process.md,
 metadata's `containerimage.config.digest` (the tested config the push is
 compared with). A `--load` into a Docker daemon with the containerd image
 store exports in OCI format, and that metadata has no config digest
-(measured on Docker 29.9.2 in #71). The hosted runners use Docker 28 with
-overlay2 today. If they move to the containerd store, `-verify-built`
+(measured on Docker 29.9.2 in #71). GitHub's hosted runners used Docker 28
+with overlay2 (#71); the Ubicloud images are built from the same templates
+(#57). If they move to the containerd store, `-verify-built`
 fails closed in CI's `docker-build` and in the release's `build` rows,
 and nothing is released until the check is reworked.
 

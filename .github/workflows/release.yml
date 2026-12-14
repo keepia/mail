@@ -104,7 +104,7 @@ jobs:
   # The version and the checks before anything is built. Reads the pull
   # requests behind the commits, so it gets pull-requests: read.
   version:
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     timeout-minutes: 15
     permissions:
       contents: read
@@ -239,7 +239,7 @@ jobs:
   # source list (tools/release-sources row). It writes the release cache
   # (mode=max) that push, push-arm64 and push-rehearsal rebuild from.
   build:
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubicloud-standard-4-arm' || 'ubicloud-standard-4' }}
     timeout-minutes: 60
     needs: version
     permissions:
@@ -357,7 +357,7 @@ jobs:
   # -verify-pushed reads the row back from that registry. Its digest files
   # name localhost:5000/keepia/…, which -publish-index and attest refuse.
   push-rehearsal:
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubicloud-standard-4-arm' || 'ubicloud-standard-4' }}
     timeout-minutes: 60
     needs: [version, build]
     if: ${{ inputs.dry_run }}
@@ -441,7 +441,7 @@ jobs:
   # pushes. Two rows that push to a package GHCR is still creating can be
   # refused with `denied` (run 43420238830, #77).
   push:
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubicloud-standard-4-arm' || 'ubicloud-standard-4' }}
     timeout-minutes: 60
     needs: [version, build]
     if: ${{ !inputs.dry_run }}
@@ -510,7 +510,7 @@ jobs:
 
   # push for the arm64 rows, step for step, after every amd64 row (#77).
   push-arm64:
-    runs-on: ${{ matrix.arch == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    runs-on: ${{ matrix.arch == 'arm64' && 'ubicloud-standard-4-arm' || 'ubicloud-standard-4' }}
     timeout-minutes: 60
     needs: [version, build, push]
     if: ${{ !cancelled() && !inputs.dry_run && needs.version.result == 'success' && needs.build.result == 'success' && needs.push.result == 'success' }}
@@ -581,7 +581,7 @@ jobs:
   # row in the registry first, never overwrites an X.Y.Z of other content,
   # and puts out the index digests as a JSON object.
   index:
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     timeout-minutes: 20
     needs: [version, push, push-arm64]
     if: ${{ !cancelled() && !inputs.dry_run && needs.version.result == 'success' && needs.push.result == 'success' && needs.push-arm64.result == 'success' }}
@@ -624,7 +624,7 @@ jobs:
   # head and SHA256SUMS. In a dry run the bundle pins the placeholder
   # digest; a real run asserts that none is left.
   bundle:
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     timeout-minutes: 20
     needs: [version, build, push-rehearsal, push, push-arm64, index]
     if: ${{ !cancelled() && needs.version.result == 'success' && needs.build.result == 'success' && ((inputs.dry_run && needs.push-rehearsal.result == 'success') || (!inputs.dry_run && needs.push.result == 'success' && needs.push-arm64.result == 'success' && needs.index.result == 'success')) }}
@@ -790,7 +790,7 @@ jobs:
   # manifest, through GitHub's attestation API (no push to the registry, so
   # no packages: write). Runs no repository code.
   attest:
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     timeout-minutes: 20
     needs: [version, index, bundle]
     if: ${{ !cancelled() && !inputs.dry_run && needs.version.result == 'success' && needs.index.result == 'success' && needs.bundle.result == 'success' }}
@@ -946,7 +946,7 @@ jobs:
 
   # Provenance of every release asset. Runs no repository code.
   attest-assets:
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     timeout-minutes: 10
     needs: bundle
     if: ${{ !cancelled() && !inputs.dry_run && needs.bundle.result == 'success' }}
@@ -968,7 +968,7 @@ jobs:
   # The tag vX.Y.Z on the built commit and the GitHub release with the
   # assets (design-system's release job). Runs no repository code.
   release:
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     timeout-minutes: 10
     needs: [version, bundle, attest, attest-assets]
     if: ${{ !cancelled() && !inputs.dry_run && needs.version.result == 'success' && needs.bundle.result == 'success' && needs.attest.result == 'success' && needs.attest-assets.result == 'success' }}
@@ -1062,7 +1062,7 @@ jobs:
   # and only if v$VERSION is the highest release tag on this commit
   # (-move-latest, step 0).
   latest:
-    runs-on: ubuntu-24.04
+    runs-on: ubicloud-standard-2
     timeout-minutes: 15
     needs: [version, index, release]
     if: ${{ !cancelled() && !inputs.dry_run && needs.version.result == 'success' && needs.index.result == 'success' && needs.release.result == 'success' }}

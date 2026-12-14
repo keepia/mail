@@ -1,0 +1,7 @@
+# Runner labels actionlint does not know: every job runs on Ubicloud's managed
+# runners (#57; docs/development/index.md, "Where CI runs").
+self-hosted-runner:
+  labels:
+    - ubicloud-standard-2
+    - ubicloud-standard-4
+    - ubicloud-standard-4-arm
