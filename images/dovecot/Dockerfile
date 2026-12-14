@@ -1,17 +1,17 @@
 # syntax=docker/dockerfile:1.29.0@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # #156 source build; edge and store Dovecot run it (keepia/mail#38). This ABI
 # is NOT #157's lifetime-v1 ABI or an activation capability.
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS core-source
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS core-source
 ADD --checksum=sha256:86b505af09f05134213165016e11fabb169da8ab290460a90bc475dcfc19b3d6 https://api.github.com/repos/dovecot/core/tarball/0cbb641e3e88d1616c2e8c1ff109c67c0985ddc6 /tmp/core.tar.gz
 RUN --network=none --mount=type=bind,source=common/check-source,target=/tmp/check-source --mount=type=bind,source=dovecot/core-source.sha256,target=/tmp/core-source.sha256 \
     sh /tmp/check-source /tmp/core.tar.gz /tmp/core-source.sha256 /src/core
 
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS json-source
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS json-source
 ADD --checksum=sha256:6c8d8163d0410fe1ad4a167730cacb5b8f02766543dbfd5ce9316dccf220247d https://api.github.com/repos/rxi/json.lua/tarball/d1e3b0f5d0f3d3493c7dadd0bb54135507fcebd7 /tmp/json.tar.gz
 RUN --network=none --mount=type=bind,source=common/check-source,target=/tmp/check-source --mount=type=bind,source=dovecot/json-source.sha256,target=/tmp/json-source.sha256 \
     sh /tmp/check-source /tmp/json.tar.gz /tmp/json-source.sha256 /src/json
 
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2 AS build
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS build
 ARG SOURCE_DATE_EPOCH
 RUN --mount=type=bind,source=common/keepia-apt-install,target=/tmp/keepia-apt-install --mount=type=secret,id=ca,required=false,mode=0444 \
     sh /tmp/keepia-apt-install build-essential autoconf automake libtool gettext pkgconf flex bison perl python3 patch ca-certificates libssl-dev libsodium-dev liblua5.4-dev zlib1g-dev liblz4-dev libzstd-dev libcap-dev libcrypt-dev libicu-dev libpcre2-dev
@@ -23,7 +23,7 @@ WORKDIR /src/core
 RUN --network=none python3 /recipe/prepare-source.py /tmp/auxiliary.tar.gz /recipe/auxiliary.json /recipe/patches /src/core /evidence \
  && sh /recipe/build.sh
 
-FROM debian:trixie-slim@sha256:a72b4433de1cf7d6bae0c4cee74d0547f58601a643b3375f070c51600d63b6b2
+FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 RUN --mount=type=bind,source=common/keepia-apt-install,target=/tmp/keepia-apt-install --mount=type=secret,id=ca,required=false,mode=0444 \
     sh /tmp/keepia-apt-install ca-certificates tini netcat-traditional libssl3t64 libsodium23 liblua5.4-0 zlib1g liblz4-1 libzstd1 libcap2 libcrypt1 libicu76 libpcre2-32-0 libgcc-s1 libstdc++6 tzdata
 COPY --from=build /out/ /
