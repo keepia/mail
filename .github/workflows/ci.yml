@@ -330,6 +330,17 @@ jobs:
         run: |
           echo "docker-build: $RESULT"
           test "$RESULT" = success
+      # The runner's facts that move the memory figures of the workload
+      # gates (#57): CPU, kernel, transparent huge pages, cgroup memory.
+      - name: Runner facts
+        run: |
+          uname -r
+          nproc
+          grep -m1 'model name' /proc/cpuinfo || lscpu | grep -m1 'Model name' || true
+          grep MemTotal /proc/meminfo
+          cat /sys/kernel/mm/transparent_hugepage/enabled /sys/kernel/mm/transparent_hugepage/defrag
+          stat -fc %T /sys/fs/cgroup
+          grep -E '^(memory_recursiveprot|nsdelegate)' /proc/self/mountinfo || mount | grep cgroup2 || true
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
