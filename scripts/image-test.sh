@@ -211,14 +211,18 @@ log_lacks() {
 # container from the host, one pid at a time and only to the pids docker top
 # listed. A listed process can exit before its kill (a health probe's sh or
 # nc, a login process): that "No such process" is skipped, any other error
-# fails.
+# fails, and so does a call that signalled no process at all.
 signal_all() {
-	local pids pid err
+	local pids pid err sent=0
 	pids=$(docker top "$1" -eo pid | awk 'NR > 1 { print $1 }')
 	for pid in $pids; do
-		err=$($sudo kill "-$2" "$pid" 2>&1) && continue
+		if err=$(LC_ALL=C $sudo kill "-$2" "$pid" 2>&1); then
+			sent=$((sent + 1))
+			continue
+		fi
 		[[ $err == *'No such process'* ]] || fail "$1: kill -$2 $pid: $err"
 	done
+	[ "$sent" -gt 0 ] || fail "$1: kill -$2 reached none of the pids docker top listed (${pids//$'\n'/ })"
 }
 
 # healthy_now <container> <when>: fails unless Docker's health status is
