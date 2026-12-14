@@ -379,13 +379,15 @@ services:
         condition: service_started
     healthcheck:
       <<: *health
-      # The IMAP and LMTP greetings, through the image's traditional
-      # netcat (nc -q 1, N15).
+      # IMAP: LOGOUT with stdin held open for a second, the tagged "a OK"
+      # reply required (an empty stdin races imap-login, and the "Waiting
+      # for authentication process" banner must not pass); LMTP: the
+      # greeting. Through the image's traditional netcat (nc -q 1, N15).
       test:
         - CMD-SHELL
         - >-
-          r=$$(nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.2.11 143 </dev/null) &&
-          case $$r in "* OK"*) ;; *) echo "IMAP: $$r"; exit 1 ;; esac &&
+          r=$$( { printf 'a LOGOUT\r\n'; sleep 1; } | nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.2.11 143) &&
+          case $$r in *"a OK "*) ;; *) echo "IMAP: $$r"; exit 1 ;; esac &&
           r=$$(nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.2.11 24 </dev/null) &&
           case $$r in "220 "*) echo ok ;; *) echo "LMTP: $$r"; exit 1 ;; esac
     dns: ["${KEEPIA_SUBNET4:-172.29}.2.53"]
@@ -442,8 +444,8 @@ services:
       test:
         - CMD-SHELL
         - >-
-          r=$$(nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.4.10 143 </dev/null) &&
-          case $$r in "* OK"*) ;; *) echo "IMAP: $$r"; exit 1 ;; esac &&
+          r=$$( { printf 'a LOGOUT\r\n'; sleep 1; } | nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.4.10 143) &&
+          case $$r in *"a OK "*) ;; *) echo "IMAP: $$r"; exit 1 ;; esac &&
           r=$$(nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.4.10 24 </dev/null) &&
           case $$r in "220 "*) echo ok ;; *) echo "LMTP: $$r"; exit 1 ;; esac
     networks:
