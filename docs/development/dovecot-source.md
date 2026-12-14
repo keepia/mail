@@ -99,9 +99,12 @@ wrapper supervisor or generic active config. Root-owned loader configuration
 names only `/usr/lib/dovecot`. The role mounts and hard caps of the Compose
 template did not change with the switch.
 The health script validates its fixed IPv4 address and requires both IMAP and
-LMTP protocol banners with bounded netcat calls, no credential or lifecycle
-state access. An explicitly empty address is refused; only an unset address
-defaults to fixture loopback. Its sequential probes avoid pipeline helpers.
+LMTP protocol answers with bounded netcat calls, no credential or lifecycle
+state access. The IMAP probe sends `a LOGOUT`, holds stdin open for a second
+and requires the tagged `a OK` reply, which proves the auth connection
+answered; the "Waiting for authentication process" banner does not pass. The
+LMTP probe checks the `220` greeting. An explicitly empty address is refused;
+only an unset address defaults to fixture loopback.
 
 The isolated `image-test.sh dovecot VERIFIED_ID` case uses network-none,
 read-only root, no-new-privileges and only the SYS_CHROOT bounding capability.

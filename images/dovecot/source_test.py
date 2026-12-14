@@ -140,7 +140,7 @@ class Sources(unittest.TestCase):
         fake = self.root / "nc"
         fake.write_text('#!/bin/sh\ncase "$6" in\n143) printf "%s\\n" "$IMAP" ;;\n24) printf "%s\\n" "$LMTP" ;;\n*) exit 2 ;;\nesac\n')
         fake.chmod(0o755)
-        env = dict(os.environ, PATH=str(self.root), IMAP="* OK fixture", LMTP="220 fixture")
+        env = dict(os.environ, PATH=str(self.root), IMAP="* OK fixture\\r\\na OK Logout completed.", LMTP="220 fixture")
         def check(addr, expected, **banners):
             invocation = dict(env, KEEPIA_HEALTH_ADDR=addr, **banners)
             result = subprocess.run(["/bin/sh", str(HERE / "keepia-health")], env=invocation,
@@ -149,6 +149,8 @@ class Sources(unittest.TestCase):
         check("127.0.0.1", True)
         check("192.0.2.10", True)
         check("127.0.0.1", False, IMAP="not IMAP")
+        check("127.0.0.1", False, IMAP="* OK Waiting for authentication process to respond..")
+        check("127.0.0.1", False, IMAP="* OK fixture")
         check("127.0.0.1", False, LMTP="not LMTP")
         for addr in ("", "0.0.0.0", "0.1.2.3", "::1", "localhost", "127.0.0.1;id",
                      "256.0.0.1", "127.0.0.01", "127.0..1", "127.0.0.1.", "-l"):
