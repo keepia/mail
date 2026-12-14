@@ -122,15 +122,15 @@ func pemKey(k *ecdsa.PrivateKey) []byte {
 // material makes fresh synthetic material: for the edge a store-client CA, a
 // client leaf of it and a service CA for trust.pem; for the store a
 // mail_crypt pair.
-func material(r dovecotset.Role) (dovecotset.Material, []*x509.Certificate, error) {
+func material(r dovecotset.Role) (dovecotset.Material, dovecotset.Trust, error) {
 	now := time.Now()
 	if r == dovecotset.Store {
 		k := mustKey()
 		pub, err := x509.MarshalPKIXPublicKey(&k.PublicKey)
 		if err != nil {
-			return dovecotset.Material{}, nil, err
+			return dovecotset.Material{}, dovecotset.Trust{}, err
 		}
-		return dovecotset.Material{Role: r, CryptPrivatePEM: pemKey(k), CryptPublicPEM: pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pub})}, nil, nil
+		return dovecotset.Material{Role: r, CryptPrivatePEM: pemKey(k), CryptPublicPEM: pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: pub})}, dovecotset.Trust{Now: now}, nil
 	}
 	ca := func(name string) (*x509.Certificate, *ecdsa.PrivateKey, error) {
 		k := mustKey()
@@ -140,19 +140,19 @@ func material(r dovecotset.Role) (dovecotset.Material, []*x509.Certificate, erro
 	}
 	client, clientKey, err := ca("fixture store-client")
 	if err != nil {
-		return dovecotset.Material{}, nil, err
+		return dovecotset.Material{}, dovecotset.Trust{}, err
 	}
 	service, _, err := ca("fixture service")
 	if err != nil {
-		return dovecotset.Material{}, nil, err
+		return dovecotset.Material{}, dovecotset.Trust{}, err
 	}
 	leafKey := mustKey()
 	leaf, err := certificate(&x509.Certificate{SerialNumber: big.NewInt(now.UnixNano() + 1), Subject: pkix.Name{CommonName: "fixture edge-dovecot"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(24 * time.Hour), KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}, client, &leafKey.PublicKey, clientKey)
 	if err != nil {
-		return dovecotset.Material{}, nil, err
+		return dovecotset.Material{}, dovecotset.Trust{}, err
 	}
 	m := dovecotset.Material{Role: r, ClientPEM: append(pemKey(leafKey), pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})...), TrustPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: service.Raw})}
-	return m, []*x509.Certificate{client}, nil
+	return m, dovecotset.Trust{Issuers: []*x509.Certificate{client}, Anchors: []*x509.Certificate{service}, Now: now}, nil
 }
 
 func write(s settings) error {
@@ -174,14 +174,14 @@ func write(s settings) error {
 	} else if key, err = dovecotset.NewAPIKey(); err != nil {
 		return err
 	}
-	m, accepted, err := material(r)
+	m, trust, err := material(r)
 	if err != nil {
 		return err
 	}
 	if err := v.Prune(previous); err != nil {
 		return err
 	}
-	if err := v.WriteSet(s.set, m, accepted, time.Now()); err != nil {
+	if err := v.WriteSet(s.set, m, trust); err != nil {
 		return err
 	}
 	marker, err := dovecotset.NewMarker()
@@ -269,15 +269,17 @@ func api(ctx context.Context, s settings) error {
 		pass("allowlist refuses %s (%s)", cmd, ce.Type)
 	}
 	if s.role == "store" {
-		if _, err := c.ProxyKick(ctx, []string{"a@example.test"}); err == nil {
-			return errors.New("store allowlist accepted proxyKick")
-		} else {
-			var ce *dovecotapi.CommandError
-			if !errors.As(err, &ce) {
-				return fmt.Errorf("store proxyKick: %w", err)
-			}
-			pass("store allowlist refuses proxyKick (%s)", ce.Type)
+		// The store client refuses ProxyKick before any I/O; the raw call
+		// shows that the store's allowlist refuses it as well.
+		if _, err := c.ProxyKick(ctx, []string{"a@example.test"}); !errors.Is(err, dovecotapi.ErrInvalid) {
+			return fmt.Errorf("store client sent proxyKick: %w", err)
 		}
+		_, err := c.Call(ctx, "proxyKick", map[string]any{"mask": []string{"a@example.test"}}, dovecotapi.MaxBody)
+		var ce *dovecotapi.CommandError
+		if !errors.As(err, &ce) {
+			return fmt.Errorf("store proxyKick: %w", err)
+		}
+		pass("store allowlist refuses proxyKick (%s)", ce.Type)
 	}
 	wrong, err := dovecotset.NewAPIKey()
 	if err != nil {

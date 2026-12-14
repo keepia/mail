@@ -870,7 +870,9 @@ Dovecot 2.4.5, no source patch (maintainer, 2026-12-03).
   keeps the current set, the previous set and at most one in progress.
 - **No reload for data:** `users`, `master` and the edge replica are reread
   by their consumers. Dovecot reloads only when the role's set digest
-  (material bytes and `keepia.conf` without marker and set number) changes.
+  (material bytes and `keepia.conf` without marker, set number and API key)
+  changes. The digest leaves the key out, so no reported value derives from
+  it.
 - **The doveadm HTTP API is an agent-only Unix socket**
   (`service doveadm { unix_listener … { type = http } }`) in a directory
   shared only by that Dovecot and the agent; file permissions keep every
@@ -881,6 +883,10 @@ Dovecot 2.4.5, no source patch (maintainer, 2026-12-03).
   #48). The agent sends one HTTP/1.1 request per connection without
   `Connection: close`, reads one exact answer and closes the connection.
   `authTest` and `authLookup` answer `unknownMethod` there.
+  "Agent-only" fully holds only after keepia/mail#49: today every Dovecot
+  process of the role, `imap-login` and `pop3-login` included, runs as uid
+  1000 and could open the 0660 socket, so until then the socket keeps out
+  every other container, not Dovecot's own login processes.
 - **Generation budget: one old generation** (maintainer, 2026-12-06,
   replaces "p ≤ K_old−2 with K_old ≥ 3"): on the edge every old generation
   keeps its login processes and their heap, about 100 MB per generation at
@@ -976,7 +982,8 @@ internal hop"), as revised by the plan in Revision 4 to one gate per role.
   needs DNS (edge, filter, control), on that role's private and egress
   networks, serving only its private address. It parses internet DNS answers,
   so it is never shared between roles. One agent per server joins the private
-  network of every role on that server (doveadm API, reload signals) and
+  network of every role on that server (reload signals; the doveadm API is
+  a Unix socket, see [Dovecot reload and apply](#dovecot-reload-and-apply)) and
   reaches control through its role's gate in passthrough with its own agent
   key; it is a member of each of those trust units.
 - **DNS** (review 6, N22): every container on a private network resolves
@@ -1087,8 +1094,9 @@ agent's bundle (N4). The control gate's certificate comes from `serve` itself
 
 Review 7 measured the name check with exactly such a certificate.
 
-**Not reachable from other roles at all:** the doveadm HTTP API (local agent
-on the private network only), clamd, olefy, memcached, and the edge auth
+**Not reachable from other roles at all:** the doveadm HTTP API (a Unix
+socket for the local agent only, no network listener; see
+[Dovecot reload and apply](#dovecot-reload-and-apply)), clamd, olefy, memcached, and the edge auth
 sockets (R-AUTH-SOCKET). The edge's public ports (25, 465, 587, 993, 995,
 4190, 443) are internet listeners and do not pass a gate. In 0.2.0, 443
 answers only the ACME `acme-tls/1` challenge (TLS-ALPN-01, RFC 8737;

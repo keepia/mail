@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,10 +21,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/keepia/mail/internal/dovecotset"
 	"github.com/keepia/mail/internal/testwait"
 )
 
-const testKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+// testKey is built at run time: a hex literal looks like a leaked key to the
+// secret scan.
+var testKey = strings.Repeat("a5", 32)
 
 // fake is a doveadm HTTP API on a Unix socket. answer gets the request's tag
 // and returns the raw HTTP answer; nil leaves the connection open and silent.
@@ -142,6 +146,8 @@ func TestStrictResponses(t *testing.T) {
 		"not-json":       {func(string) []byte { return ok(`OK`) }, ErrProtocol},
 		"data-not-empty": {func(tag string) []byte { return ok(`[["doveadmResponse",[{"x":"1"}],"` + tag + `"]]`) }, ErrProtocol},
 		"error-no-type":  {func(tag string) []byte { return ok(`[["error",{},"` + tag + `"]]`) }, ErrProtocol},
+		"error-type-ctl": {func(tag string) []byte { return ok(`[["error",{"type":"un\u001bAuth"},"` + tag + `"]]`) }, ErrProtocol},
+		"error-type-spc": {func(tag string) []byte { return ok(`[["error",{"type":"un Auth"},"` + tag + `"]]`) }, ErrProtocol},
 		"status-401": {func(string) []byte {
 			return []byte("HTTP/1.1 401 Authentication required\r\nContent-Length: 0\r\nWWW-Authenticate: X-Dovecot-API\r\n\r\n")
 		}, ErrUnauthorized},
@@ -217,6 +223,14 @@ func TestSocketChecks(t *testing.T) {
 	}
 	if err := c.Reload(ctx); !errors.Is(err, ErrUnavailable) {
 		t.Fatalf("symlink followed: %v", err)
+	}
+	// The cause stays wrapped under the sentinel.
+	gone, err := New(filepath.Join(filepath.Dir(f.path), "absent.sock"), testKey, Edge)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := gone.Reload(ctx); !errors.Is(err, ErrUnavailable) || !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing socket: %v", err)
 	}
 	for name, args := range map[string][3]string{
 		"relative":  {"doveadm.sock", testKey, "edge"},
@@ -334,6 +348,10 @@ func TestProxyKick(t *testing.T) {
 			t.Fatalf("%s sent: %v", name, err)
 		}
 	}
+	// A store client never kicks: refused before any I/O.
+	if _, err := client(t, f, Store).ProxyKick(ctx, []string{"a@example.test"}); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("store kick sent: %v", err)
+	}
 	select {
 	case req := <-f.requests:
 		t.Fatalf("refused kick reached the API: %s", req)
@@ -372,6 +390,13 @@ func TestKeyNeverPrinted(t *testing.T) {
 	}
 	if _, err := (&Client{socket: "/nonexistent/doveadm.sock", key: testKey, maxRows: 1, dial: (&Client{socket: "/nonexistent/doveadm.sock"}).dialSocket}).Who(ctx); err != nil {
 		fmt.Fprintf(&out, "%v\n", err)
+	}
+	// The pointer that carries the key in keepia.conf prints without it too.
+	ptr := dovecotset.Pointer{Role: dovecotset.Edge, Set: 1, APIKey: testKey, Marker: strings.Repeat("0", 32)}
+	log.Error("pointer", "pointer", ptr, "ref", &ptr)
+	fmt.Fprintf(&out, "%v %+v %#v %s %q %v %+v\n", ptr, ptr, ptr, ptr, ptr, &ptr, []dovecotset.Pointer{ptr})
+	if !strings.Contains(out.String(), "dovecotset.Pointer{") {
+		t.Fatalf("pointer not printed at all:\n%s", out.String())
 	}
 	if strings.Contains(out.String(), testKey) || strings.Contains(out.String(), encoded) {
 		t.Fatalf("key printed:\n%s", out.String())

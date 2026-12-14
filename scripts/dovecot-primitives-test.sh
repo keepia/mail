@@ -136,15 +136,45 @@ top() { grep -E '^[a-z_]+( |$)' "$1" | sed -E 's/ = .*//; s/ \{$/ {/' | sort; }
 # block <file> <header>: the setting names inside one top-level block.
 block() { sed -n "/^$2 {\$/,/^}\$/p" "$1" | sed -E '1d;$d; s/^ +//; s/ = .*//' | sort | tr '\n' ' '; }
 
-# doveconf_check <role> <closed key set…>: the include adds exactly the
-# closed keys, no other block, and keeps the passdb/userdb list. doveconf
+# effective <role> <T> <doveconf -n file>: the closed keys have the values
+# keepia.conf gives them in the effective configuration (doveconf -h). keepia.conf
+# is included first, so a later setting of the same name would override it
+# and fail here. doveconf -h would print the API key, so only its presence is
+# read, from doveconf -n, which prints it as hidden.
+effective() {
+	local dir=/var/lib/keepia/$1-dovecot/sets/1 got want i
+	local keys=(login_greeting) values=("Keepia ready $2 %{env:KEEPIA_START}")
+	if [ "$1" = edge ]; then
+		keys+=(ssl_client_cert_file ssl_client_key_file ssl_client_ca_file)
+		values+=("$dir/client.pem" "$dir/client.pem" "$dir/trust.pem")
+	else
+		keys+=(crypt_global_public_key_file crypt_global_private_key/main/crypt_private_key_file)
+		values+=("$dir/mail-crypt-public.pem" "$dir/mail-crypt-private.pem")
+	fi
+	for i in "${!keys[@]}"; do
+		got=$(docker exec "$p-$1" doveconf -h "${keys[$i]}" 2>&1)
+		want=${values[$i]}
+		if [ "$got" != "$want" ]; then
+			echo "${keys[$i]} = $got, want $want"
+			return 1
+		fi
+	done
+	if ! grep -Fxq 'doveadm_api_key = # hidden, use -P to show it' "$3"; then
+		echo "doveadm_api_key not set"
+		return 1
+	fi
+}
+
+# doveconf_check <role> <T> <closed key set…>: the include adds exactly the
+# closed keys with their effective values, no other block, and keeps the
+# passdb/userdb list. doveconf
 # prints the edge's ssl_client_cert_file, ssl_client_key_file and
 # ssl_client_ca_file as one "ssl_client {" settings group, which must hold
 # exactly those three; the store's crypt_global_private_key block exactly
 # crypt_private_key_file.
 doveconf_check() {
-	local role=$1
-	shift
+	local role=$1 marker=$2 missing
+	shift 2
 	docker exec "$p-$role" doveconf -n >"$tmp/with" 2>&1
 	docker exec "$p-$role" doveconf -n -c /etc/dovecot/base.conf >"$tmp/base" 2>&1
 	local added want
@@ -160,10 +190,12 @@ doveconf_check() {
 		fail "doveconf edge: ssl_client holds [$(block "$tmp/with" ssl_client)]"
 	elif [ "$role" = store ] && [ "$(block "$tmp/with" 'crypt_global_private_key main')" != "crypt_private_key_file " ]; then
 		fail "doveconf store: crypt_global_private_key main holds [$(block "$tmp/with" 'crypt_global_private_key main')]"
+	elif ! missing=$(effective "$role" "$marker" "$tmp/with"); then
+		fail "doveconf $role: effective configuration: $missing"
 	elif grep -q 'doveadm_api_key = [0-9a-f]' "$tmp/with"; then
 		fail "doveconf $role: the API key is printed"
 	else
-		pass "doveconf $role: keepia.conf adds only [$added], passdb/userdb list unchanged"
+		pass "doveconf $role: keepia.conf adds only [$added] with its values in effect, passdb/userdb list unchanged"
 	fi
 	unlink "$tmp/with"
 	unlink "$tmp/base"
@@ -195,7 +227,7 @@ for u in $users; do printf '%s:{PLAIN}%s::::::\n' "$u" "$password"; done | put "
 for r in edge store; do
 	sed -e "s/@STORE@/$store_ip/g" "$fixture/$r.conf" | put "$p-$r-static" dovecot.conf 0:0 0444
 	# The same configuration without the agent's include, for doveconf_check.
-	sed -e "s/@STORE@/$store_ip/g" -e '/^!include /d' "$fixture/$r.conf" | put "$p-$r-static" base.conf 0:0 0444
+	sed -e "s/@STORE@/$store_ip/g" -e '/^!include_try /d' "$fixture/$r.conf" | put "$p-$r-static" base.conf 0:0 0444
 	put "$p-$r-static" keepia-dovecot-start 0:0 0555 <scripts/testdata/dovecot-reload/keepia-dovecot-start
 done
 
@@ -210,8 +242,8 @@ store_s=$(probe store -mode marker -imap "$store_ip:143" -marker "$store_t")
 pass "markers seen: edge and store greet with their T and an S"
 
 echo '---- doveconf'
-doveconf_check edge 'ssl_client {' doveadm_api_key login_greeting
-doveconf_check store doveadm_api_key login_greeting crypt_global_public_key_file 'crypt_global_private_key main {'
+doveconf_check edge "$edge_t" 'ssl_client {' doveadm_api_key login_greeting
+doveconf_check store "$store_t" doveadm_api_key login_greeting crypt_global_public_key_file 'crypt_global_private_key main {'
 
 echo '---- API'
 for r in edge store; do

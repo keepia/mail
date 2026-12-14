@@ -22,7 +22,7 @@ type Session struct {
 }
 
 // Who lists the sessions. An answer above the role's row cap or MaxWhoBody is
-// ErrTooLarge, which the caller counts as "budget full" (plan, design 4).
+// ErrTooLarge (a who answer above the cap); part 4 defines what it means.
 func (c *Client) Who(ctx context.Context) ([]Session, error) {
 	data, err := c.Call(ctx, "who", map[string]any{"separateConnections": true}, MaxWhoBody)
 	if err != nil {
@@ -112,9 +112,10 @@ func printable(s string, limit int) bool {
 // generation (M4), and returns Dovecot's count. A name with a mask character
 // (*, ?) or outside printable ASCII is refused before any I/O; the caller
 // validates names against the canonical address grammar first (plan,
-// design 9).
+// design 9). A store client refuses before any I/O: stores never kick and
+// their allowlist has no proxyKick (maintainer, Q1 (c)).
 func (c *Client) ProxyKick(ctx context.Context, users []string) (int, error) {
-	if len(users) == 0 || len(users) > MaxKickBatch {
+	if c.role != Edge || len(users) == 0 || len(users) > MaxKickBatch {
 		return 0, ErrInvalid
 	}
 	for _, u := range users {

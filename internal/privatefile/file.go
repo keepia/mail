@@ -245,11 +245,7 @@ func (d *Dir) WriteFrom(name string, reader io.Reader, size int, mode fs.FileMod
 		return err
 	}
 	tmp := name + ".tmp"
-	if err := d.stat(tmp, mode); err == nil {
-		if err := d.Remove(tmp, mode); err != nil {
-			return err
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if err := d.removeTemp(tmp); err != nil {
 		return err
 	}
 	fd, err := unix.Openat(d.FD(), tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW|unix.O_CLOEXEC, uint32(mode))
@@ -271,7 +267,8 @@ func (d *Dir) WriteFrom(name string, reader io.Reader, size int, mode fs.FileMod
 	if write == nil {
 		write = (*os.File).Write
 	}
-	buf := make([]byte, min(size+1, 32<<10))
+	// A fixed chunk buffer: its size never depends on size.
+	buf := make([]byte, 32<<10)
 	remaining := size
 	for remaining > 0 {
 		chunk := buf[:min(remaining, len(buf))]
@@ -312,6 +309,41 @@ func (d *Dir) WriteFrom(name string, reader io.Reader, size int, mode fs.FileMod
 	return d.Sync()
 }
 
+// statTemp accepts a leftover temporary file of this writer: a regular file
+// owned by this uid with one link. Its group and mode may still be the ones
+// of the creation, since a crash can come between create and fchown/fchmod.
+func (d *Dir) statTemp(name string) error {
+	if !validName(name) || !strings.HasSuffix(name, ".tmp") {
+		return ErrRefused
+	}
+	var st unix.Stat_t
+	if err := unix.Fstatat(d.FD(), name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		if errors.Is(err, unix.ENOENT) {
+			return fs.ErrNotExist
+		}
+		return ErrRefused
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG || int(st.Uid) != d.uid || st.Nlink != 1 {
+		return ErrRefused
+	}
+	return nil
+}
+
+// removeTemp removes a leftover temporary file of an interrupted write, also
+// one that a crash left with the wrong group or mode; none is fine.
+func (d *Dir) removeTemp(tmp string) error {
+	if err := d.statTemp(tmp); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if unix.Unlinkat(d.FD(), tmp, 0) != nil {
+		return ErrRefused
+	}
+	return d.Sync()
+}
+
 // Mkdir creates one subdirectory with this directory's owner, group and mode
 // (0700 private, 0750 service group), then makes it durable in the parent. An
 // existing entry of that name is refused, never reused.
@@ -327,6 +359,40 @@ func (d *Dir) Mkdir(name string) error {
 		return ErrRefused
 	}
 	defer func() { _ = sub.Close() }()
+	if d.group >= 0 && sub.f.Chown(-1, d.group) != nil {
+		return ErrRefused
+	}
+	if sub.f.Chmod(fs.FileMode(d.mode)) != nil {
+		return ErrRefused
+	}
+	if err := sub.Sync(); err != nil {
+		return err
+	}
+	return d.Sync()
+}
+
+// Finish completes a subdirectory that a crash left inside Mkdir, between
+// mkdirat and fchown/fchmod: owned by this uid, empty, with the wrong group or
+// mode. It sets group and mode and makes both durable. A complete
+// subdirectory is left alone, a missing one is fs.ErrNotExist, and anything
+// else (a link, another owner, a non-empty directory with the wrong group or
+// mode) is refused.
+func (d *Dir) Finish(name string) error {
+	sub, err := d.openSub(name, false)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = sub.Close() }()
+	var st unix.Stat_t
+	if unix.Fstat(sub.FD(), &st) != nil {
+		return ErrRefused
+	}
+	if st.Mode&0o7777 == d.mode && (d.group < 0 || int(st.Gid) == d.group) {
+		return nil
+	}
+	if names, err := sub.List(0); err != nil || len(names) != 0 {
+		return ErrRefused
+	}
 	if d.group >= 0 && sub.f.Chown(-1, d.group) != nil {
 		return ErrRefused
 	}
@@ -381,7 +447,8 @@ func (d *Dir) List(limit int) ([]string, error) {
 }
 
 // RemoveDir removes one subdirectory whose entries are all named in allowed
-// and are owned regular files of the given mode, then the directory itself,
+// and are owned regular files of the given mode (an allowed ".tmp" name may
+// keep the group and mode a crash left it with), then the directory itself,
 // and makes the removal durable. Anything else refuses before any unlink.
 func (d *Dir) RemoveDir(name string, allowed []string, mode fs.FileMode) error {
 	sub, err := d.Sub(name)
@@ -401,7 +468,11 @@ func (d *Dir) RemoveDir(name string, allowed []string, mode fs.FileMode) error {
 		if !found {
 			return ErrRefused
 		}
-		if err := sub.stat(n, mode); err != nil {
+		check := sub.stat(n, mode)
+		if check != nil && strings.HasSuffix(n, ".tmp") {
+			check = sub.statTemp(n)
+		}
+		if check != nil {
 			return ErrRefused
 		}
 	}

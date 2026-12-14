@@ -161,7 +161,8 @@ has the design.
 - `internal/dovecotapi` talks to the doveadm HTTP API on the agent-only Unix
   socket: one HTTP/1.1 request per connection, never `Connection: close`, a
   5 s bound, answers at most 64KiB (`who` 512KiB and 1024 rows on the edge,
-  256 on the store; above that `who` counts as "budget full"), exactly one
+  256 on the store; a larger `who` answer is `ErrTooLarge`, whose policy part 4
+  defines), exactly one
   `doveadmResponse` with the request's tag; every error tuple is refused, also
   with HTTP 200. Its key never appears in an error or log line. The greeting
   probe reads T and S from one bounded line and treats `Waiting for
@@ -176,6 +177,10 @@ has the design.
   anything else runs; unknown fields, versions and names still refuse recovery.
   **An image older than this part refuses a version 2 journal, so the upgrade
   blocks an image downgrade** (N12; [operator guide](../operations/agent.md)).
+  Version 1 never shipped in a release (v0.1.0 has no journal), so the
+  version 2 schema may still change in place until the first release that
+  contains it (0.2.0). After that release, any schema change needs version 3
+  with its own upgrade.
 - `scripts/dovecot-primitives-test.sh` runs these against the real
   `mail-dovecot` image in both compose jobs.
 

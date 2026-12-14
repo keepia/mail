@@ -262,9 +262,11 @@ func TestJournalRefusesUnknownVersionsFieldsAndNames(t *testing.T) {
 				raw = append([]byte(`{"floors":{},`), raw[1:]...)
 			case "v1-v2-field":
 				raw = writeV1(t, p, v1Fixture())
-				raw = bytes.Replace(raw, []byte(`}`), []byte(`},"dovecot":{}`), 1)
-				raw = bytes.TrimSuffix(raw, []byte("}"))
-				raw = append(raw, []byte(`,"dovecot":{}}`)...)
+				// A version 1 journal carrying a version 2 member: insert it
+				// before the final brace only, so the JSON stays valid and only
+				// the unknown member can refuse it.
+				raw = bytes.TrimRight(raw, "\n")
+				raw = append(bytes.TrimSuffix(raw, []byte("}")), []byte(`,"dovecot":{}}`)...)
 			case "v1-invalid":
 				s := v1Fixture()
 				s.ErrorCode = "configuration_incomplete"
@@ -283,6 +285,9 @@ func TestJournalRefusesUnknownVersionsFieldsAndNames(t *testing.T) {
 				for _, n := range []string{"revocation-applied.idx", "revocation-next.idx.tmp", "revocation-kicks.set", "dovecot-sessions-edge.bin", "dovecot-sessions-store.bin.tmp"} {
 					must(t, os.WriteFile(filepath.Join(p, n), nil, 0600))
 				}
+			}
+			if !json.Valid(raw) {
+				t.Fatalf("%s: fixture is not valid JSON", kind)
 			}
 			must(t, os.WriteFile(path, raw, 0600))
 			j, e = OpenJournal(p, strings.Repeat("ab", 16), 2)

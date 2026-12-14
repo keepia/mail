@@ -6,7 +6,11 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
+	"fmt"
+	"io"
+	"log/slog"
 	"strconv"
+	"strings"
 )
 
 // MaxSet bounds a set sequence number.
@@ -56,6 +60,21 @@ func (p Pointer) valid() bool {
 }
 
 func setName(seq uint64) string { return strconv.FormatUint(seq, 10) }
+
+// String, GoString, LogValue and Format keep the API key out of every log
+// line and error: only role, set and marker are printed.
+func (p Pointer) String() string {
+	return "dovecotset.Pointer{" + string(p.Role) + " set " + setName(p.Set) + " marker " + p.Marker + "}"
+}
+
+// GoString is String.
+func (p Pointer) GoString() string { return p.String() }
+
+// LogValue is String.
+func (p Pointer) LogValue() slog.Value { return slog.StringValue(p.String()) }
+
+// Format prints String for every verb, so %+v and %#v cannot reach the key.
+func (p Pointer) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, p.String()) }
 
 // render emits the closed template of the role (plan, design 2): global keys
 // only, no filter block, no passdb or userdb; the store's one fixed
@@ -137,13 +156,24 @@ func ParsePointer(r Role, raw []byte) (Pointer, error) {
 	return p, nil
 }
 
+// digestKey is the fixed placeholder for doveadm_api_key in the digest's
+// rendering of keepia.conf.
+var digestKey = strings.Repeat("0", 64)
+
 // Digest is the role's set digest (plan, design 3): SHA-256 over the role,
-// every set file's name and bytes and keepia.conf rendered without the marker
-// and the set number. A new set number or marker alone never changes it, so it
-// says whether Dovecot must reload. It reveals neither the key nor material.
+// every set file's name and canonical bytes and keepia.conf rendered with a
+// fixed set number, marker and API key. A new set number, marker or key alone
+// never changes it, so it says whether Dovecot must reload. The key is left out
+// on purpose: the reported digest carries no value derived from a secret, and
+// a key change cannot be applied through the API anyway (the agent authenticates
+// with the loaded key), so it needs no reload signal of its own.
 func Digest(m Material, p Pointer) (string, error) {
 	if m.Role != p.Role || !p.valid() {
 		return "", ErrInvalid
+	}
+	m, err := m.canonical()
+	if err != nil {
+		return "", err
 	}
 	h := sha256.New()
 	field := func(b []byte) {
@@ -158,6 +188,6 @@ func Digest(m Material, p Pointer) (string, error) {
 		field([]byte(f.name))
 		field(f.data)
 	}
-	field(render(p.Role, "0", p.APIKey, "00000000000000000000000000000000"))
+	field(render(p.Role, "0", digestKey, strings.Repeat("0", 32)))
 	return hex.EncodeToString(h.Sum(nil)), nil
 }

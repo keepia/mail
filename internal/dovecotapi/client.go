@@ -49,8 +49,8 @@ var (
 	ErrUnauthorized = errors.New("doveadm API refused the key")
 	// ErrProtocol is any answer other than exactly one matching response.
 	ErrProtocol = errors.New("doveadm API answer refused")
-	// ErrTooLarge is an answer above its byte or row cap; for who the caller
-	// counts it as "budget full" (plan, design 4).
+	// ErrTooLarge is an answer above its byte or row cap, such as a who
+	// answer above the cap. What the caller makes of it is its policy (part 4).
 	ErrTooLarge = errors.New("doveadm API answer above its limit")
 	// ErrInvalid refuses a client configuration or argument before any I/O.
 	ErrInvalid = errors.New("doveadm API request refused")
@@ -67,6 +67,7 @@ func (e *CommandError) Error() string { return "doveadm command failed: " + e.Ty
 type Client struct {
 	socket  string
 	key     string
+	role    Role
 	maxRows int
 	dial    func(ctx context.Context) (net.Conn, error)
 }
@@ -87,7 +88,7 @@ func New(socket, key string, r Role) (*Client, error) {
 	if rows == 0 || !filepath.IsAbs(socket) || filepath.Clean(socket) != socket || len(socket) > 107 || !validKey(key) {
 		return nil, ErrInvalid
 	}
-	c := &Client{socket: socket, key: key, maxRows: rows}
+	c := &Client{socket: socket, key: key, role: r, maxRows: rows}
 	c.dial = c.dialSocket
 	return c, nil
 }
@@ -110,16 +111,20 @@ func (c *Client) LogValue() slog.Value { return slog.StringValue(c.String()) }
 // Format prints String for every verb, so %+v and %#v cannot reach the key.
 func (c *Client) Format(f fmt.State, _ rune) { _, _ = io.WriteString(f, c.String()) }
 
-// dialSocket refuses anything but a socket that is not world-accessible.
+// dialSocket refuses anything but a socket that is not world-accessible. The
+// cause (such as EACCES or ENOENT) stays wrapped under ErrUnavailable.
 func (c *Client) dialSocket(ctx context.Context) (net.Conn, error) {
 	st, err := os.Lstat(c.socket)
-	if err != nil || st.Mode().Type() != os.ModeSocket || st.Mode().Perm()&0o007 != 0 {
-		return nil, ErrUnavailable
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
+	}
+	if st.Mode().Type() != os.ModeSocket || st.Mode().Perm()&0o007 != 0 {
+		return nil, fmt.Errorf("%w: %s is not a socket closed to others (%v)", ErrUnavailable, c.socket, st.Mode())
 	}
 	var d net.Dialer
 	conn, err := d.DialContext(ctx, "unix", c.socket)
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	return conn, nil
 }
@@ -143,7 +148,7 @@ func (c *Client) Call(ctx context.Context, command string, params map[string]any
 	}
 	tag, err := newTag()
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	body, err := json.Marshal([]any{[]any{command, params, tag}})
 	if err != nil {
@@ -153,7 +158,10 @@ func (c *Client) Call(ctx context.Context, command string, params map[string]any
 	defer cancel()
 	conn, err := c.dial(ctx)
 	if err != nil {
-		return nil, ErrUnavailable
+		if errors.Is(err, ErrUnavailable) {
+			return nil, err
+		}
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	defer func() { _ = conn.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
@@ -169,12 +177,12 @@ func (c *Client) Call(ctx context.Context, command string, params map[string]any
 	req.WriteString("Content-Length: " + strconv.Itoa(len(body)) + "\r\n\r\n")
 	req.Write(body)
 	if _, err := conn.Write(req.Bytes()); err != nil {
-		return nil, ErrUnavailable
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	raw, err := readAnswer(io.LimitReader(conn, int64(limit+maxHeader)), limit)
 	if err != nil {
-		if ctx.Err() != nil && !errors.Is(err, ErrTooLarge) {
-			return nil, ErrUnavailable
+		if ctx.Err() != nil && !errors.Is(err, ErrTooLarge) && !errors.Is(err, ErrUnavailable) {
+			return nil, fmt.Errorf("%w: %w", ErrUnavailable, ctx.Err())
 		}
 		return nil, err
 	}
@@ -184,7 +192,7 @@ func (c *Client) Call(ctx context.Context, command string, params map[string]any
 func readAnswer(r io.Reader, limit int) ([]byte, error) {
 	resp, err := http.ReadResponse(bufio.NewReaderSize(r, 4096), nil)
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode == http.StatusUnauthorized {
@@ -201,7 +209,7 @@ func readAnswer(r io.Reader, limit int) ([]byte, error) {
 		return nil, ErrTooLarge
 	}
 	if err != nil {
-		return nil, ErrUnavailable
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, err)
 	}
 	return raw, nil
 }
@@ -224,7 +232,7 @@ func parseResponse(raw []byte, tag string) (json.RawMessage, error) {
 		var e struct {
 			Type string `json:"type"`
 		}
-		if json.Unmarshal(tuples[0][1], &e) != nil || e.Type == "" || len(e.Type) > 64 {
+		if json.Unmarshal(tuples[0][1], &e) != nil || e.Type == "" || !printable(e.Type, 64) {
 			return nil, ErrProtocol
 		}
 		return nil, &CommandError{Type: e.Type}

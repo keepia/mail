@@ -1,18 +1,25 @@
 package dovecotset
 
 import (
-	"crypto/x509"
 	"errors"
+	"fmt"
 	"io/fs"
 	"slices"
 	"strconv"
-	"time"
 
 	"github.com/keepia/mail/internal/privatefile"
 )
 
-// ErrRefused is an unsafe or unexpected volume state, or a failed write.
+// ErrRefused is an unsafe or unexpected volume state, or a failed write. The
+// cause stays wrapped (errors.Is works on both); no error carries the key.
 var ErrRefused = errors.New("dovecot volume refused")
+
+func refused(what string, err error) error {
+	if err == nil {
+		return fmt.Errorf("%w: %s", ErrRefused, what)
+	}
+	return fmt.Errorf("%w: %s: %w", ErrRefused, what, err)
+}
 
 // MaxSets is the most set directories a volume holds: the current set, the
 // previous set and at most one in progress (plan, design 2).
@@ -51,15 +58,15 @@ func Open(path string, r Role) (*Volume, error) { return open(path, r, 1000) }
 
 func open(path string, r Role, group int) (*Volume, error) {
 	if r != Edge && r != Store {
-		return nil, ErrRefused
+		return nil, refused("role "+string(r), nil)
 	}
 	d, err := privatefile.OpenGroup(path, group)
 	if err != nil {
-		return nil, ErrRefused
+		return nil, refused("open volume", err)
 	}
-	if d.CheckNames(rootNames(r)) != nil {
+	if err := d.CheckNames(rootNames(r)); err != nil {
 		_ = d.Close()
-		return nil, ErrRefused
+		return nil, refused("volume entries", err)
 	}
 	return &Volume{dir: d, role: r}, nil
 }
@@ -72,12 +79,17 @@ func parseSet(name string) (uint64, bool) {
 	return n, err == nil && n >= 1 && n <= MaxSet && setName(n) == name
 }
 
-// sets opens sets/, creating it if create is set and it is missing.
+// sets opens sets/, creating it if create is set and it is missing. A sets/
+// left unfinished by a crash inside Mkdir (empty, wrong group or mode) is
+// finished first.
 func (v *Volume) sets(create bool) (*privatefile.Dir, error) {
+	if err := v.dir.Finish("sets"); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, refused("sets", err)
+	}
 	d, err := v.dir.Sub("sets")
 	if errors.Is(err, fs.ErrNotExist) && create {
-		if v.dir.Mkdir("sets") != nil {
-			return nil, ErrRefused
+		if err := v.dir.Mkdir("sets"); err != nil {
+			return nil, refused("create sets", err)
 		}
 		d, err = v.dir.Sub("sets")
 	}
@@ -85,7 +97,7 @@ func (v *Volume) sets(create bool) (*privatefile.Dir, error) {
 		return nil, fs.ErrNotExist
 	}
 	if err != nil {
-		return nil, ErrRefused
+		return nil, refused("sets", err)
 	}
 	return d, nil
 }
@@ -104,18 +116,23 @@ func (v *Volume) Sets() ([]uint64, error) {
 	defer func() { _ = d.Close() }()
 	names, err := d.List(MaxSets)
 	if err != nil {
-		return nil, ErrRefused
+		return nil, refused("list sets", err)
 	}
 	out := make([]uint64, 0, len(names))
 	for _, n := range names {
 		s, ok := parseSet(n)
 		if !ok {
-			return nil, ErrRefused
+			return nil, refused("set name", nil)
 		}
-		// Each entry must be an owned 0750 directory, never a link.
+		// A set directory left unfinished by a crash inside Mkdir is finished
+		// (it is empty, so WriteSet replaces it). Then each entry must be an
+		// owned 0750 directory, never a link.
+		if err := d.Finish(n); err != nil {
+			return nil, refused("set "+n, err)
+		}
 		sub, err := d.Sub(n)
 		if err != nil {
-			return nil, ErrRefused
+			return nil, refused("set "+n, err)
 		}
 		_ = sub.Close()
 		out = append(out, s)
@@ -124,19 +141,22 @@ func (v *Volume) Sets() ([]uint64, error) {
 	return out, nil
 }
 
-// WriteSet validates m and only then writes it as set seq: each file by
-// temporary file, fsync and rename, then the directory fsync. A set the
-// pointer names is never rewritten. An unreferenced set of the same number
-// (an earlier attempt) is replaced. A fourth set is refused; Prune first.
-func (v *Volume) WriteSet(seq uint64, m Material, accepted []*x509.Certificate, now time.Time) error {
+// WriteSet validates m and only then writes its canonical form as set seq:
+// each file by temporary file, fsync and rename, then the directory fsync. Set
+// numbers only grow: a number at or below the pointer's set is refused, so
+// neither the current nor the previous (rollback) set is ever rewritten. An
+// unreferenced set of the same number above it (an earlier attempt) is
+// replaced. A fourth set is refused; Prune first.
+func (v *Volume) WriteSet(seq uint64, m Material, t Trust) error {
 	if m.Role != v.role || seq < 1 || seq > MaxSet {
 		return ErrInvalid
 	}
-	if err := m.Validate(accepted, now); err != nil {
+	m, err := m.Canonical(t)
+	if err != nil {
 		return err
 	}
-	if p, err := v.ReadPointer(); err == nil && p.Set == seq {
-		return ErrRefused
+	if p, err := v.ReadPointer(); err == nil && seq <= p.Set {
+		return refused("set "+setName(seq)+" not above the pointer's set "+setName(p.Set), nil)
 	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
@@ -145,7 +165,7 @@ func (v *Volume) WriteSet(seq uint64, m Material, accepted []*x509.Certificate, 
 		return err
 	}
 	if !slices.Contains(have, seq) && len(have) >= MaxSets {
-		return ErrRefused
+		return refused("a fourth set", nil)
 	}
 	d, err := v.sets(true)
 	if err != nil {
@@ -154,21 +174,21 @@ func (v *Volume) WriteSet(seq uint64, m Material, accepted []*x509.Certificate, 
 	defer func() { _ = d.Close() }()
 	name := setName(seq)
 	if slices.Contains(have, seq) {
-		if d.RemoveDir(name, setEntries(v.role), fileMode) != nil {
-			return ErrRefused
+		if err := d.RemoveDir(name, setEntries(v.role), fileMode); err != nil {
+			return refused("replace set "+name, err)
 		}
 	}
-	if d.Mkdir(name) != nil {
-		return ErrRefused
+	if err := d.Mkdir(name); err != nil {
+		return refused("create set "+name, err)
 	}
 	s, err := d.Sub(name)
 	if err != nil {
-		return ErrRefused
+		return refused("set "+name, err)
 	}
 	defer func() { _ = s.Close() }()
 	for _, f := range m.files() {
-		if s.Write(f.name, f.data, fileMode) != nil {
-			return ErrRefused
+		if err := s.Write(f.name, f.data, fileMode); err != nil {
+			return refused("write "+name+"/"+f.name, err)
 		}
 	}
 	return nil
@@ -179,21 +199,21 @@ func (v *Volume) WriteSet(seq uint64, m Material, accepted []*x509.Certificate, 
 func (v *Volume) checkSet(seq uint64) error {
 	d, err := v.sets(false)
 	if err != nil {
-		return ErrRefused
+		return refused("sets", err)
 	}
 	defer func() { _ = d.Close() }()
 	s, err := d.Sub(setName(seq))
 	if err != nil {
-		return ErrRefused
+		return refused("set "+setName(seq), err)
 	}
 	defer func() { _ = s.Close() }()
 	names := setNames(v.role)
-	if s.CheckNames(names) != nil {
-		return ErrRefused
+	if err := s.CheckNames(names); err != nil {
+		return refused("set "+setName(seq)+" entries", err)
 	}
 	for _, n := range names {
-		if s.Check(n, fileMode) != nil {
-			return ErrRefused
+		if err := s.Check(n, fileMode); err != nil {
+			return refused("set "+setName(seq)+"/"+n, err)
 		}
 	}
 	return nil
@@ -207,12 +227,12 @@ func (v *Volume) ReadSet(seq uint64) (Material, error) {
 	}
 	d, err := v.sets(false)
 	if err != nil {
-		return Material{}, ErrRefused
+		return Material{}, refused("sets", err)
 	}
 	defer func() { _ = d.Close() }()
 	s, err := d.Sub(setName(seq))
 	if err != nil {
-		return Material{}, ErrRefused
+		return Material{}, refused("set "+setName(seq), err)
 	}
 	defer func() { _ = s.Close() }()
 	m := Material{Role: v.role}
@@ -223,7 +243,7 @@ func (v *Volume) ReadSet(seq uint64) (Material, error) {
 	for i, n := range setNames(v.role) {
 		b, err := s.Read(n, maxFile, fileMode)
 		if err != nil {
-			return Material{}, ErrRefused
+			return Material{}, refused("read "+setName(seq)+"/"+n, err)
 		}
 		*out[i] = b
 	}
@@ -243,8 +263,8 @@ func (v *Volume) WritePointer(p Pointer) error {
 	if err := v.checkSet(p.Set); err != nil {
 		return err
 	}
-	if v.dir.Write("keepia.conf", raw, fileMode) != nil {
-		return ErrRefused
+	if err := v.dir.Write("keepia.conf", raw, fileMode); err != nil {
+		return refused("write keepia.conf", err)
 	}
 	return nil
 }
@@ -256,11 +276,11 @@ func (v *Volume) ReadPointer() (Pointer, error) {
 		return Pointer{}, fs.ErrNotExist
 	}
 	if err != nil {
-		return Pointer{}, ErrRefused
+		return Pointer{}, refused("read keepia.conf", err)
 	}
 	p, err := ParsePointer(v.role, raw)
 	if err != nil {
-		return Pointer{}, ErrRefused
+		return Pointer{}, refused("keepia.conf", err)
 	}
 	return p, nil
 }
@@ -281,15 +301,15 @@ func (v *Volume) Prune(keep ...uint64) error {
 	}
 	d, err := v.sets(false)
 	if err != nil {
-		return ErrRefused
+		return refused("sets", err)
 	}
 	defer func() { _ = d.Close() }()
 	for _, s := range have {
 		if slices.Contains(keep, s) {
 			continue
 		}
-		if d.RemoveDir(setName(s), setEntries(v.role), fileMode) != nil {
-			return ErrRefused
+		if err := d.RemoveDir(setName(s), setEntries(v.role), fileMode); err != nil {
+			return refused("remove set "+setName(s), err)
 		}
 	}
 	return nil

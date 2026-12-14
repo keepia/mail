@@ -116,3 +116,47 @@ func TestSubRefusesUnsafeEntries(t *testing.T) {
 		t.Fatal("negative group accepted")
 	}
 }
+
+// Finish completes only an empty owned directory a crash left inside Mkdir.
+func TestFinishUnfinishedMkdir(t *testing.T) {
+	p := privateDir(t)
+	d := openTest(t, p)
+	if err := d.Finish("absent"); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("missing directory: %v", err)
+	}
+	for name, mode := range map[string]os.FileMode{"empty": 0o755, "full": 0o755, "done": 0o700} {
+		if err := os.Mkdir(filepath.Join(p, name), mode); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(p, name), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(p, "full", "x"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("empty", filepath.Join(p, "link")); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Finish("empty"); err != nil {
+		t.Fatal(err)
+	}
+	if st, err := os.Stat(filepath.Join(p, "empty")); err != nil || st.Mode().Perm() != 0o700 {
+		t.Fatalf("not finished: %v %v", st, err)
+	}
+	if err := d.Finish("done"); err != nil {
+		t.Fatalf("complete directory: %v", err)
+	}
+	for _, bad := range []string{"full", "link"} {
+		if err := d.Finish(bad); !errors.Is(err, ErrRefused) {
+			t.Fatalf("%s finished: %v", bad, err)
+		}
+	}
+	// A leftover temporary file with the creation's mode is replaced.
+	if err := os.WriteFile(filepath.Join(p, "f.tmp"), []byte("partial"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Write("f", []byte("ok"), 0o600); err != nil {
+		t.Fatalf("leftover temporary file not replaced: %v", err)
+	}
+}

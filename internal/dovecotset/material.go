@@ -12,6 +12,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"errors"
+	"slices"
 	"time"
 )
 
@@ -64,42 +65,99 @@ func (m Material) files() []file {
 	return []file{{"mail-crypt-private.pem", m.CryptPrivatePEM}, {"mail-crypt-public.pem", m.CryptPublicPEM}}
 }
 
+// Trust is what the agent has verified before it validates edge material:
+// Issuers are the accepted anchors that issue the edge-dovecot leaf (the
+// store-client anchors), Anchors are the CA certificates trust.pem must hold
+// (byte for byte the accepted ones, for ssl_client_ca_file), and Now is the
+// time of the check. A store's material needs none of them.
+type Trust struct {
+	Issuers []*x509.Certificate
+	Anchors []*x509.Certificate
+	Now     time.Time
+}
+
 // Validate is the pre-write validation (plan, design 2, B4). Edge: both files
-// parse as exactly the expected PEM blocks, the key matches the leaf, and the
-// leaf chains to one of accepted (the verified anchors that issue it) and is
-// valid at now; the trust file holds only CA certificates valid at now. Store:
-// the mail_crypt private key matches its public key.
-func (m Material) Validate(accepted []*x509.Certificate, now time.Time) error {
+// are exactly the expected PEM blocks with nothing before, between or after
+// them but whitespace; the key matches the leaf, the leaf chains to one of
+// t.Issuers and is valid at t.Now; trust.pem holds exactly t.Anchors, byte-equal
+// DER. Store: the mail_crypt private key matches its public key.
+func (m Material) Validate(t Trust) error {
+	_, err := m.Canonical(t)
+	return err
+}
+
+// Canonical validates m and returns it with every file re-encoded from its
+// validated blocks. WriteSet writes the canonical form, so the volume never
+// holds bytes the validation did not parse.
+func (m Material) Canonical(t Trust) (Material, error) {
 	switch m.Role {
 	case Edge:
 		if len(m.CryptPrivatePEM) != 0 || len(m.CryptPublicPEM) != 0 {
-			return ErrInvalid
+			return Material{}, ErrInvalid
 		}
-		return validateEdge(m.ClientPEM, m.TrustPEM, accepted, now)
+		if err := validateEdge(m.ClientPEM, m.TrustPEM, t); err != nil {
+			return Material{}, err
+		}
 	case Store:
 		if len(m.ClientPEM) != 0 || len(m.TrustPEM) != 0 {
-			return ErrInvalid
+			return Material{}, ErrInvalid
 		}
-		return validateStore(m.CryptPrivatePEM, m.CryptPublicPEM)
+		if err := validateStore(m.CryptPrivatePEM, m.CryptPublicPEM); err != nil {
+			return Material{}, err
+		}
+	default:
+		return Material{}, ErrInvalid
 	}
-	return ErrInvalid
+	return m.canonical()
 }
 
+// canonical re-encodes every file from its blocks (no validation beyond the
+// strict block syntax). Digest uses it too, so the digest of material before
+// WriteSet equals the digest of the set ReadSet returns.
+func (m Material) canonical() (Material, error) {
+	out := Material{Role: m.Role}
+	dst := []*[]byte{&out.ClientPEM, &out.TrustPEM}
+	if m.Role == Store {
+		dst = []*[]byte{&out.CryptPrivatePEM, &out.CryptPublicPEM}
+	}
+	for i, f := range m.files() {
+		bs, err := blocks(f.data, maxAnchors+1)
+		if err != nil {
+			return Material{}, err
+		}
+		var b bytes.Buffer
+		for _, blk := range bs {
+			if pem.Encode(&b, blk) != nil {
+				return Material{}, ErrInvalid
+			}
+		}
+		*dst[i] = b.Bytes()
+	}
+	return out, nil
+}
+
+var pemBegin = []byte("-----BEGIN ")
+
 // blocks decodes a bounded file of PEM blocks with nothing but whitespace
-// around them.
+// around them. pem.Decode skips text before a block and skips a block it
+// cannot decode, so each step must start at "-----BEGIN " and consume exactly
+// one block.
 func blocks(raw []byte, limit int) ([]*pem.Block, error) {
 	if len(raw) == 0 || len(raw) > maxFile {
 		return nil, ErrInvalid
 	}
 	var out []*pem.Block
-	rest := raw
-	for len(bytes.TrimSpace(rest)) > 0 {
-		var b *pem.Block
-		b, rest = pem.Decode(rest)
-		if b == nil || len(b.Headers) != 0 || len(out) == limit {
+	rest := bytes.TrimLeft(raw, " \t\r\n")
+	for len(rest) > 0 {
+		if !bytes.HasPrefix(rest, pemBegin) || len(out) == limit {
+			return nil, ErrInvalid
+		}
+		b, next := pem.Decode(rest)
+		if b == nil || len(b.Headers) != 0 || bytes.Count(rest[:len(rest)-len(next)], pemBegin) != 1 {
 			return nil, ErrInvalid
 		}
 		out = append(out, b)
+		rest = bytes.TrimLeft(next, " \t\r\n")
 	}
 	return out, nil
 }
@@ -116,7 +174,7 @@ func ecKey(der []byte) (*ecdsa.PrivateKey, error) {
 	return ec, nil
 }
 
-func validateEdge(client, trust []byte, accepted []*x509.Certificate, now time.Time) error {
+func validateEdge(client, trust []byte, t Trust) error {
 	bs, err := blocks(client, 2)
 	if err != nil || len(bs) != 2 || bs[0].Type != "PRIVATE KEY" || bs[1].Type != "CERTIFICATE" {
 		return ErrInvalid
@@ -129,29 +187,39 @@ func validateEdge(client, trust []byte, accepted []*x509.Certificate, now time.T
 	if err != nil || leaf.IsCA || !key.PublicKey.Equal(leaf.PublicKey) {
 		return ErrInvalid
 	}
-	if len(accepted) == 0 {
+	if len(t.Issuers) == 0 {
 		return ErrInvalid
 	}
 	roots := x509.NewCertPool()
-	for _, a := range accepted {
+	for _, a := range t.Issuers {
 		if a == nil || !a.IsCA {
 			return ErrInvalid
 		}
 		roots.AddCert(a)
 	}
-	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: roots, CurrentTime: t.Now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		return ErrInvalid
+	}
+	// trust.pem is exactly the accepted anchors, byte-equal DER, each once.
+	if len(t.Anchors) == 0 || len(t.Anchors) > maxAnchors {
 		return ErrInvalid
 	}
 	ts, err := blocks(trust, maxAnchors)
-	if err != nil || len(ts) == 0 {
+	if err != nil || len(ts) != len(t.Anchors) {
 		return ErrInvalid
 	}
+	seen := make([]bool, len(t.Anchors))
 	for _, b := range ts {
 		if b.Type != "CERTIFICATE" {
 			return ErrInvalid
 		}
-		c, err := x509.ParseCertificate(b.Bytes)
-		if err != nil || !c.IsCA || now.Before(c.NotBefore) || now.After(c.NotAfter) {
+		i := slices.IndexFunc(t.Anchors, func(a *x509.Certificate) bool { return a != nil && bytes.Equal(a.Raw, b.Bytes) })
+		if i < 0 || seen[i] {
+			return ErrInvalid
+		}
+		seen[i] = true
+		c := t.Anchors[i]
+		if !c.IsCA || t.Now.Before(c.NotBefore) || t.Now.After(c.NotAfter) {
 			return ErrInvalid
 		}
 	}

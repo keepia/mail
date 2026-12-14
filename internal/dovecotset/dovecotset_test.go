@@ -86,6 +86,14 @@ func (p pki) edge(t *testing.T) Material {
 	return Material{Role: Edge, ClientPEM: append(keyPEM(t, p.leaf.key), certPEM(p.leaf.cert)...), TrustPEM: certPEM(p.service.cert)}
 }
 
+func (p pki) trust() Trust {
+	return Trust{Issuers: []*x509.Certificate{p.client.cert}, Anchors: []*x509.Certificate{p.service.cert}, Now: now}
+}
+
+// malformed is a PEM block whose body is not base64: pem.Decode skips it and
+// returns the next block.
+const malformed = "-----BEGIN CERTIFICATE-----\n!!!!\n-----END CERTIFICATE-----\n"
+
 func storeMaterial(t *testing.T) Material {
 	t.Helper()
 	k := mustKey(t)
@@ -100,11 +108,11 @@ func storeMaterial(t *testing.T) Material {
 // makes the mismatched cases below pass validation, and this test fails.
 func TestValidateRefusesInvalidMaterial(t *testing.T) {
 	p := newPKI(t)
-	accepted := []*x509.Certificate{p.client.cert}
-	if err := p.edge(t).Validate(accepted, now); err != nil {
+	trust := p.trust()
+	if err := p.edge(t).Validate(trust); err != nil {
 		t.Fatalf("valid edge material refused: %v", err)
 	}
-	if err := storeMaterial(t).Validate(nil, now); err != nil {
+	if err := storeMaterial(t).Validate(Trust{Now: now}); err != nil {
 		t.Fatalf("valid store material refused: %v", err)
 	}
 	other := mustKey(t)
@@ -117,95 +125,151 @@ func TestValidateRefusesInvalidMaterial(t *testing.T) {
 		out[i] ^= 0x01
 		return out
 	}
-	cases := map[string]func() (Material, []*x509.Certificate){
-		"edge-garbled-certificate": func() (Material, []*x509.Certificate) {
+	cases := map[string]func() (Material, Trust){
+		"edge-garbled-certificate": func() (Material, Trust) {
 			m := p.edge(t)
 			m.ClientPEM = append(keyPEM(t, p.leaf.key), garbled(certPEM(p.leaf.cert))...)
-			return m, accepted
+			return m, trust
 		},
-		"edge-garbled-key": func() (Material, []*x509.Certificate) {
+		"edge-garbled-key": func() (Material, Trust) {
 			m := p.edge(t)
 			m.ClientPEM = append(garbled(keyPEM(t, p.leaf.key)), certPEM(p.leaf.cert)...)
-			return m, accepted
+			return m, trust
 		},
-		"edge-mismatched-key": func() (Material, []*x509.Certificate) {
+		"edge-mismatched-key": func() (Material, Trust) {
 			m := p.edge(t)
 			m.ClientPEM = append(keyPEM(t, other), certPEM(p.leaf.cert)...)
-			return m, accepted
+			return m, trust
 		},
-		"edge-foreign-anchor": func() (Material, []*x509.Certificate) {
+		"edge-foreign-anchor": func() (Material, Trust) {
 			m := p.edge(t)
 			m.ClientPEM = append(keyPEM(t, byForeign.key), certPEM(byForeign.cert)...)
-			return m, accepted
+			return m, trust
 		},
-		"edge-expired-leaf": func() (Material, []*x509.Certificate) {
+		"edge-expired-leaf": func() (Material, Trust) {
 			m := p.edge(t)
 			m.ClientPEM = append(keyPEM(t, expired.key), certPEM(expired.cert)...)
-			return m, accepted
+			return m, trust
 		},
-		"edge-no-anchor": func() (Material, []*x509.Certificate) { return p.edge(t), nil },
-		"edge-trust-leaf": func() (Material, []*x509.Certificate) {
+		"edge-no-anchor": func() (Material, Trust) { return p.edge(t), Trust{Anchors: trust.Anchors, Now: now} },
+		"edge-trust-leaf": func() (Material, Trust) {
 			m := p.edge(t)
 			m.TrustPEM = certPEM(p.leaf.cert)
-			return m, accepted
+			return m, trust
 		},
-		"edge-trust-empty": func() (Material, []*x509.Certificate) {
+		// trust.pem must be exactly the accepted anchors, byte for byte.
+		"edge-trust-other-ca": func() (Material, Trust) {
+			m := p.edge(t)
+			m.TrustPEM = certPEM(foreign.cert)
+			return m, trust
+		},
+		"edge-trust-extra-ca": func() (Material, Trust) {
+			m := p.edge(t)
+			m.TrustPEM = append(m.TrustPEM, certPEM(foreign.cert)...)
+			return m, trust
+		},
+		"edge-trust-duplicate": func() (Material, Trust) {
+			m := p.edge(t)
+			m.TrustPEM = append(m.TrustPEM, m.TrustPEM...)
+			return m, Trust{Issuers: trust.Issuers, Anchors: []*x509.Certificate{p.service.cert, foreign.cert}, Now: now}
+		},
+		"edge-trust-missing-anchor": func() (Material, Trust) {
+			return p.edge(t), Trust{Issuers: trust.Issuers, Anchors: []*x509.Certificate{p.service.cert, foreign.cert}, Now: now}
+		},
+		"edge-no-trust-anchors": func() (Material, Trust) {
+			return p.edge(t), Trust{Issuers: trust.Issuers, Now: now}
+		},
+		// pem.Decode skips text before a block and a block it cannot decode.
+		"edge-client-leading-text": func() (Material, Trust) {
+			m := p.edge(t)
+			m.ClientPEM = append([]byte("junk\n"), m.ClientPEM...)
+			return m, trust
+		},
+		"edge-client-malformed-block-first": func() (Material, Trust) {
+			m := p.edge(t)
+			m.ClientPEM = append([]byte(malformed), m.ClientPEM...)
+			return m, trust
+		},
+		"edge-trust-leading-text": func() (Material, Trust) {
+			m := p.edge(t)
+			m.TrustPEM = append([]byte("junk\n"), m.TrustPEM...)
+			return m, trust
+		},
+		"edge-trust-malformed-block-first": func() (Material, Trust) {
+			m := p.edge(t)
+			m.TrustPEM = append([]byte(malformed), m.TrustPEM...)
+			return m, trust
+		},
+		"store-leading-text": func() (Material, Trust) {
+			m := storeMaterial(t)
+			m.CryptPrivatePEM = append([]byte("junk\n"), m.CryptPrivatePEM...)
+			return m, Trust{Now: now}
+		},
+		"store-malformed-block-first": func() (Material, Trust) {
+			m := storeMaterial(t)
+			m.CryptPublicPEM = append([]byte(malformed), m.CryptPublicPEM...)
+			return m, Trust{Now: now}
+		},
+		"edge-trust-empty": func() (Material, Trust) {
 			m := p.edge(t)
 			m.TrustPEM = nil
-			return m, accepted
+			return m, trust
 		},
-		"edge-trailing-text": func() (Material, []*x509.Certificate) {
+		"edge-trailing-text": func() (Material, Trust) {
 			m := p.edge(t)
 			m.ClientPEM = append(m.ClientPEM, "junk\n"...)
-			return m, accepted
+			return m, trust
 		},
-		"edge-certificate-first": func() (Material, []*x509.Certificate) {
+		"edge-certificate-first": func() (Material, Trust) {
 			m := p.edge(t)
 			m.ClientPEM = append(certPEM(p.leaf.cert), keyPEM(t, p.leaf.key)...)
-			return m, accepted
+			return m, trust
 		},
-		"edge-with-store-files": func() (Material, []*x509.Certificate) {
+		"edge-with-store-files": func() (Material, Trust) {
 			m := p.edge(t)
 			m.CryptPrivatePEM = storeMaterial(t).CryptPrivatePEM
-			return m, accepted
+			return m, trust
 		},
-		"store-mismatched-pair": func() (Material, []*x509.Certificate) {
+		"store-mismatched-pair": func() (Material, Trust) {
 			m := storeMaterial(t)
 			m.CryptPublicPEM = storeMaterial(t).CryptPublicPEM
-			return m, nil
+			return m, Trust{Now: now}
 		},
-		"store-garbled-private": func() (Material, []*x509.Certificate) {
+		"store-garbled-private": func() (Material, Trust) {
 			m := storeMaterial(t)
 			m.CryptPrivatePEM = garbled(m.CryptPrivatePEM)
-			return m, nil
+			return m, Trust{Now: now}
 		},
-		"store-garbled-public": func() (Material, []*x509.Certificate) {
+		"store-garbled-public": func() (Material, Trust) {
 			m := storeMaterial(t)
 			m.CryptPublicPEM = garbled(m.CryptPublicPEM)
-			return m, nil
+			return m, Trust{Now: now}
 		},
-		"store-two-keys": func() (Material, []*x509.Certificate) {
+		"store-two-keys": func() (Material, Trust) {
 			m := storeMaterial(t)
 			m.CryptPrivatePEM = append(m.CryptPrivatePEM, m.CryptPrivatePEM...)
-			return m, nil
+			return m, Trust{Now: now}
 		},
-		"unknown-role": func() (Material, []*x509.Certificate) {
+		"unknown-role": func() (Material, Trust) {
 			m := storeMaterial(t)
 			m.Role = "filter"
-			return m, nil
+			return m, Trust{Now: now}
 		},
 	}
 	for name, mk := range cases {
 		t.Run(name, func(t *testing.T) {
-			m, acc := mk()
-			if err := m.Validate(acc, now); !errors.Is(err, ErrInvalid) {
+			m, tr := mk()
+			if err := m.Validate(tr); !errors.Is(err, ErrInvalid) {
 				t.Fatalf("invalid material accepted: %v", err)
 			}
 		})
 	}
 }
 
-const key = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+// key is built at run time: a hex literal looks like a leaked key to the
+// secret scan.
+var key = strings.Repeat("c3", 32)
+
 const marker = "0123456789abcdef0123456789abcdef"
 
 // Counter-proof row: a writer that emits a block, a passdb or any other line
@@ -298,7 +362,7 @@ func TestTokens(t *testing.T) {
 	}
 }
 
-func TestDigestIgnoresSetAndMarker(t *testing.T) {
+func TestDigestIgnoresSetMarkerAndKey(t *testing.T) {
 	m := storeMaterial(t)
 	base, err := Digest(m, Pointer{Role: Store, Set: 1, APIKey: key, Marker: marker})
 	if err != nil {
@@ -308,10 +372,18 @@ func TestDigestIgnoresSetAndMarker(t *testing.T) {
 	if same != base {
 		t.Fatal("set number or marker changed the digest")
 	}
-	newKey, _ := Digest(m, Pointer{Role: Store, Set: 1, APIKey: strings.Repeat("e", 64), Marker: marker})
-	newMaterial, _ := Digest(storeMaterial(t), Pointer{Role: Store, Set: 1, APIKey: key, Marker: marker})
-	if newKey == base || newMaterial == base {
-		t.Fatal("key or material change kept the digest")
+	// The key is never hashed: no reported value derives from it.
+	if newKey, _ := Digest(m, Pointer{Role: Store, Set: 1, APIKey: strings.Repeat("e", 64), Marker: marker}); newKey != base {
+		t.Fatal("the API key reached the digest")
+	}
+	if newMaterial, _ := Digest(storeMaterial(t), Pointer{Role: Store, Set: 1, APIKey: key, Marker: marker}); newMaterial == base {
+		t.Fatal("material change kept the digest")
+	}
+	// The digest is over the canonical bytes WriteSet writes.
+	padded := m
+	padded.CryptPublicPEM = append([]byte("\n\n"), m.CryptPublicPEM...)
+	if d, err := Digest(padded, Pointer{Role: Store, Set: 1, APIKey: key, Marker: marker}); err != nil || d != base {
+		t.Fatalf("digest of non-canonical bytes: %v", err)
 	}
 	if strings.Contains(base, key) {
 		t.Fatal("digest carries the key")
@@ -369,7 +441,7 @@ func tree(t *testing.T, root string) []string {
 
 func TestVolumeSetsAndPointer(t *testing.T) {
 	p := newPKI(t)
-	accepted := []*x509.Certificate{p.client.cert}
+	trust := p.trust()
 	root := volumeDir(t)
 	v := openTest(t, root, Edge)
 	if _, err := v.ReadPointer(); !errors.Is(err, fs.ErrNotExist) {
@@ -379,7 +451,7 @@ func TestVolumeSetsAndPointer(t *testing.T) {
 	bad := p.edge(t)
 	bad.ClientPEM = append(keyPEM(t, mustKey(t)), certPEM(p.leaf.cert)...)
 	before := tree(t, root)
-	if err := v.WriteSet(1, bad, accepted, now); !errors.Is(err, ErrInvalid) {
+	if err := v.WriteSet(1, bad, trust); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("mismatched key written: %v", err)
 	}
 	if after := tree(t, root); !slices.Equal(before, after) {
@@ -390,7 +462,7 @@ func TestVolumeSetsAndPointer(t *testing.T) {
 		t.Fatal("pointer to a missing set written")
 	}
 	m := p.edge(t)
-	if err := v.WriteSet(1, m, accepted, now); err != nil {
+	if err := v.WriteSet(1, m, trust); err != nil {
 		t.Fatal(err)
 	}
 	ptr := Pointer{Role: Edge, Set: 1, APIKey: key, Marker: marker}
@@ -416,24 +488,31 @@ func TestVolumeSetsAndPointer(t *testing.T) {
 		t.Fatalf("read set: %v", err)
 	}
 	// The set the pointer names is never rewritten.
-	if err := v.WriteSet(1, m, accepted, now); !errors.Is(err, ErrRefused) {
+	if err := v.WriteSet(1, m, trust); !errors.Is(err, ErrRefused) {
 		t.Fatalf("pointer's set rewritten: %v", err)
 	}
 	// Current, previous and one in progress; a fourth is refused.
 	for _, s := range []uint64{2, 3} {
-		if err := v.WriteSet(s, m, accepted, now); err != nil {
+		if err := v.WriteSet(s, m, trust); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := v.WriteSet(4, m, accepted, now); !errors.Is(err, ErrRefused) {
+	if err := v.WriteSet(4, m, trust); !errors.Is(err, ErrRefused) {
 		t.Fatalf("fourth set written: %v", err)
 	}
 	// An unreferenced set of the same number is replaced.
-	if err := v.WriteSet(3, m, accepted, now); err != nil {
+	if err := v.WriteSet(3, m, trust); err != nil {
 		t.Fatalf("earlier attempt not replaced: %v", err)
 	}
 	if err := v.WritePointer(Pointer{Role: Edge, Set: 3, APIKey: key, Marker: marker}); err != nil {
 		t.Fatal(err)
+	}
+	// Set numbers only grow: the previous (rollback) set and every number
+	// below the pointer's set are never rewritten.
+	for _, s := range []uint64{1, 2, 3} {
+		if err := v.WriteSet(s, m, trust); !errors.Is(err, ErrRefused) {
+			t.Fatalf("set %d at or below the pointer's set 3 rewritten: %v", s, err)
+		}
 	}
 	// Prune keeps the pointer's set and the named previous set.
 	if err := v.Prune(1); err != nil {
@@ -449,7 +528,7 @@ func TestVolumeSetsAndPointer(t *testing.T) {
 		t.Fatalf("pointer's set pruned: %v", got)
 	}
 	// An incomplete set (crash during the write) is not a pointer target.
-	if err := v.WriteSet(5, m, accepted, now); err != nil {
+	if err := v.WriteSet(5, m, trust); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(filepath.Join(root, "sets/5/trust.pem"), filepath.Join(root, "sets/5/trust.pem.tmp")); err != nil {
@@ -458,13 +537,13 @@ func TestVolumeSetsAndPointer(t *testing.T) {
 	if err := v.WritePointer(Pointer{Role: Edge, Set: 5, APIKey: key, Marker: marker}); !errors.Is(err, ErrRefused) {
 		t.Fatalf("pointer to an incomplete set: %v", err)
 	}
-	if err := v.WriteSet(5, m, accepted, now); err != nil {
+	if err := v.WriteSet(5, m, trust); err != nil {
 		t.Fatalf("incomplete set not replaced: %v", err)
 	}
 	if err := v.WritePointer(Pointer{Role: Edge, Set: 5, APIKey: key, Marker: marker}); err != nil {
 		t.Fatal(err)
 	}
-	if err := v.WriteSet(6, storeMaterial(t), nil, now); !errors.Is(err, ErrInvalid) {
+	if err := v.WriteSet(6, storeMaterial(t), Trust{Now: now}); !errors.Is(err, ErrInvalid) {
 		t.Fatalf("store material on the edge volume: %v", err)
 	}
 }
@@ -476,7 +555,7 @@ func TestVolumeRefusesUnknownEntries(t *testing.T) {
 			m := storeMaterial(t)
 			if kind != "root-file" {
 				v := openTest(t, root, Store)
-				if err := v.WriteSet(1, m, nil, now); err != nil {
+				if err := v.WriteSet(1, m, Trust{Now: now}); err != nil {
 					t.Fatal(err)
 				}
 				_ = v.Close()
@@ -509,6 +588,96 @@ func TestVolumeRefusesUnknownEntries(t *testing.T) {
 			writeErr := v.WritePointer(Pointer{Role: Store, Set: 1, APIKey: key, Marker: marker})
 			if setsErr == nil && writeErr == nil {
 				t.Fatal("unsafe set accepted")
+			}
+		})
+	}
+}
+
+// A crash inside Mkdir (between mkdirat and fchown/fchmod) or inside a file
+// write (between create and fchown/fchmod) leaves an entry with the wrong
+// group or mode. The next write finishes or removes it instead of refusing
+// forever.
+func TestVolumeRecoversInterruptedWrites(t *testing.T) {
+	p := newPKI(t)
+	trust := p.trust()
+	other := -1
+	if groups, err := os.Getgroups(); err == nil {
+		for _, g := range groups {
+			if g != os.Getegid() {
+				other = g
+			}
+		}
+	}
+	for _, kind := range []string{"sets-mode", "set-mode", "set-group", "set-tmp", "pointer-tmp", "set-not-empty"} {
+		t.Run(kind, func(t *testing.T) {
+			root := volumeDir(t)
+			v := openTest(t, root, Edge)
+			mkdir := func(rel string, mode fs.FileMode) {
+				t.Helper()
+				if err := os.Mkdir(filepath.Join(root, rel), mode); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(filepath.Join(root, rel), mode); err != nil {
+					t.Fatal(err)
+				}
+			}
+			seq := uint64(2)
+			switch kind {
+			case "sets-mode":
+				mkdir("sets", 0o700)
+			case "set-mode":
+				mkdir("sets", 0o750)
+				mkdir("sets/2", 0o700)
+			case "set-group":
+				if other < 0 {
+					t.Skip("no second group to give the directory")
+				}
+				mkdir("sets", 0o750)
+				mkdir("sets/2", 0o750)
+				if err := os.Chown(filepath.Join(root, "sets/2"), -1, other); err != nil {
+					t.Fatal(err)
+				}
+			case "set-tmp", "set-not-empty":
+				if err := v.WriteSet(2, p.edge(t), trust); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(root, "sets/2/trust.pem.tmp"), []byte("partial"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if kind == "set-not-empty" {
+					if err := os.Chmod(filepath.Join(root, "sets/2"), 0o700); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "pointer-tmp":
+				seq = 1
+				if err := os.WriteFile(filepath.Join(root, "keepia.conf.tmp"), []byte("partial"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			err := v.WriteSet(seq, p.edge(t), trust)
+			if kind == "set-not-empty" {
+				// Only an empty directory is an unfinished Mkdir; anything else
+				// with the wrong mode stays refused.
+				if !errors.Is(err, ErrRefused) {
+					t.Fatalf("non-empty directory with the wrong mode accepted: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("interrupted write not recovered: %v", err)
+			}
+			if err := v.WritePointer(Pointer{Role: Edge, Set: seq, APIKey: key, Marker: marker}); err != nil {
+				t.Fatalf("pointer after recovery: %v", err)
+			}
+			for _, d := range []string{"sets", "sets/" + setName(seq)} {
+				st, err := os.Stat(filepath.Join(root, d))
+				if err != nil || st.Mode().Perm() != 0o750 {
+					t.Fatalf("%s: %v %v", d, st, err)
+				}
+			}
+			if _, err := os.Lstat(filepath.Join(root, "keepia.conf.tmp")); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("leftover temporary pointer: %v", err)
 			}
 		})
 	}
