@@ -14,7 +14,7 @@ LIMIT = 200 * 1024 * 1024
 FREE = 5 * 1024 * 1024 * 1024
 PINS = {
     "rspamd": "rspamd/rspamd:4.3.0@sha256:0d89891908f93ab1ce53c17fa90430130b48ad720216192ec44e646997c0a8e1",
-    "valkey": "valkey/valkey:9.1.3-trixie@sha256:3add1a336a920ea54770a001ab6feb3da5fceea96a40373a3a2cd469b815f0b7",
+    "valkey": "valkey/valkey:9.2.0-trixie@sha256:1c2b25b09f354c66fe994733acdf12fcfd4bdf6f3bd92b88a93a70378d884056",
     "clamav": "clamav/clamav-debian:1.4.7@sha256:72cf8d43f4479f38c30bc76010e6d2659ef627df23e578948169f3498f60ef29",
 }
 BUDGET = {"rspamd": 512, "proxy": 128, "gate": 32, "valkey": 256,
