@@ -869,23 +869,28 @@ addresses on loopback.
 
 ### Where CI runs
 
-Every job of every workflow runs on Ubicloud's managed runners (#57), not
-on GitHub-hosted runners. The repository is private on GitHub's Free plan,
-where hosted runners are billed beyond 2,000 minutes a month; Ubicloud bills
-per minute at a fraction of that. Each job gets its own VM in Germany, built
-from GitHub's runner-image templates.
+The jobs of `ci.yml`, `secrets.yml`, `labeler.yml` and `labels.yml` run on
+Ubicloud's managed runners (#57), not on GitHub-hosted runners. The
+repository is private on GitHub's Free plan, where hosted runners are billed
+beyond 2,000 minutes a month; Ubicloud bills per minute at a fraction of
+that. Each job gets its own VM in Germany, built from GitHub's runner-image
+templates.
 
-- Light jobs (checks, labels, the release's version, index, bundle,
-  attestation and release steps): `ubicloud-standard-2` (2 vCPU, 8 GB).
-- Image builds and Compose (`docker-build`, `compose`, the release's
-  `build`, `push-rehearsal` and `push` rows): `ubicloud-standard-4` (amd64,
-  4 vCPU, 16 GB) and `ubicloud-standard-4-arm` (arm64, 4 vCPU, 12 GB),
-  the size of GitHub's hosted runners for public repositories, so the
-  timings and memory figures measured there stay comparable.
+- Light jobs (the checks, labels): `ubicloud-standard-2` (2 vCPU, 8 GB).
+- Image builds and Compose (`docker-build`, `compose`): `ubicloud-standard-4`
+  (amd64, 4 vCPU, 16 GB) and `ubicloud-standard-4-arm` (arm64, 4 vCPU,
+  12 GB), the size of GitHub's hosted runners for public repositories, so
+  the timings and memory figures measured there stay comparable.
+
+`release.yml` stays on GitHub-hosted runners: the release policy
+(`tools/check-image-pins`) requires `ubuntu-24.04` for every job on the push
+path, so published images are not built on third-party infrastructure
+(maintainer, 2026-12-14). A release takes few minutes and fits the Free
+plan's included minutes.
 
 The labels are listed in `.github/actionlint.yaml` so the `workflows` check
-accepts them. Figures in these docs measured before #57 (CI run numbers
-below 2026-12-14) come from GitHub's runners.
+accepts them. Figures in these docs measured before #57 (CI runs before
+2026-12-14) come from GitHub's runners.
 
 ### The docker check
 
