@@ -12,7 +12,11 @@ for octet do
     case $octet in ''|????*|0[0-9]*) exit 1 ;; esac
     [ "$octet" -le 255 ] || exit 1
 done
-reply=$(nc -q 1 -w 2 "$addr" 143 </dev/null) || exit 1
+# Send LOGOUT instead of an empty stdin: on EOF nc half-closes at once, and
+# an imap-login process that reads that EOF before its auth connection is
+# ready closes without a greeting (about 1 in 4 probes failed). LOGOUT
+# arrives as a command, the greeting comes first, then BYE.
+reply=$(printf 'a LOGOUT\r\n' | nc -q 1 -w 2 "$addr" 143) || exit 1
 case $reply in '* OK '*) ;; *) exit 1 ;; esac
 reply=$(nc -q 1 -w 2 "$addr" 24 </dev/null) || exit 1
 case $reply in '220 '*) ;; *) exit 1 ;; esac

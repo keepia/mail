@@ -384,7 +384,7 @@ services:
       test:
         - CMD-SHELL
         - >-
-          r=$$(nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.2.11 143 </dev/null) &&
+          r=$$(printf 'a LOGOUT\r\n' | nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.2.11 143) &&
           case $$r in "* OK"*) ;; *) echo "IMAP: $$r"; exit 1 ;; esac &&
           r=$$(nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.2.11 24 </dev/null) &&
           case $$r in "220 "*) echo ok ;; *) echo "LMTP: $$r"; exit 1 ;; esac
@@ -442,7 +442,7 @@ services:
       test:
         - CMD-SHELL
         - >-
-          r=$$(nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.4.10 143 </dev/null) &&
+          r=$$(printf 'a LOGOUT\r\n' | nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.4.10 143) &&
           case $$r in "* OK"*) ;; *) echo "IMAP: $$r"; exit 1 ;; esac &&
           r=$$(nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.4.10 24 </dev/null) &&
           case $$r in "220 "*) echo ok ;; *) echo "LMTP: $$r"; exit 1 ;; esac
