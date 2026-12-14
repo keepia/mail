@@ -208,12 +208,33 @@ log_lacks() {
 }
 
 # signal_all <container> <signal>: sends a signal to every process of the
-# container from the host.
+# container from the host, one pid at a time and only to the pids docker top
+# listed. A listed process can exit before its kill (a health probe's sh or
+# nc, a login process): that "No such process" is skipped, any other error
+# fails, and so does a call that signalled no process at all.
 signal_all() {
-	local pids
+	local pids pid err sent=0
 	pids=$(docker top "$1" -eo pid | awk 'NR > 1 { print $1 }')
-	# shellcheck disable=SC2086 # one pid per word
-	$sudo kill "-$2" $pids
+	for pid in $pids; do
+		if err=$(LC_ALL=C $sudo kill "-$2" "$pid" 2>&1); then
+			sent=$((sent + 1))
+			continue
+		fi
+		[[ $err == *'No such process'* ]] || fail "$1: kill -$2 $pid: $err"
+	done
+	[ "$sent" -gt 0 ] || fail "$1: kill -$2 reached none of the pids docker top listed (${pids//$'\n'/ })"
+}
+
+# healthy_now <container> <when>: fails unless Docker's health status is
+# healthy right now, so a wait for unhealthy after it can only be satisfied
+# by a transition that the following step causes (review B 2).
+healthy_now() {
+	local status
+	status=$(docker inspect -f '{{.State.Health.Status}}' "$1")
+	[ "$status" = healthy ] && return 0
+	docker logs "$1" 2>&1 | tail -20 >&2
+	docker inspect -f '{{json .State.Health}}' "$1" >&2 || true
+	fail "$1 is $status, not healthy, $2"
 }
 
 # last_probe <container>: the output of the last health probe.
@@ -255,7 +276,7 @@ health_cycle() {
 	[ "$cap" = "$want_cap" ] || fail "$c: CapEff of PID 1 is $cap, want $want_cap"
 	pass "$name: NoNewPrivs 1, CapEff of PID 1 $cap"
 	# Only an unhealthy event after the stop counts (review B 2).
-	[ "$(docker inspect -f '{{.State.Health.Status}}' "$c")" = healthy ] || fail "$c is not healthy before the stop"
+	healthy_now "$c" "before the stop"
 	mark
 	signal_all "$c" STOP
 	wait_health "$c" unhealthy 60
@@ -753,6 +774,10 @@ dovecot)
 		cap=$(proc_status "$prefix-foundation" "$field")
 		[ "$cap" = 0000000000000000 ] || [ "$cap" = 0000000000040000 ] || fail "unexpected $field=$cap"
 	done
+	# Only an unhealthy event after the stop counts: still healthy after the
+	# doveadm steps above, else the transition fell before mark and the wait
+	# below could never see it.
+	healthy_now "$prefix-foundation" "after the doveadm steps, before the stop"
 	mark
 	signal_all "$prefix-foundation" STOP
 	wait_health "$prefix-foundation" unhealthy 60
