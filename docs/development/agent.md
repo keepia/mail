@@ -412,7 +412,7 @@ second partial response is cancelled by SIGTERM only after an observer has seen
 private staging-file progress. A separate RO shared Loader must still load the
 preceding exact producer G/bytes/signed CRL. The third process resumes, advances G
 and both gate counters, and the shared consumer verifies the final maximum object.
-The refusal phase proves RO write refusal/retry; injected fsync-error semantics
+The refusal phase proves RO write refusal/retry: the edge gate's material is read-only, and since the edge gate is written before the replica, nothing is published and G stays pending; injected fsync-error semantics
 remain focused-test evidence rather than a claimed native kernel fault injection.
 
 The controller fixture receives the resolved Compose control GOMEMLIMIT from its

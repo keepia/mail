@@ -105,8 +105,11 @@ for role in edge store; do
  docker start "$name" >/dev/null
 done
 create_agent() {
- local phase=$1 edge_mode=rw
- [ "$phase" != refusal ] || edge_mode=ro
+ # The refusal phase makes the edge gate's material read-only: the edge
+ # gate is written before the replica (D1 order), so a refused output
+ # publishes nothing and keeps G pending.
+ local phase=$1 edge_gate_mode=rw
+ [ "$phase" != refusal ] || edge_gate_mode=ro
  agent="$agent_prefix-worker-$phase"
 docker create --name "$agent" --pull never --network "${AGENT_PROJECT}_control-private" --ip "$agent_control" \
  --user 65532:65532 --group-add 1000 --cap-drop ALL --security-opt no-new-privileges:true --read-only \
@@ -117,8 +120,8 @@ docker create --name "$agent" --pull never --network "${AGENT_PROJECT}_control-p
  -v "$agent_prefix-identity:/var/lib/keepia/agent-identity" -v "$agent_prefix-journal:/var/lib/keepia/agent-journal" \
  -v "$agent_prefix-staging:/var/lib/keepia/agent-staging" -v "$agent_prefix-token:/var/lib/keepia/agent-token:ro" \
  -v "$agent_prefix-edge-replica:/var/lib/keepia/edge-replica" \
- -v "$agent_prefix-edge-dovecot:/var/lib/keepia/edge-dovecot:$edge_mode" -v "$agent_prefix-store-dovecot:/var/lib/keepia/store-dovecot" \
- -v "$agent_prefix-edge-gate:/var/lib/keepia/edge-gate" -v "$agent_prefix-store-gate:/var/lib/keepia/store-gate" \
+ -v "$agent_prefix-edge-dovecot:/var/lib/keepia/edge-dovecot" -v "$agent_prefix-store-dovecot:/var/lib/keepia/store-dovecot" \
+ -v "$agent_prefix-edge-gate:/var/lib/keepia/edge-gate:$edge_gate_mode" -v "$agent_prefix-store-gate:/var/lib/keepia/store-gate" \
  -v "$agent_prefix-edge-status:/var/lib/keepia/edge-gate-status:ro" -v "$agent_prefix-store-status:/var/lib/keepia/store-gate-status:ro" \
  "$AGENT_IMAGE" >/dev/null
 agent_containers+=("$agent")
