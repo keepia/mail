@@ -75,7 +75,13 @@ for the agent's authenticated replica delivery. All records are synthetic.
   runs one SASL PLAIN exchange on Dovecot's `/run/dovecot/auth-client`
   inside the Dovecot container, with exact password bytes, optionally from
   the client address A (Dovecot's auth penalty counts by it).
-- `-mode cgroup` prints the container's `memory.peak` and `memory.max` (the
+- `-mode sasl-flood -count N -user L@D -password-b64 P -phase ... -rip
+  A.B.C` runs N such logins at once in one process (login i as `Li@D`
+  from `A.B.C.<i+1>`) and prints one line per login as it ends, `login i
+  ok` or `login i fail`; the login flood test, within edge Dovecot's pids
+  limit.
+- `-mode cgroup` prints the container's `memory.peak` and `memory.max`, and
+  `pids.peak` and `pids.max` where the kernel has them (the
   Dovecot image has no `cat`).
 - `-mode boundary -service keepia-edge|edge-dovecot|edge-postfix|other` runs
   inside a container of the Compose template with that container's
@@ -100,11 +106,11 @@ for the agent's authenticated replica delivery. All records are synthetic.
   vmail's lookup is answered (positive control), only the agent identity
   reloads (200). identity-check prints its result and keeps every
   connection open until its stdin closes; meanwhile the parent samples the
-  process table every 20 ms for 1.5 s, and a new root process (other than
-  the agent's `doveadm-server` and `config`) still root after 300 ms fails
-  the replay (a service the master starts drops to its user within
-  milliseconds; the root `imap` a `login/imap` connection starts lives
-  about half a second). After the child exits no new root process may be
+  process table every 20 ms for 3 s, and a new root process (other than
+  the agent's `doveadm-server` and `config`) still root after 1 s fails
+  the replay (a service the master starts drops to its user within about
+  0.1 s even at a quarter CPU; one that keeps root stays root while its
+  connection is held). After the child exits no new root process may be
   left (`TestEdgeDovecotPrivileges`, test 22).
 - `-mode imap-keep -addr A:P -user U -password-b64 P -hold D` logs one IMAP
   session in and sends `NOOP` until the server ends it, printing

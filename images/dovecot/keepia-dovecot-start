@@ -67,13 +67,14 @@ set -- $nnp
 # options [optional] - fstype source superoptions. Mount points with blanks
 # are escaped (\040) and match nothing below. Allowed: the template's
 # mounts (read-only but the two tmpfs), keepia/mail#44's doveadm socket
-# directory (writable, owner checked below), Docker's own /etc/hosts,
-# /etc/hostname and /etc/resolv.conf (read-only) and kernel file systems
-# under /proc, /sys and /dev (Docker's masks included). Any other mount is
+# directory (writable, nosuid,nodev,noexec, owner checked below), Docker's
+# own /etc/hosts, /etc/hostname and /etc/resolv.conf (read-only) and
+# Docker's kernel file systems under /proc, /sys and /dev (its masks
+# included). Any other mount is
 # refused, read-only or not, but a read-only one at a new top-level path,
 # which shadows nothing of the image (the tests' probes).
 root_ro='' run_ok='' tmp_ok='' api=''
-while read -r _ _ _ _ point options rest; do
+while read -r _ _ _ mroot point options rest; do
 	fstype=${rest#*- }
 	fstype=${fstype%% *}
 	case ,$options, in *,ro,*) ro=1 ;; *) ro='' ;; esac
@@ -94,12 +95,22 @@ while read -r _ _ _ _ point options rest; do
 		[ -n "$ro" ] || refuse mounts "$point is $options, want ro"
 		;;
 	/run/keepia/dovecot-api)
+		for o in nosuid nodev noexec; do
+			case ,$options, in *,$o,*) ;; *) refuse mounts "$point is $options, want $o" ;; esac
+		done
 		api=1
 		;;
 	/proc | /proc/* | /sys | /sys/* | /dev | /dev/*)
-		case $fstype in
-		proc | sysfs | cgroup | cgroup2 | tmpfs | devpts | mqueue) ;;
-		*) refuse mounts "$point is $fstype, want a kernel file system" ;;
+		# Docker's kernel file systems and masks: each type only where
+		# Docker puts it; a tmpfs only as /dev or /dev/shm, read-only, or
+		# a mask (a bind of /dev's null).
+		case $fstype:$point in
+		proc:/proc | proc:/proc/* | sysfs:/sys | sysfs:/sys/* | cgroup:/sys/fs/cgroup | cgroup2:/sys/fs/cgroup) ;;
+		devpts:/dev/pts | mqueue:/dev/mqueue | tmpfs:/dev | tmpfs:/dev/shm) ;;
+		tmpfs:*)
+			[ -n "$ro" ] || [ "$mroot" = /null ] || refuse mounts "$point is a writable tmpfs, want ro or Docker's mask"
+			;;
+		*) refuse mounts "$point is $fstype, want Docker's kernel file system there" ;;
 		esac
 		;;
 	/*/* | /bin | /boot | /etc | /home | /lib* | /media | /mnt | /opt | /root | /run | /sbin | /srv | /usr | /var)

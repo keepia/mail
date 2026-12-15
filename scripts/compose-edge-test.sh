@@ -24,7 +24,9 @@
 #     identities: only the auth worker reaches the auth socket, the login
 #     processes get no userdb answer); a wrong password through edge Dovecot
 #     is refused by keepia-edge (AUTHENTICATIONFAILED) and a valid one
-#     verified there; Postfix's user reads the maps; after a doveadm reload
+#     verified there (the proxy then cannot start without keepia/mail#2's
+#     TLS material: NO [SERVERBUG] Account is temporarily unavailable.);
+#     Postfix's user reads the maps; after a doveadm reload
 #     edge Dovecot listens exactly as in test 8; a replica past its store
 #     deadline turns health red, a fresh one green again.
 #
@@ -135,10 +137,12 @@ edge_checks() {
 	before=$(edge_counter auth_ok)
 	out=$(client edge-private imap_login "$edge_addr" 143 one@example.test short) || true
 	# Verified at the edge; the store-client TLS material of keepia/mail#2 is
-	# missing, so the proxy to the gate cannot be completed and the login
-	# ends as a temporary failure, never as OK.
-	if [ "$(edge_counter auth_ok)" = $((before + 1)) ] && grep -q '^a NO ' <<<"$out"; then
-		pass "test 22: a valid password through edge-dovecot is verified by keepia-edge: $(grep -m1 '^a ' <<<"$out")"
+	# missing, so the proxy to the gate cannot be set up and Dovecot ends the
+	# login with "NO [SERVERBUG] Account is temporarily unavailable." (its
+	# answer for a proxy it cannot start; the same on main before
+	# keepia/mail#49, both architectures), never OK.
+	if [ "$(edge_counter auth_ok)" = $((before + 1)) ] && grep -q '^a NO \[SERVERBUG\] Account is temporarily unavailable\.' <<<"$out"; then
+		pass "test 22: a valid password through edge-dovecot is verified by keepia-edge; without keepia/mail#2's store TLS material the proxy cannot start: $(grep -m1 '^a ' <<<"$out")"
 	else
 		fail "test 22: a valid password through edge-dovecot: $(tr '\n' ' ' <<<"$out" | cut -c1-300) (auth_ok $before -> $(edge_counter auth_ok))"
 	fi

@@ -59,6 +59,16 @@ func newVolume(t *testing.T, kind string) string {
 	return vol
 }
 
+// apiVolume is keepia/mail#44's doveadm socket directory as the start check
+// wants it: a tmpfs volume, root:2528 0750, nosuid,nodev,noexec.
+func apiVolume(t *testing.T) string {
+	t.Helper()
+	vol := fixtureName("api")
+	must(t, "volume", "create", "--driver", "local", "--opt", "type=tmpfs", "--opt", "device=tmpfs", "--opt", "o=nosuid,nodev,noexec,size=1m,uid=0,gid=2528,mode=0750", vol)
+	t.Cleanup(func() { _, _ = docker(t, "volume", "rm", "-f", vol) })
+	return vol
+}
+
 // fixtureFile is one file a volume gets from initVolume.
 type fixtureFile struct {
 	data  []byte

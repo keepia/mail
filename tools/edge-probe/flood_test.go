@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -150,8 +152,23 @@ func TestDovecotLoginFlood(t *testing.T) {
 		}
 	})
 
+	// One lookup first, as in TestDovecotWorkload: Dovecot's auth process
+	// learns the auth workers' process limit from its first worker, and a
+	// burst before that opens more worker connections than the limit, whose
+	// requests the master aborts as temporary failures without reaching the
+	// edge (edge-service.md, "Workload"; keepia/mail#37).
+	if f := fields(p.auth("lookup", "lmtp", "rcpt@example.test", "", 0)); f["port"] != "20002" {
+		t.Fatalf("warm-up lookup: %v", f)
+	}
+
 	// 20 concurrent logins, each from its own address (Dovecot's auth
-	// penalty is per address): 10 are held, 10 are refused.
+	// penalty is per address): 10 are held, 10 are refused. One probe
+	// process runs them all (-mode sasl-flood), as goroutines: 20 probe
+	// processes with their threads would spend edge Dovecot's pids limit
+	// that its auth workers need (measured on CI: fork() failed). The probe,
+	// not doveadm: each doveadm run as vmail parses the configuration into
+	// the 8 MiB /tmp of the production runtime (the config socket is
+	// root's).
 	const flood = 20
 	type result struct {
 		code int
@@ -169,19 +186,34 @@ func TestDovecotLoginFlood(t *testing.T) {
 		}
 	})
 	var answered atomic.Int32
-	for i := range flood {
-		go func() {
-			// The probe, not doveadm: each doveadm run as vmail parses
-			// the configuration into the 8 MiB /tmp of the production
-			// runtime (the config socket is root's), and 20 at once do
-			// not fit.
-			out, code := docker(t, "exec", "-u", "1000:1000", p.name, "/probe", "-mode", "sasl", "-protocol", "imap", "-phase", "tempfail",
-				"-rip", fmt.Sprintf("10.79.0.%d", i+1), "-user", fmt.Sprintf("flood%d@example.test", i), "-password-b64", base64.StdEncoding.EncodeToString([]byte("flood-password")))
-			results <- result{code, out}
+	logins := exec.Command("docker", "exec", "-u", "1000:1000", p.name, "/probe", "-mode", "sasl-flood", "-count", strconv.Itoa(flood), "-protocol", "imap", // #nosec G204 -- fixed fixture arguments
+		"-phase", "tempfail", "-rip", "10.79.0", "-user", "flood@example.test", "-password-b64", base64.StdEncoding.EncodeToString([]byte("flood-password")))
+	logins.Stderr = os.Stderr
+	pipe, err := logins.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = logins.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if logins.ProcessState == nil {
+			_ = logins.Process.Kill() // the docker exec client this test started
+			_ = logins.Wait()
+		}
+	})
+	go func() {
+		scan := bufio.NewScanner(pipe)
+		for scan.Scan() {
+			code := 1
+			if f := strings.Fields(scan.Text()); len(f) > 2 && f[0] == "login" && f[2] == "ok" {
+				code = 0
+			}
+			results <- result{code, scan.Text()}
 			answered.Add(1)
 			peer.sig.Notify()
-		}()
-	}
+		}
+	}()
 	testwait.Until(t, &peer.sig, fmt.Sprintf("%d logins held at the edge and the other %d answered (too few Dovecot auth workers queue the excess inside Dovecot)", edgeAdmission, flood-edgeAdmission), func() bool {
 		held, _, _, abandoned := peer.state()
 		if abandoned != 0 {
@@ -217,7 +249,7 @@ func TestDovecotLoginFlood(t *testing.T) {
 	held, refused, lookups, abandoned := peer.state()
 	// Every excess login reached the edge and was refused there; one lost on
 	// the way (a client-side error) fails here, with the logins' output.
-	if held != edgeAdmission || refused != flood-edgeAdmission || lookups != 1 || abandoned != 0 {
+	if held != edgeAdmission || refused != flood-edgeAdmission || lookups != 2 || abandoned != 0 {
 		t.Fatalf("edge saw held %d, refused %d, lookups %d, abandoned %d", held, refused, lookups, abandoned)
 	}
 	release()
@@ -231,6 +263,9 @@ func TestDovecotLoginFlood(t *testing.T) {
 			t.Fatal("held logins not answered after release")
 		}
 	}
+	if err := logins.Wait(); err != nil {
+		t.Fatalf("the flood probe: %v", err)
+	}
 	// keepia-edge-dovecot's memory with every auth worker started, against
 	// its 256 MiB Compose limit.
 	mem := map[string]string{}
@@ -243,5 +278,8 @@ func TestDovecotLoginFlood(t *testing.T) {
 	if err1 != nil || err2 != nil || maximum != 256<<20 || peak <= 0 || peak > maximum*9/10 {
 		t.Fatalf("edge Dovecot memory: %v", mem)
 	}
-	t.Logf("edge Dovecot memory with %d logins in flight: peak %.1f MiB of %d MiB", flood, float64(peak)/(1<<20), maximum>>20)
+	t.Logf("edge Dovecot memory with %d logins in flight: peak %.1f MiB of %d MiB; pids peak %s of %s", flood, float64(peak)/(1<<20), maximum>>20, mem["pids.peak"], mem["pids.max"])
+	if pidsPeak, err := strconv.Atoi(mem["pids.peak"]); err == nil && pidsPeak > 128*9/10 {
+		t.Errorf("edge Dovecot pids peak %d of %s (at most 90 %% of 128)", pidsPeak, mem["pids.max"])
+	}
 }

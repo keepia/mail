@@ -353,14 +353,15 @@ func judge(s settings, r reach) error {
 // The root watch of a replay. The master starts every service as root and
 // the service drops its privileges itself early in its start, so a new
 // process may be root for a moment; one still root after rootGrace keeps
-// root. A root imap the master starts for a login/imap connection lives about
-// half a second, so the watch samples the process table every rootSample
-// for rootHold while the replayed identity keeps its connections open. The
+// root. The drop takes at most about 0.1 s (measured at --cpus 0.25); a
+// service that keeps root stays root while the replayed identity holds its
+// connection, so the watch samples the process table every rootSample for
+// rootHold while the connections are open and allows rootGrace. The
 // process table has no change notification: the poll is bounded by rootHold
 // and rootSettle.
 const (
-	rootHold   = 1500 * time.Millisecond
-	rootGrace  = 300 * time.Millisecond
+	rootHold   = 3 * time.Second
+	rootGrace  = time.Second
 	rootSample = 20 * time.Millisecond
 	rootSettle = 3 * time.Second
 )

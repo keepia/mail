@@ -882,8 +882,19 @@ edge_matrix() {
 	edge_volume agent-closed 65532:1000 0700 "${files[@]}"
 	edge_volume agent-noconf 65532:1000 0750 keepia.conf 65532:1000 0600 ca.pem 65532:1000 0640 client.key 65532:1000 0640
 	edge_volume agent-noca 65532:1000 0750 keepia.conf 65532:1000 0640 ca.pem 65532:1000 0600 client.key 65532:1000 0640
-	edge_volume api 0:2528 0750
-	edge_volume api-wide 0:2528 0770
+	# keepia/mail#44's doveadm socket directory: a tmpfs volume
+	# (nosuid,nodev,noexec), or a plain one (api-plain, without them).
+	local api
+	for api in api:0750 api-wide:0770; do
+		docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
+			--opt "o=nosuid,nodev,noexec,size=1m,uid=0,gid=2528,mode=${api#*:}" "$prefix-${api%%:*}" >/dev/null
+		volumes+=("$prefix-${api%%:*}")
+	done
+	edge_volume api-plain 0:2528 0750
+	# Another container's pid namespace with tini as its pid 1.
+	created+=("$prefix-tini")
+	docker run -d --pull never --name "$prefix-tini" --network none --cap-drop ALL --security-opt no-new-privileges:true \
+		--entrypoint /usr/bin/tini "$ref" -- sleep 600 >/dev/null
 
 	edge_case 'template runtime, edge-vmail 0750, no agent directory' start ''
 	edge_case 'edge-vmail in 0.1.0 shape (1000:1000 0700)' start '' "vmail=$prefix-vmail-010:ro,nocopy"
@@ -914,15 +925,20 @@ edge_matrix() {
 	# Check 3's allowlist (review N3 of PR #70).
 	edge_case 'a read-only bind over the start check' refuse 'mounts: unexpected mount /usr/local/bin/keepia-dovecot-start' \
 		"extra=--mount type=bind,src=$edge_fixture/start-copy,dst=/usr/local/bin/keepia-dovecot-start,readonly"
-	edge_case 'a read-only volume at /var' refuse 'mounts: unexpected mount /var' "extra=-v $prefix-api:/var:ro,nocopy"
-	edge_case 'a read-only volume at /usr/lib/dovecot' refuse 'mounts: unexpected mount /usr/lib/dovecot' "extra=-v $prefix-api:/usr/lib/dovecot:ro,nocopy"
-	edge_case 'a writable volume at a new top-level path' refuse 'mounts: unexpected writable mount /scratch' "extra=-v $prefix-api:/scratch:nocopy"
-	edge_case 'a read-only volume at a new top-level path' start '' "extra=-v $prefix-api:/scratch:ro,nocopy"
+	edge_case 'a read-only volume at /var' refuse 'mounts: unexpected mount /var' "extra=-v $prefix-api-plain:/var:ro,nocopy"
+	edge_case 'a read-only volume at /usr/lib/dovecot' refuse 'mounts: unexpected mount /usr/lib/dovecot' "extra=-v $prefix-api-plain:/usr/lib/dovecot:ro,nocopy"
+	edge_case 'a writable volume at a new top-level path' refuse 'mounts: unexpected writable mount /scratch' "extra=-v $prefix-api-plain:/scratch:nocopy"
+	edge_case 'a read-only volume at a new top-level path' start '' "extra=-v $prefix-api-plain:/scratch:ro,nocopy"
 	edge_case 'the doveadm socket directory 0:2528 0750' start '' "extra=-v $prefix-api:/run/keepia/dovecot-api:nocopy"
 	edge_case 'the doveadm socket directory 0:2528 0770' refuse 'mounts: /run/keepia/dovecot-api is 0:2528 770' "extra=-v $prefix-api-wide:/run/keepia/dovecot-api:nocopy"
+	edge_case 'the doveadm socket directory without nosuid' refuse 'mounts: /run/keepia/dovecot-api is ' "extra=-v $prefix-api-plain:/run/keepia/dovecot-api:nocopy"
+	# Under /proc, /sys and /dev only Docker's own kernel file systems.
+	edge_case "a writable tmpfs volume under /dev" refuse 'mounts: /dev/hostshm is a writable tmpfs' "extra=-v $prefix-api:/dev/hostshm:nocopy"
+	edge_case "a disk volume under /dev" refuse "want Docker's kernel file system there" "extra=-v $prefix-api-plain:/dev/x:ro,nocopy"
 	edge_case '/tmp not tmpfs' refuse 'mounts: /tmp is not a tmpfs mount' tmp=none
-	edge_case '/run/dovecot a volume' refuse 'mounts: /run/dovecot is ' run=none "extra=-v $prefix-api:/run/dovecot:nocopy"
+	edge_case '/run/dovecot a volume' refuse 'mounts: /run/dovecot is ' run=none "extra=-v $prefix-api-plain:/run/dovecot:nocopy"
 	edge_case 'pid: host' refuse 'pid-namespace: pid 1 is ' 'extra=--pid host' tiniwarn=yes
+	edge_case 'pid: container with tini as pid 1' refuse 'pid-namespace: parent pid ' "extra=--pid container:$prefix-tini" tiniwarn=yes
 	# --init binds Docker's init into the container, which check 3 refuses
 	# before check 3b would see it as pid 1.
 	edge_case 'docker-init as pid 1 (--init)' refuse 'mounts: unexpected mount /' extra=--init tiniwarn=yes

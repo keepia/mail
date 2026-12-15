@@ -471,8 +471,7 @@ func TestEdgeDovecotPrivileges(t *testing.T) {
 		"client.crt":  {pki.clientCert, "0640", "65532:1000"},
 		"client.key":  {pki.clientKey, "0640", "65532:1000"},
 	})
-	api := newVolume(t, "api")
-	initVolume(t, api, "0:2528", "0750", nil)
+	api := apiVolume(t)
 	apiKey := randomHex(t, 16)
 	config := append(productionFile(t, "dovecot.conf"), []byte(strings.ReplaceAll(privilegesFixture, "@KEY@", apiKey))...)
 	p := startEdgeDovecot(t, edgeDovecot{config: config, authVol: e.authVol, agentVol: agent, apiVol: api, network: network, ip: edgeIP})

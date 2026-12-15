@@ -462,9 +462,11 @@ ambient one (`capabilities`); `NoNewPrivs` 0; a writable root,
 `/run/dovecot` and `/tmp` that are not `nosuid,nodev,noexec` tmpfs or
 `/run/dovecot` not 0:0 0755, or any mount outside an allowlist (`mounts`:
 the template's mounts read-only, keepia/mail#44's doveadm socket directory
-`/run/keepia/dovecot-api` only as 0:2528 0750, Docker's own `/etc/hosts`,
-`/etc/hostname` and `/etc/resolv.conf` read-only, kernel file systems
-under `/proc`, `/sys` and `/dev`; any other mount is refused, read-only
+`/run/keepia/dovecot-api` only as 0:2528 0750 and `nosuid,nodev,noexec`
+(a tmpfs volume), Docker's own `/etc/hosts`, `/etc/hostname` and
+`/etc/resolv.conf` read-only, Docker's kernel file systems under `/proc`,
+`/sys` and `/dev`, each only where Docker puts it, and a tmpfs there only
+as `/dev`, `/dev/shm`, read-only or as Docker's mask; any other mount is refused, read-only
 or not, so a bind over the start check or a volume at `/var/lib/keepia`
 is too, but a read-only one at a new top-level path, which shadows
 nothing of the image, such as the tests' probes); pid 1 other than tini or
@@ -557,7 +559,7 @@ of waiting). It is never part of the release bundle; CI's bundle test
   connections to every socket stays root); a wrong
   password through edge Dovecot refused by `keepia-edge` and a valid one
   verified there (the proxy then fails without keepia/mail#2's store-client
-  TLS material: `NO [UNAVAILABLE]`); `postmap` as Postfix's user; the
+  TLS material: `NO [SERVERBUG] Account is temporarily unavailable.`, as on main before keepia/mail#49); `postmap` as Postfix's user; the
   probe (`tools/edge-probe -mode boundary`, bind-mounted read-only into
   the three edge containers by a test-only Compose file) inside
   `keepia-edge`, `edge-dovecot` and `edge-postfix` as root, as `postfix`
@@ -808,7 +810,8 @@ and 1024-byte passwords, the LMTP credential, five concurrent logins from
 one source, stale and fresh generations and the status counters;
 `TestDovecotConfiguration`: the production `dovecot.conf` and the include
 hardening; `TestDovecotIdleCloseOrder`; `TestDovecotLoginFlood`: the
-production `dovecot.conf` under a login flood, and edge Dovecot's memory;
+production `dovecot.conf` under a login flood of 20 logins from one probe
+process, and edge Dovecot's memory and pids peak;
 `TestDovecotWorkload`: the pair under load, "Workload";
 `TestEdgeDovecotPrivileges` and `TestEdgeDovecotListeners`: the privilege
 split of "Privileges" under the production runtime against the real
