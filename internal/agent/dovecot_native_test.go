@@ -293,7 +293,7 @@ func (n *native) restart() {
 	}
 	n.j = j
 	cfg := Config{Volumes: map[Volume]string{EdgeDovecot: n.dir(EdgeDovecot), StoreDovecot: n.dir(StoreDovecot)}, DovecotIMAP: n.ips,
-		Status: map[Volume]string{EdgeGate: "/status/edge", StoreGate: "/status/store"},
+		Status:     map[Volume]string{EdgeGate: "/status/edge", StoreGate: "/status/store"},
 		DovecotAPI: map[Volume]string{EdgeDovecot: "/run/keepia/edge-dovecot-api/doveadm.sock", StoreDovecot: "/run/keepia/store-dovecot-api/doveadm.sock"}}
 	// The clock runs ahead by skew: a phase with two reloads skips the
 	// 60 s spacing (TestApplyReloadSpacing proves it) without waiting.
