@@ -44,21 +44,33 @@ var rootNames = []string{"tini", "dovecot", "config", "doveadm-server", "setpriv
 var loginNames = []string{"imap-login", "pop3-login", "submission-logi", "managesieve-log"}
 
 type proc struct {
-	pid, ppid, uid, gid int
-	groups              []int
+	pid, ppid           int
+	uid, gid            uint32
+	groups              []uint32
 	name, title, capEff string
 }
 
 // identity is the credential set a process runs with.
 type identity struct {
-	UID    int   `json:"uid"`
-	GID    int   `json:"gid"`
-	Groups []int `json:"groups"`
+	UID    uint32   `json:"uid"`
+	GID    uint32   `json:"gid"`
+	Groups []uint32 `json:"groups"`
 }
 
 func (p proc) identity() identity { return identity{p.uid, p.gid, p.groups} }
 
 func (i identity) String() string { return fmt.Sprintf("%d:%d%v", i.UID, i.GID, i.Groups) }
+
+// procID parses a uid or gid from /proc as the kernel's 32-bit id; an
+// unparsable field reads as root, the identity every check is strictest
+// about.
+func procID(v string) uint32 {
+	n, err := strconv.ParseUint(v, 10, 32)
+	if err != nil {
+		return 0
+	}
+	return uint32(n)
+}
 
 // readProcs reads every process of the container but this one and its
 // children from /proc.
@@ -74,48 +86,56 @@ func readProcs() ([]proc, error) {
 		if err != nil || pid == self {
 			continue
 		}
-		raw, err := os.ReadFile(filepath.Join("/proc", e.Name(), "status")) // #nosec G304 -- a /proc status file of this container
-		if err != nil {
-			continue // the process has exited
+		p, err := readStatus(e.Name())
+		if err != nil || p.ppid == self {
+			continue // the process has exited, or it is this one's child
 		}
-		p := proc{pid: pid}
-		for _, line := range strings.Split(string(raw), "\n") {
-			k, v, ok := strings.Cut(line, ":")
-			if !ok {
-				continue
-			}
-			f := strings.Fields(v)
-			switch k {
-			case "Name":
-				p.name = strings.TrimSpace(v)
-			case "PPid":
-				p.ppid, _ = strconv.Atoi(strings.TrimSpace(v))
-			case "Uid":
-				if len(f) > 0 {
-					p.uid, _ = strconv.Atoi(f[0])
-				}
-			case "Gid":
-				if len(f) > 0 {
-					p.gid, _ = strconv.Atoi(f[0])
-				}
-			case "Groups":
-				for _, g := range f {
-					n, _ := strconv.Atoi(g)
-					p.groups = append(p.groups, n)
-				}
-			case "CapEff":
-				p.capEff = strings.TrimSpace(v)
-			}
-		}
-		if p.ppid == self {
-			continue
-		}
-		// The process title (Dovecot rewrites argv: "dovecot/auth-worker").
-		cmdline, _ := os.ReadFile(filepath.Join("/proc", e.Name(), "cmdline")) // #nosec G304 -- a /proc file of this container
-		p.title = strings.TrimSpace(strings.ReplaceAll(string(cmdline), "\x00", " "))
+		p.pid = pid
 		out = append(out, p)
 	}
 	return out, nil
+}
+
+// readStatus reads one process's identity, capabilities and title from
+// /proc/<name> ("self" for this process).
+func readStatus(name string) (proc, error) {
+	raw, err := os.ReadFile(filepath.Join("/proc", name, "status")) // #nosec G304 -- a /proc status file of this container
+	if err != nil {
+		return proc{}, err
+	}
+	var p proc
+	for _, line := range strings.Split(string(raw), "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		f := strings.Fields(v)
+		switch k {
+		case "Name":
+			p.name = strings.TrimSpace(v)
+		case "PPid":
+			p.ppid, _ = strconv.Atoi(strings.TrimSpace(v))
+		case "Uid":
+			if len(f) > 0 {
+				p.uid = procID(f[0])
+			}
+		case "Gid":
+			if len(f) > 0 {
+				p.gid = procID(f[0])
+			}
+		case "Groups":
+			p.groups = []uint32{}
+			for _, g := range f {
+				p.groups = append(p.groups, procID(g))
+			}
+		case "CapEff":
+			p.capEff = strings.TrimSpace(v)
+		}
+	}
+	// The process title (Dovecot rewrites argv: "dovecot/auth-worker").
+	cmdline, _ := os.ReadFile(filepath.Join("/proc", name, "cmdline")) // #nosec G304 -- a /proc file of this container
+	p.title = strings.TrimSpace(strings.ReplaceAll(string(cmdline), "\x00", " "))
+	return p, nil
 }
 
 // isAuthWorker: the master starts auth workers as "auth -w"; Dovecot's
@@ -159,7 +179,7 @@ func processTable(procs []proc) (string, error) {
 			workers++
 		}
 		if slices.Contains(loginNames, p.name) {
-			if p.uid != loginUID || p.gid != loginUID || !slices.Equal(p.groups, []int{loginUID}) {
+			if p.uid != loginUID || p.gid != loginUID || !slices.Equal(p.groups, []uint32{loginUID}) {
 				return "", fmt.Errorf("login %s, want %d:%d[%d]", desc, loginUID, loginUID, loginUID)
 			}
 			logins++
@@ -200,9 +220,9 @@ type reach struct {
 	Key      string            `json:"key,omitempty"`
 	API      string            `json:"api,omitempty"`
 	// Sockets counts the other sockets in /run/dovecot this identity could
-	// connect to; the connections stay open for the whole replay, so a
-	// listener that starts a process on connect does it (the root check
-	// after the replay).
+	// connect to; the connections stay open while replay watches the
+	// process table, so a listener that starts a process on connect does it
+	// under the root watch (holdRoots).
 	Sockets int `json:"sockets"`
 }
 
@@ -210,8 +230,8 @@ type reach struct {
 // test 22; TestEdgeDovecotPrivileges). It checks the process table, then
 // replays every live non-root identity (and the agent's, 65532 with group
 // 2528, against -api-socket) in a child process with exactly that uid, gid
-// and groups, and checks what each reaches. After each replay the root
-// processes must be the same.
+// and groups, and checks what each reaches. While each replay holds its
+// connections, and after it, no new process may stay root.
 func identities(s settings) error {
 	procs, err := readProcs()
 	if err != nil {
@@ -247,19 +267,15 @@ func identities(s settings) error {
 		replays = append(replays, seen[k])
 	}
 	if s.apiSocket != "" {
-		replays = append(replays, identity{agentUID, agentUID, []int{apiGroup}})
+		replays = append(replays, identity{agentUID, agentUID, []uint32{apiGroup}})
 	}
 	report := []string{table}
 	for _, id := range replays {
-		r, err := replay(s, id, srv)
+		r, after, err := replay(s, id, srv, roots)
 		if err != nil {
 			return err
 		}
 		if err = judge(s, r); err != nil {
-			return err
-		}
-		after, err := settledRoots(id, roots)
-		if err != nil {
 			return err
 		}
 		roots = rootPids(after)
@@ -334,33 +350,83 @@ func judge(s settings, r reach) error {
 	return nil
 }
 
-// settledRoots reads the process table after a replay until no root
-// process is there that was not before, except the agent's doveadm-server
-// and config (its reload, design 6). A service the master starts as root
-// drops its privileges itself after exec, so a new vmail process is root for
-// a moment; a service that stays root is still there after the bound.
+// The root watch of a replay. The master starts every service as root and
+// the service drops its privileges itself early in its start, so a new
+// process may be root for a moment; one still root after rootGrace keeps
+// root. A root imap the master starts for a login/imap connection lives about
+// half a second, so the watch samples the process table every rootSample
+// for rootHold while the replayed identity keeps its connections open. The
+// process table has no change notification: the poll is bounded by rootHold
+// and rootSettle.
+const (
+	rootHold   = 1500 * time.Millisecond
+	rootGrace  = 300 * time.Millisecond
+	rootSample = 20 * time.Millisecond
+	rootSettle = 3 * time.Second
+)
+
+// newRoot: p is a root process that was not before the replay of id (but
+// the health probe's launcher, and the agent's doveadm-server and config of
+// its reload, design 6).
+func newRoot(id identity, roots []int, p proc) bool {
+	if p.uid != 0 || p.name == "setpriv" || slices.Contains(roots, p.pid) {
+		return false
+	}
+	return id.UID != agentUID || (p.name != "doveadm-server" && p.name != "config")
+}
+
+// holdRoots watches the process table while identity-check holds id's
+// connections open and fails on a new root process that stays root for
+// rootGrace.
+func holdRoots(id identity, roots []int) error {
+	first := map[int]time.Time{}
+	tick := time.NewTicker(rootSample)
+	defer tick.Stop()
+	end := time.Now().Add(rootHold)
+	for now := time.Now(); now.Before(end); now = <-tick.C {
+		procs, err := readProcs()
+		if err != nil {
+			return err
+		}
+		for _, p := range procs {
+			if !newRoot(id, roots, p) {
+				continue
+			}
+			t, seen := first[p.pid]
+			if !seen {
+				first[p.pid] = now
+			} else if now.Sub(t) >= rootGrace {
+				return fmt.Errorf("root process %d (%s, %q) stays root for %v while %s holds its connections, before %v", p.pid, p.name, p.title, now.Sub(t).Round(time.Millisecond), id, roots)
+			}
+		}
+	}
+	return nil
+}
+
+// settledRoots reads the process table after a replay until no new root
+// process is there (bounded by rootSettle) and returns it.
 func settledRoots(id identity, roots []int) ([]proc, error) {
-	var bad string
-	for range 30 {
+	tick := time.NewTicker(rootSample)
+	defer tick.Stop()
+	end := time.Now().Add(rootSettle)
+	for {
 		after, err := readProcs()
 		if err != nil {
 			return nil, err
 		}
-		bad = ""
+		bad := ""
 		for _, p := range after {
-			if p.uid != 0 || p.name == "setpriv" || slices.Contains(roots, p.pid) {
-				continue
-			}
-			if id.UID != agentUID || (p.name != "doveadm-server" && p.name != "config") {
+			if newRoot(id, roots, p) {
 				bad = fmt.Sprintf("root process %d (%s) after the replay of %s, before %v", p.pid, p.name, id, roots)
 			}
 		}
 		if bad == "" {
 			return after, nil
 		}
-		time.Sleep(100 * time.Millisecond)
+		if now := <-tick.C; now.After(end) {
+			return nil, errors.New(bad)
+		}
 	}
-	return nil, errors.New(bad)
 }
 
 // otherSockets lists every socket under /run/dovecot but the per-pid admin
@@ -382,49 +448,63 @@ func otherSockets() ([]string, error) {
 	return out, err
 }
 
-// replay runs identity-check as id in a child process.
-func replay(s settings, id identity, srv []string) (reach, error) {
+// replay runs identity-check as id in a child process. The child prints
+// what id reaches and keeps its connections open until its stdin closes;
+// meanwhile holdRoots watches the process table. It returns the process
+// table once the child has exited and no new root process is left.
+func replay(s settings, id identity, srv []string, roots []int) (reach, []proc, error) {
 	self, err := os.Executable()
 	if err != nil {
-		return reach{}, err
+		return reach{}, nil, err
 	}
 	args := []string{"-mode", "identity-check", "-srv", strings.Join(srv, ","), "-sockets", s.sockets, "-agent-dir", s.agentDir, "-user", s.user}
 	if s.apiSocket != "" {
 		args = append(args, "-api-socket", s.apiSocket, "-api-key", s.apiKey)
 	}
 	cmd := exec.Command(self, args...) // #nosec G204 -- this binary, fixed arguments
-	groups := make([]uint32, len(id.Groups))
-	for i, g := range id.Groups {
-		groups[i] = uint32(g) // #nosec G115 -- ids from /proc
-	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: uint32(id.UID), Gid: uint32(id.GID), Groups: groups}} // #nosec G115 -- ids from /proc
+	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: id.UID, Gid: id.GID, Groups: id.Groups}}
 	cmd.Dir = "/"
 	cmd.Env = []string{}
-	out, err := cmd.Output()
+	cmd.Stderr = os.Stderr
+	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return reach{}, fmt.Errorf("identity-check as %s: %w", id, err)
+		return reach{}, nil, err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return reach{}, nil, err
+	}
+	if err = cmd.Start(); err != nil {
+		return reach{}, nil, fmt.Errorf("identity-check as %s: %w", id, err)
 	}
 	var r reach
-	if err = json.Unmarshal(out, &r); err != nil {
-		return reach{}, fmt.Errorf("identity-check as %s: %w", id, err)
+	err = json.NewDecoder(stdout).Decode(&r)
+	if err == nil {
+		err = holdRoots(id, roots)
+	}
+	_ = stdin.Close()
+	if werr := cmd.Wait(); err == nil && werr != nil {
+		err = werr
+	}
+	if err != nil {
+		return reach{}, nil, fmt.Errorf("identity-check as %s: %w", id, err)
 	}
 	if r.Identity.UID != id.UID || r.Identity.GID != id.GID || !slices.Equal(r.Identity.Groups, id.Groups) {
-		return reach{}, fmt.Errorf("identity-check ran as %s, want %s", r.Identity, id)
+		return reach{}, nil, fmt.Errorf("identity-check ran as %s, want %s", r.Identity, id)
 	}
-	return r, nil
+	after, err := settledRoots(id, roots)
+	return r, after, err
 }
 
-// identityCheck runs as one replayed identity and prints what it reaches.
+// identityCheck runs as one replayed identity: it prints what it reaches,
+// then keeps every connection open until its stdin closes (replay's root
+// watch).
 func identityCheck(s settings) error {
-	groups, err := os.Getgroups()
+	me, err := readStatus("self")
 	if err != nil {
 		return err
 	}
-	slices.Sort(groups)
-	r := reach{Identity: identity{os.Getuid(), os.Getgid(), groups}, Srv: map[string]string{}}
-	if r.Identity.Groups == nil {
-		r.Identity.Groups = []int{}
-	}
+	r := reach{Identity: me.identity(), Srv: map[string]string{}}
 	for _, path := range strings.Split(s.sockets, ",") {
 		if path == "" {
 			continue
@@ -448,7 +528,11 @@ func identityCheck(s settings) error {
 	if s.apiSocket != "" {
 		r.API = apiReload(s.apiSocket, s.apiKey)
 	}
-	return json.NewEncoder(os.Stdout).Encode(r)
+	if err = json.NewEncoder(os.Stdout).Encode(r); err != nil {
+		return err
+	}
+	_, err = io.Copy(io.Discard, os.Stdin)
+	return err
 }
 
 func errName(err error) string {

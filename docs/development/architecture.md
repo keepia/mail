@@ -623,7 +623,12 @@ These risks are accepted by the maintainer: M1 (comment
   treats it as untrusted; and a forged pid there lets a kick signal any
   uid 1000 process, anvil itself included, which empties `who` and leaves
   sessions open across the restart un-kickable until they end (the agent
-  then falls back to a forced close, keepia/mail#44). C13 (nothing
+  then falls back to a forced close, keepia/mail#44). Lateral paths stay
+  from the login chroot to vmail processes: `login/stats-writer` (stats),
+  `login/dns-client` (dns-client) and `login/login` (the auth process,
+  which takes the login processes' authentication requests); a defect in
+  one of them gives uid 1000, and as its owner the auth process could
+  query `auth-userdb` with `PASS`. C13 (nothing
   chroots) ends on the edge; store Dovecot stays rootless without
   capabilities. Ports below 1024 bind without `NET_BIND_SERVICE` because
   Docker sets `net.ipv4.ip_unprivileged_port_start=0` in the container
@@ -904,10 +909,16 @@ Dovecot 2.4.5, no source patch (maintainer, 2026-12-03).
   vmail processes get `EACCES` (keepia/mail#49). The agent's volume with `keepia.conf` and the
   client key is 65532:1000 0750 with files 0640, read-only in edge
   Dovecot, read there by the root `config` process through its vmail
-  group. A kick reaches proxied sessions through the login processes'
-  admin sockets, which needs the high-performance login mode
+  group. A kick reaches proxied sessions over each login process's own
+  connection to anvil (`anvil-connect-limit`, kick type A; not the
+  per-pid admin sockets), which needs the high-performance login mode
   (`client_limit > 1`, `mail_max_userip_connections > 0`); after a kick
-  the agent checks for an anvil restart (N18) before it relies on it.
+  the agent checks for an anvil restart (N18) before it relies on it. On
+  the edge the master parses the configuration as root with groups [0]
+  and skips `!include_try keepia.conf` (it cannot search the agent
+  directory; measured: a `process_min_avail` there has no effect), so
+  `keepia.conf` holds no master-level setting (no service, listener,
+  process limit or `base_dir`); only `config` reads it.
 - **Generation budget: one old generation** (maintainer, 2026-12-06,
   replaces "p ≤ K_old−2 with K_old ≥ 3"): on the edge every old generation
   keeps its login processes and their heap, about 100 MB per generation at

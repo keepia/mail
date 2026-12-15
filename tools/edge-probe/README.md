@@ -92,21 +92,26 @@ for the agent's authenticated replica delivery. All records are synthetic.
   replays every distinct non-root identity it finds (and 65532 with group
   2528 when `-api-socket` is given) by running itself as
   `-mode identity-check` under that identity: every socket in
-  `/run/dovecot`, held open during the replay, the auth socket, a `PASS`
+  `/run/dovecot`, the auth socket, a `PASS`
   lookup on `auth-userdb`, every `srv.*-login/<pid>` socket, `keepia.conf`
   and `client.key` in D, and a `reload` over the doveadm socket S. Only an
   identity with group 2526 reaches the auth socket, no identity reaches an
   admin socket, a login identity gets no userdb answer and cannot read D,
   vmail's lookup is answered (positive control), only the agent identity
-  reloads (200), and no replay starts a root process other than the
-  agent's `doveadm-server` and `config` (`TestEdgeDovecotPrivileges`,
-  test 22).
+  reloads (200). identity-check prints its result and keeps every
+  connection open until its stdin closes; meanwhile the parent samples the
+  process table every 20 ms for 1.5 s, and a new root process (other than
+  the agent's `doveadm-server` and `config`) still root after 300 ms fails
+  the replay (a service the master starts drops to its user within
+  milliseconds; the root `imap` a `login/imap` connection starts lives
+  about half a second). After the child exits no new root process may be
+  left (`TestEdgeDovecotPrivileges`, test 22).
 - `-mode imap-keep -addr A:P -user U -password-b64 P -hold D` logs one IMAP
   session in and sends `NOOP` until the server ends it, printing
   `greeting`, `login`, `noop N` and `ended <line>`; it fails if the session
   is still open after D (the kick checks).
 - `-mode relay -listen L -target T` relays connections from the socket L
-  (mode 0660) to the socket T (the flood test's stand-in edge, reached as
+  (group 2526, mode 0660, as `keepia-edge` sets it) to the socket T (the flood test's stand-in edge, reached as
   uid 65532 with group 2526).
 - `-mode imap-hold -count N -hold D -user U -password-b64 P` opens N IMAP
   connections to `127.0.0.1:143` inside the Dovecot container, logs each in,

@@ -11,11 +11,14 @@
 # with no supplementary group; exactly CHOWN KILL SETGID SETUID SYS_CHROOT
 # (effective, permitted and bounding), nothing inheritable or ambient,
 # no-new-privileges; a read-only root file system; /run/dovecot (0:0 0755)
-# and /tmp as nosuid,nodev,noexec tmpfs; every other mount under /run, /srv,
-# /var and /etc read-only; the empty edge-vmail (1000:1000, no group or
-# other write); keepia-edge's auth socket directory 65532:2526 0750; the
-# agent directory, when present, readable by the config process's identity;
-# KEEPIA_DOVECOT_LISTEN one IPv4 address; the image's users and groups.
+# and /tmp as nosuid,nodev,noexec tmpfs; only the expected mounts (check 3),
+# read-only; tini as pid 1 of the container's own pid namespace; the empty
+# edge-vmail (1000:1000, no group or other write); keepia-edge's auth
+# socket directory 65532:2526 0750; the agent directory, when present,
+# readable by the config process's identity; KEEPIA_DOVECOT_LISTEN one IPv4
+# address; the image's users and groups. The check runs only as the
+# container's command: a command override skips it (compose-test.sh,
+# test 10, checks the command).
 set -uf
 
 refuse() {
@@ -28,12 +31,13 @@ refuse() {
 caps=00000000000400e1 # CHOWN KILL SETGID SETUID SYS_CHROOT
 
 # 1, 2: identity and capabilities of this process (and so of the master).
-uid='' gid='' groups=x nnp='' capinh='' capprm='' capeff='' capbnd='' capamb=''
+uid='' gid='' groups=x ppid='' nnp='' capinh='' capprm='' capeff='' capbnd='' capamb=''
 while IFS= read -r line; do
 	case $line in
 	Uid:*) uid=${line#Uid:} ;;
 	Gid:*) gid=${line#Gid:} ;;
 	Groups:*) groups=${line#Groups:} ;;
+	PPid:*) ppid=${line#PPid:} ;;
 	NoNewPrivs:*) nnp=${line#NoNewPrivs:} ;;
 	CapInh:*) capinh=${line#CapInh:} ;;
 	CapPrm:*) capprm=${line#CapPrm:} ;;
@@ -59,9 +63,16 @@ done
 set -- $nnp
 [ "${1:-}" = 1 ] || refuse no-new-privileges "NoNewPrivs ${1:-none}, want 1"
 
-# 3: mounts. mountinfo: id parent dev root mountpoint options [optional] -
-# fstype source superoptions. Mount points with blanks are escaped (\040).
-root_ro='' run_ok='' tmp_ok=''
+# 3: mounts, an allowlist. mountinfo: id parent dev root mountpoint
+# options [optional] - fstype source superoptions. Mount points with blanks
+# are escaped (\040) and match nothing below. Allowed: the template's
+# mounts (read-only but the two tmpfs), keepia/mail#44's doveadm socket
+# directory (writable, owner checked below), Docker's own /etc/hosts,
+# /etc/hostname and /etc/resolv.conf (read-only) and kernel file systems
+# under /proc, /sys and /dev (Docker's masks included). Any other mount is
+# refused, read-only or not, but a read-only one at a new top-level path,
+# which shadows nothing of the image (the tests' probes).
+root_ro='' run_ok='' tmp_ok='' api=''
 while read -r _ _ _ _ point options rest; do
 	fstype=${rest#*- }
 	fstype=${fstype%% *}
@@ -78,8 +89,24 @@ while read -r _ _ _ _ point options rest; do
 		done
 		[ "$point" = /tmp ] && tmp_ok=1 || run_ok=1
 		;;
-	/run/* | /srv/* | /var/* | /etc/*)
+	/srv/vmail | /run/keepia-edge-auth | /var/lib/keepia/edge-dovecot | /etc/dovecot/dovecot.conf | /etc/dovecot/keepia.lua | \
+		/etc/hosts | /etc/hostname | /etc/resolv.conf)
 		[ -n "$ro" ] || refuse mounts "$point is $options, want ro"
+		;;
+	/run/keepia/dovecot-api)
+		api=1
+		;;
+	/proc | /proc/* | /sys | /sys/* | /dev | /dev/*)
+		case $fstype in
+		proc | sysfs | cgroup | cgroup2 | tmpfs | devpts | mqueue) ;;
+		*) refuse mounts "$point is $fstype, want a kernel file system" ;;
+		esac
+		;;
+	/*/* | /bin | /boot | /etc | /home | /lib* | /media | /mnt | /opt | /root | /run | /sbin | /srv | /usr | /var)
+		refuse mounts "unexpected mount $point"
+		;;
+	*)
+		[ -n "$ro" ] || refuse mounts "unexpected writable mount $point"
 		;;
 	esac
 done </proc/self/mountinfo || refuse mounts "/proc/self/mountinfo unreadable"
@@ -88,6 +115,18 @@ done </proc/self/mountinfo || refuse mounts "/proc/self/mountinfo unreadable"
 [ -n "$tmp_ok" ] || refuse mounts "/tmp is not a tmpfs mount"
 owner=$(stat -c '%u:%g %a' /run/dovecot) || refuse mounts "/run/dovecot: stat failed"
 [ "$owner" = '0:0 755' ] || refuse mounts "/run/dovecot is $owner, want 0:0 755"
+if [ -n "$api" ]; then
+	owner=$(stat -c '%u:%g %a' /run/keepia/dovecot-api) || refuse mounts "/run/keepia/dovecot-api: stat failed"
+	[ "$owner" = '0:2528 750' ] || refuse mounts "/run/keepia/dovecot-api is $owner, want 0:2528 750"
+fi
+
+# 3b: tini is pid 1 of the container's own pid namespace and this script
+# its child: KILL must not reach processes outside the container (pid: host
+# or another container's pid namespace).
+read -r comm </proc/1/comm || refuse pid-namespace "/proc/1/comm unreadable"
+[ "$comm" = tini ] || refuse pid-namespace "pid 1 is $comm, want tini"
+set -- $ppid
+[ "${1:-}" = 1 ] || refuse pid-namespace "parent pid ${1:-none}, want 1 (tini)"
 
 # 4: edge-vmail stays empty (R-EDGE-NO-STORAGE): owner 1000:1000, no group
 # or other write, nothing in it that vmail can see. Both historical shapes
@@ -106,10 +145,11 @@ owner=$(stat -c '%u:%g %a' /run/keepia-edge-auth) || refuse auth-socket "/run/ke
 [ "$owner" = '65532:2526 750' ] || refuse auth-socket "/run/keepia-edge-auth is $owner, want 65532:2526 750"
 
 # 6: the agent directory (keepia/mail#44), checked only with the config
-# process's identity (uid 0, groups 0 and vmail): the root shell itself
-# cannot see into a 65532:1000 0750 directory.
+# process's identity (uid 0, groups 0 and vmail), its presence included:
+# the root shell itself cannot see into a 65532:1000 0750 directory. Check 3
+# refuses any mount under /var/lib/keepia but exactly this one.
 agent=/var/lib/keepia/edge-dovecot
-if [ -e "$agent" ]; then
+if setpriv --groups=0,1000 test -e "$agent"; then
 	setpriv --groups=0,1000 test -x "$agent" ||
 		refuse agent "agent directory not searchable by the config identity"
 	if setpriv --groups=0,1000 test -e "$agent/keepia.conf"; then

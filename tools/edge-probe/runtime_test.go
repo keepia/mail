@@ -28,7 +28,7 @@ type edgeDovecot struct {
 	config   []byte // dovecot.conf (default: the production file)
 	authVol  string // keepia-edge's auth socket volume (65532:2526 0750)
 	agentVol string // optional: the agent directory, read-only
-	apiVol   string // optional: the doveadm socket directory, read-write at /keepia-dovecot-api
+	apiVol   string // optional: the doveadm socket directory, read-write at /run/keepia/dovecot-api (keepia/mail#44's path, root:2528 0750)
 	network  string // default none
 	ip       string // the address on network, also the listen address (default 127.0.0.1)
 	memory   string
@@ -139,7 +139,7 @@ func startEdgeDovecot(t *testing.T, d edgeDovecot) *dovecotProbe {
 		args = append(args, "-v", d.agentVol+":/var/lib/keepia/edge-dovecot:ro")
 	}
 	if d.apiVol != "" {
-		args = append(args, "-v", d.apiVol+":/keepia-dovecot-api")
+		args = append(args, "-v", d.apiVol+":/run/keepia/dovecot-api:nocopy")
 	}
 	must(t, append(args, image, "/usr/local/bin/keepia-dovecot-start", "edge")...)
 	t.Cleanup(func() {

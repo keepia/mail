@@ -400,7 +400,7 @@ const privilegesFixture = `
 shutdown_clients = no
 doveadm_api_key = @KEY@
 service doveadm {
-  unix_listener /keepia-dovecot-api/doveadm.sock {
+  unix_listener /run/keepia/dovecot-api/doveadm.sock {
     type = http
     user = root
     group = keepia-dovecot-api
@@ -482,7 +482,7 @@ func TestEdgeDovecotPrivileges(t *testing.T) {
 	if f := fields(p.auth("lookup", "lmtp", "one@example.test", "", 0)); f["port"] != "20002" {
 		t.Fatalf("LMTP lookup through the auth worker: %v", f)
 	}
-	out := must(t, "exec", p.name, "/probe", "-mode", "identities", "-user", "one@example.test", "-api-socket", "/keepia-dovecot-api/doveadm.sock",
+	out := must(t, "exec", p.name, "/probe", "-mode", "identities", "-user", "one@example.test", "-api-socket", "/run/keepia/dovecot-api/doveadm.sock",
 		"-api-key", base64.StdEncoding.EncodeToString([]byte(apiKey)))
 	t.Log(out)
 	if !strings.Contains(out, "auth_workers_with_2526=") || strings.Contains(out, "auth_workers_with_2526=0 ") {
@@ -623,12 +623,17 @@ func TestEdgeDovecotPrivileges(t *testing.T) {
 	if !waitLogWithin(t, p.name, "anvil: Warning: Killed with signal 15 (by pid="+anvil[0]+" uid=1000", at, 10*time.Second) {
 		t.Fatalf("a forged CONNECT with anvil's pid %s did not make anvil kill itself", anvil[0])
 	}
-	// The master starts a new anvil; nothing signals that, so poll the
-	// process table, bounded.
-	deadline := time.Now().Add(testwait.Limit(t))
+	// The master starts a new anvil. Neither the master nor anvil logs
+	// that, and the process table has no change notification: poll it on
+	// a ticker, bounded by testwait.Limit.
+	deadline := time.After(testwait.Limit(t))
+	tick := time.NewTicker(100 * time.Millisecond)
+	defer tick.Stop()
 	for now := pids("anvil"); len(now) != 1 || now[0] == anvil[0]; now = pids("anvil") {
-		if time.Now().After(deadline) {
+		select {
+		case <-deadline:
 			t.Fatalf("no new anvil after the forged CONNECT with its own pid: %v, before %s", now, anvil[0])
+		case <-tick.C:
 		}
 	}
 

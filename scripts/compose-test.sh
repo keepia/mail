@@ -728,8 +728,10 @@ done
 # edge_dovecot_audit <container>: edge Dovecot's privilege split
 # (keepia/mail#49, design 3 and 6): read-only root, the start check as
 # command after tini, the health probe as nobody, root only for tini, the
-# master and config, anvil as vmail, the login processes as dovenull 2527
-# without group 2526, and group 2526 on the auth worker only.
+# master and config (and the health probe's setpriv for the moment before
+# it drops to nobody, with exactly the probe's arguments), anvil as vmail,
+# the login processes as dovenull 2527 without group 2526, and group 2526 on
+# the auth worker only.
 edge_dovecot_audit() {
 	local c=$1 ok=0 got procs bad
 	got=$(docker inspect "$c" | jq -c '.[0] | {ro: .HostConfig.ReadonlyRootfs, entry: .Config.Entrypoint, cmd: .Config.Cmd,
@@ -741,6 +743,7 @@ edge_dovecot_audit() {
 	# docker top reads the host's ps: uid, gid, supplementary groups, comm.
 	procs=$(docker top "$c" -eo pid,uid,gid,supgid,comm,args | awk 'NR > 1 { $1 = ""; print substr($0, 2) }')
 	bad=$(awk '
+		$1 == 0 && $4 == "setpriv" && $5 == "/usr/bin/setpriv" && $6 == "--reuid=65534" && $7 == "--regid=65534" && $8 == "--clear-groups" { next }
 		$1 == 0 && $4 != "tini" && $4 != "dovecot" && $4 != "config" { print "root " $4 }
 		$4 == "anvil" && $1 != 1000 { print "anvil uid " $1 }
 		$4 ~ /-login$/ && ($1 != 2527 || $2 != 2527 || $3 != "2527") { print $4 " " $1 ":" $2 "[" $3 "]" }

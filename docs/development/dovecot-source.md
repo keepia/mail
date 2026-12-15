@@ -36,13 +36,14 @@ core commit `0cbb641`):
   give login processes another uid, drop a group for them or chroot them);
   edge Dovecot separates them with a root master and the start check
   `keepia-dovecot-start edge` (keepia/mail#49). What that rests on in
-  2.4.5, measured: anvil kicks a proxied session through the login
-  process's `srv.*-login/<pid>` admin socket only with `client_limit > 1`
-  and `mail_max_userip_connections > 0`, otherwise it signals the pid; a
+  2.4.5, measured: anvil kicks a proxied session over the login process's
+  own anvil connection (`anvil-connect-limit`, kick type A; not the
+  `srv.*-login/<pid>` admin socket) only with `client_limit > 1` and
+  `mail_max_userip_connections > 0`, otherwise it signals the pid; a
   login process gets its anvil connection before it drops privileges, and
   anvil takes the pid in a `CONNECT` on that shared pipe without checking
-  it, so a login process can name any pid; and a failed connect to the
-  admin socket panics anvil (upstream defect, avoided by the
+  it, so a login process can name any pid; and when the signal fails
+  (anvil as vmail) anvil panics (upstream defect, avoided by the
   high-performance login mode). The residual is accepted risk N18 ([edge
   service](edge-service.md#privileges)).
 

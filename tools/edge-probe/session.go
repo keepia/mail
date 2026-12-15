@@ -49,8 +49,11 @@ func imapKeep(s settings) error {
 		return errors.New("login refused")
 	}
 	last := line
+	// One NOOP a second keeps the session in use until the server ends it.
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
 	for n := 1; ; n++ {
-		time.Sleep(time.Second)
+		<-tick.C
 		if _, err = fmt.Fprintf(c, "n%d NOOP\r\n", n); err != nil {
 			fmt.Println("ended", last)
 			return nil
@@ -77,13 +80,19 @@ func imapKeep(s settings) error {
 	}
 }
 
-// relay listens on -listen (a unix socket, mode 0660) and copies every
+// relay listens on -listen (a unix socket, group 2526, mode 0660) and copies every
 // connection to the unix socket -target: it puts a test's in-process peer
 // behind a socket in a volume with keepia-edge's owner and group
 // (TestDovecotLoginFlood under the production runtime, keepia/mail#49).
 func relay(s settings) error {
 	l, err := net.Listen("unix", s.listen)
 	if err != nil {
+		return err
+	}
+	// keepia-edge's socket: group 2526 (one of its supplementary groups,
+	// as privatefile sets it), mode 0660. The relay's primary group is
+	// 65532, the auth workers reach the socket by group 2526 only.
+	if err = os.Chown(s.listen, -1, authGroup); err != nil {
 		return err
 	}
 	if err = os.Chmod(s.listen, 0o660); err != nil { // #nosec G302 -- a test relay socket for the auth group (keepia-edge's own mode)
