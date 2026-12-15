@@ -700,18 +700,23 @@ func TestBudgetPersistentUnknownFailsLoudly(t *testing.T) {
 		}
 	})
 	t.Run("store-clears-on-new-start", func(t *testing.T) {
+		// The refused set is withdrawn (G names the loaded set again): with
+		// nothing to apply, the restart alone clears the cause.
 		f := newApplyFixture(t, StoreDovecot)
-		f.first(storeSet(t), dovecotset.Trust{})
+		loaded := storeSet(t)
+		f.first(loaded, dovecotset.Trust{})
 		f.dc.reloadErr = &dovecotapi.CommandError{Type: "unAuthorized"}
 		f.g++
-		m := storeSet(t)
-		must(t, f.run(m, dovecotset.Trust{}))
+		must(t, f.run(storeSet(t), dovecotset.Trust{}))
+		if f.status().Healthy {
+			t.Fatal("refusal not loud")
+		}
 		f.dc.reloadErr = nil
 		f.dc.Start()
-		f.now = f.now.Add(2 * reloadSpacing)
-		must(t, f.run(m, dovecotset.Trust{}))
-		if r := f.requireObserved("after the restart"); r.Set == 1 || !f.status().Healthy {
-			t.Fatalf("store cause kept: %+v %+v", r, f.status())
+		f.g++
+		must(t, f.run(loaded, dovecotset.Trust{}))
+		if r := f.requireObserved("after the restart"); r.Set != 1 || !f.status().Healthy || f.dc.reloads != 1 {
+			t.Fatalf("store cause kept: %+v %+v reloads %d", r, f.status(), f.dc.reloads)
 		}
 	})
 	t.Run("transient", func(t *testing.T) {
