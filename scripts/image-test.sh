@@ -896,6 +896,25 @@ edge_matrix() {
 		chmod 644 "$edge_fixture"/*
 		edge_volume "agent-$name" 65532:1000 0750 "${files[@]}"
 	done
+	# NUL bytes in a comment: a shell drops them in a command
+	# substitution, so the check counts them first (few: refused as NUL;
+	# many: refused by size before the lines after them are read).
+	for extra in nul:10 nulpad:70000; do
+		name=${extra%%:*}
+		edge_fixture=$base/$name
+		mkdir "$edge_fixture"
+		cp "$base/ca.pem" "$base/client.key" "$edge_fixture/"
+		{
+			printf '#'
+			printf "%${extra#*:}s" '' | tr ' ' '\000'
+			printf '\n'
+			cat "$base/keepia.conf"
+			printf 'service imap-login {\n  extra_groups = keepia-edge-auth\n}\n'
+		} >"$edge_fixture/keepia.conf"
+		chmod 755 "$edge_fixture"
+		chmod 644 "$edge_fixture"/*
+		edge_volume "agent-$name" 65532:1000 0750 "${files[@]}"
+	done
 	edge_fixture=$base
 	# keepia/mail#44's doveadm socket directory: a tmpfs volume
 	# (nosuid,nodev,noexec), or a plain one (api-plain, without them).
@@ -945,6 +964,8 @@ edge_matrix() {
 	edge_case 'keepia.conf with a service block' refuse 'agent: keepia.conf line 4: not a template key' "agent=$prefix-agent-block:ro"
 	edge_case 'keepia.conf with an include' refuse 'agent: keepia.conf line 4: not a template key' "agent=$prefix-agent-include:ro"
 	edge_case 'keepia.conf with another global key' refuse 'agent: keepia.conf line 4: not a template key' "agent=$prefix-agent-key:ro"
+	edge_case 'keepia.conf with NUL bytes in a comment' refuse 'agent: keepia.conf contains a NUL byte' "agent=$prefix-agent-nul:ro"
+	edge_case 'keepia.conf padded past 64 KiB with NUL bytes' refuse 'agent: keepia.conf larger than 64 KiB' "agent=$prefix-agent-nulpad:ro"
 	# Check 6 sees the agent directory with the config identity: mounted at
 	# its parent instead, check 3 refuses it.
 	edge_case 'agent volume at /var/lib/keepia' refuse 'mounts: unexpected mount /var/lib/keepia' "extra=-v $prefix-agent:/var/lib/keepia:ro,nocopy"

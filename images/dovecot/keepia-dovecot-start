@@ -161,10 +161,12 @@ done </proc/self/mountinfo || refuse mounts "/proc/self/mountinfo unreadable"
 [ -n "$run_ok" ] || refuse mounts "/run/dovecot is not a tmpfs mount"
 [ -n "$tmp_ok" ] || refuse mounts "/tmp is not a tmpfs mount"
 # Docker's default protection of /proc (absent with systempaths=unconfined
-# or privileged): /proc/sys and /proc/sysrq-trigger read-only, and its
-# file masks on every one of these the kernel has.
+# or privileged): /proc/sys and /proc/sysrq-trigger read-only (the latter
+# only where the kernel has it, CONFIG_MAGIC_SYSRQ), and its file masks on
+# every one of these the kernel has.
 [ -n "$proc_sys" ] || refuse mounts "/proc/sys is not Docker's read-only proc mount"
-[ -n "$proc_sysrq" ] || refuse mounts "/proc/sysrq-trigger is not Docker's read-only proc mount"
+[ -n "$proc_sysrq" ] || [ ! -e /proc/sysrq-trigger ] ||
+	refuse mounts "/proc/sysrq-trigger is not Docker's read-only proc mount"
 for f in kcore keys latency_stats timer_list timer_stats sched_debug; do
 	[ -e "/proc/$f" ] || continue
 	case $masks in *" /proc/$f "*) ;; *) refuse mounts "/proc/$f is not masked" ;; esac
@@ -233,7 +235,16 @@ present)
 *) refuse agent "agent directory presence unknown" ;;
 esac
 if [ "$seen" = present ]; then
-	conf=$(setpriv --groups=0,1000 head -c 65537 "$agent/keepia.conf" 2>/dev/null) ||
+	# Size and NUL bytes first: the shell drops NULs from a command
+	# substitution, so a NUL-padded file would read shorter than it is.
+	size=$(setpriv --groups=0,1000 sh -c 'wc -c <"$1"' sh "$agent/keepia.conf" 2>/dev/null) ||
+		refuse agent "keepia.conf not readable by the config identity"
+	size=$((size + 0))
+	[ "$size" -le 65536 ] || refuse agent "keepia.conf larger than 64 KiB"
+	text=$(setpriv --groups=0,1000 sh -c 'tr -d "\\000" <"$1" | wc -c' sh "$agent/keepia.conf" 2>/dev/null) ||
+		refuse agent "keepia.conf not readable by the config identity"
+	[ "$((text + 0))" = "$size" ] || refuse agent "keepia.conf contains a NUL byte"
+	conf=$(setpriv --groups=0,1000 cat "$agent/keepia.conf" 2>/dev/null) ||
 		refuse agent "keepia.conf not readable by the config identity"
 	[ "${#conf}" -le 65536 ] || refuse agent "keepia.conf larger than 64 KiB"
 	n=0

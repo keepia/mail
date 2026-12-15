@@ -500,6 +500,9 @@ test 10 checks both. Not checked: the network namespace (`network_mode:
 host` binds the host's interfaces), the IPC namespace (`ipc: host` gives
 a `/dev/shm` that looks like Docker's own), the seccomp and AppArmor
 profiles, ulimits and the cgroup limits other than through the tests.
+Host requirement: rootful Docker. Rootless Docker and userns-remap are
+not supported; their `/dev` nodes and masks are binds from the host's
+devtmpfs, which the start check refuses.
 
 **`keepia.conf` is as privileged as `dovecot.conf`.** At start the master
 parses the configuration as root with groups [0] and cannot search the
@@ -511,8 +514,13 @@ keepia-edge-auth }` there gave the login processes group 2526 after
 `doveadm reload`, and a new root service's socket appeared). keepia/mail#44's
 closed edge template (`internal/dovecotset`: the `ssl_client_*` files,
 `doveadm_api_key`, `login_greeting`, global keys only) is therefore a
-security boundary: start check 6 refuses any other line (a block, an
-include, any other key), naming only its line number, and
+security boundary. At runtime that boundary is the typed writer of
+keepia/mail#44 together with the agent directory's ownership (65532:1000
+0750, writable only by the agent): a reload takes whatever the file holds
+then. Start check 6 is only the start-time copy of the boundary. It
+refuses any line but comments and the template's keys (a block, an
+include, any other key, a continuation, a NUL byte, more than 64 KiB),
+naming only the line number, but it checks keys, not values.
 `TestEdgeDovecotPrivileges` and test 22 run the identity audit again
 after a reload.
 
