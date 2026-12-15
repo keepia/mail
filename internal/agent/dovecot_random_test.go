@@ -19,7 +19,11 @@ import (
 // the edge key promotion (onDone) only while Dovecot shows the wanted set;
 // at most three sets; once Dovecot is healthy and restarted, the wanted set
 // is observed and applied. The seeds are fixed (second review of #71);
-// KEEPIA_APPLY_SEEDS raises their number per role.
+// KEEPIA_APPLY_SEEDS raises their number per role. Half the seeds start
+// with an unobserved first apply: before that every sequence began with an
+// observed first set, so no record ever lacked a previous set and B2 of
+// #71 (a new G after an unloaded first apply) was out of reach. The fake
+// handles reloads in order: a held reload finishes before a later one.
 func TestApplyRandomInterleavings(t *testing.T) {
 	seeds := uint64(100)
 	if testing.Short() {
@@ -55,8 +59,19 @@ func randomInterleaving(t *testing.T, v Volume, seed uint64) string {
 		return storeSet(t), dovecotset.Trust{}
 	}
 	m, tr := newSet()
-	f.first(m, tr)
 	var trace []string
+	// Half the seeds start like f.first (Dovecot after the first pointer,
+	// so the first set is observed and every later record has a previous
+	// set); the other half start Dovecot first without keepia.conf, so the
+	// first apply may be refused or held and stay unobserved (B2 of #71).
+	firstUnloaded := r.IntN(2) == 0
+	if !firstUnloaded {
+		f.first(m, tr)
+	} else {
+		f.dc.Start()
+		f.dc.refuse, f.dc.hold = r.IntN(2) == 0, r.IntN(3) == 0
+		trace = append(trace, fmt.Sprintf("start-first refuse=%v hold=%v", f.dc.refuse, f.dc.hold))
+	}
 	digest := func(mm dovecotset.Material, key string) string {
 		d, err := dovecotset.Digest(mm, dovecotset.Pointer{Role: dovecotRole(v), Set: 1, APIKey: key, Marker: zeroMarker})
 		must(t, err)

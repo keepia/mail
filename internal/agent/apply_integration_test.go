@@ -231,8 +231,10 @@ func TestUsersMtimeRaise(t *testing.T) {
 // reached the volume (a read-only edge gate, scripts/agent-resource-test.sh)
 // retries once the volume is writable; a volume that had a publication and
 // lost its counter is still a wiped volume (recovery).
+// Both layers are checked: preflightOutputs on its own and the publication.
 // Counter-proof rows: treating every reservation as published fails
-// first-write; dropping wipe detection fails wiped.
+// first-write; dropping wipe detection fails wiped; dropping it only in
+// preflight fails wiped too.
 func TestFailedFirstGateWriteRetries(t *testing.T) {
 	t.Run("first-write", func(t *testing.T) {
 		f := newProducerFixture(t)
@@ -242,6 +244,9 @@ func TestFailedFirstGateWriteRetries(t *testing.T) {
 		// The state a failed first write leaves: the number reserved and
 		// journaled, nothing on the volume.
 		must(t, f.a.journal.Reserve(EdgeGate, 5))
+		if e := f.a.preflightOutputs(); e != nil {
+			t.Fatal("preflight took an unpublished reservation for a wiped volume:", e)
+		}
 		f.publish()
 		if e := f.a.Reconcile(f.ctx); !errors.Is(e, ErrNotReady) {
 			t.Fatal("a reservation without a publication blocked the retry:", e)
@@ -257,6 +262,9 @@ func TestFailedFirstGateWriteRetries(t *testing.T) {
 		dir := f.cfg.Volumes[EdgeGate]
 		for _, name := range []string{"generation", "egress.json"} {
 			must(t, os.Remove(filepath.Join(dir, name)))
+		}
+		if e := f.a.preflightOutputs(); !errors.Is(e, ErrRecovery) {
+			t.Fatal("preflight missed a wiped edge gate:", e)
 		}
 		must(t, f.st.SetStoreState(f.ctx, f.cfg.Name+".store.keepia.internal", "active"))
 		addMailbox(t, f, "wiped.test", "w1")

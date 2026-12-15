@@ -323,6 +323,7 @@ func TestProbeOutcomes(t *testing.T) {
 		"other-same-start-persists": {func(f *applyFixture) {
 			f.dc.mu.Lock()
 			f.dc.marker = randomHex16()
+			f.dc.heldConf = nil // reloads are in order: nothing held may load later
 			f.dc.mu.Unlock()
 			f.dc.refuse = true
 		}, expect{err: ErrRecovery, reloads: 1}},
@@ -955,4 +956,75 @@ func TestApplyFirstNotLoadedPinned(t *testing.T) {
 	if r := f.requireObserved("after the restart"); r.Set != 1 || f.dc.reloads != 1 {
 		t.Fatalf("restart after a pinned first apply: %+v reloads %d", r, f.dc.reloads)
 	}
+}
+
+// TestApplyNewGAfterUnloadedFirst: a first set that was not loaded pins
+// only its own digest; a new G writes and reloads its own set instead of
+// reloading the old one, and a restart that loaded the old set first still
+// lets the new G's set apply (first review of #71, B2).
+// Counter-proof rows: pinning the current digest on a resumed first apply
+// fails both; resuming the old first apply under a new G fails fresh.
+func TestApplyNewGAfterUnloadedFirst(t *testing.T) {
+	refusedFirst := func(t *testing.T) *applyFixture {
+		f := newApplyFixture(t, StoreDovecot)
+		f.dc.Start() // no keepia.conf: no Keepia greeting
+		f.dc.refuse = true
+		must(t, f.run(storeSet(t), dovecotset.Trust{}))
+		if f.status().Code != DovecotApplyFailed || f.rec().Set != 1 {
+			t.Fatalf("first apply: %+v %+v", f.rec(), f.status())
+		}
+		return f
+	}
+	t.Run("fresh", func(t *testing.T) {
+		f := refusedFirst(t)
+		f.g++
+		f.now = f.now.Add(2 * reloadSpacing)
+		next := storeSet(t)
+		must(t, f.run(next, dovecotset.Trust{})) // still refused: set 2 tried, pinned
+		r := f.rec()
+		if r.Set != 2 || r.Previous != 0 || f.dc.reloads != 2 || f.status().Code != DovecotApplyFailed {
+			t.Fatalf("a new G after an unloaded first apply: %+v reloads %d %+v", r, f.dc.reloads, f.status())
+		}
+		f.dc.refuse = false
+		f.dc.Start() // loads the pointer: set 2
+		must(t, f.run(next, dovecotset.Trust{}))
+		if r := f.requireObserved("the new G's set"); r.Set != 2 || f.status().Code != DovecotApplied {
+			t.Fatalf("after the restart: %+v %+v", r, f.status())
+		}
+	})
+	t.Run("resumed-set-written", func(t *testing.T) {
+		// A first apply interrupted after set_written is resumed under a
+		// new G and refused: only the attempted digest is pinned, so the
+		// new G's set is written in the next pass.
+		f := newApplyFixture(t, StoreDovecot)
+		f.dc.Start()
+		f.dc.refuse = true
+		f.crashAt = PhaseSetWritten
+		if err := f.run(storeSet(t), dovecotset.Trust{}); !errors.Is(err, errCrash) {
+			t.Fatal(err)
+		}
+		f.crashAt = ""
+		f.reopen()
+		f.g++
+		next := storeSet(t)
+		must(t, f.run(next, dovecotset.Trust{})) // resumes and reloads set 1
+		f.now = f.now.Add(2 * reloadSpacing)
+		f.dc.refuse = false
+		must(t, f.run(next, dovecotset.Trust{}))
+		if r := f.requireObserved("the new G's set"); r.Set != 2 || f.status().Code != DovecotApplied {
+			t.Fatalf("after a resumed first apply: %+v %+v", r, f.status())
+		}
+	})
+	t.Run("old-loaded", func(t *testing.T) {
+		f := refusedFirst(t)
+		f.dc.refuse = false
+		f.dc.Start() // loads set 1 before the new G's pass
+		f.g++
+		f.now = f.now.Add(2 * reloadSpacing)
+		next := storeSet(t)
+		must(t, f.run(next, dovecotset.Trust{}))
+		if r := f.requireObserved("the new G's set"); r.Set != 2 || r.Previous != 1 || f.status().Code != DovecotApplied {
+			t.Fatalf("a new G after the old first set loaded: %+v %+v", r, f.status())
+		}
+	})
 }

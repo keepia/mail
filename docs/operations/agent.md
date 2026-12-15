@@ -108,7 +108,8 @@ waits.
   Nothing to do.
 - ERROR `the first set was not loaded`: the first set on a new volume did not
   load; check Dovecot's log. The agent does not reload it again until G
-  changes or the agent restarts; a Dovecot restart that loads it is seen.
+  changes or the agent restarts; a Dovecot restart that loads it is seen. A
+  new G writes and reloads its own set.
 - ERROR `a configuration the agent did not write is loaded`, `an unknown
   configuration stays loaded after a reload` or `a restart loaded the
   rolled-back set while the pointer names another`, followed by `agent

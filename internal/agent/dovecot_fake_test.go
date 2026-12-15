@@ -107,12 +107,17 @@ func (f *fakeDovecot) Start() {
 	f.newGeneration()
 }
 
-func (f *fakeDovecot) Stop() { f.mu.Lock(); f.up = false; f.mu.Unlock() }
+// Stop stops the container; reloads it still held are lost.
+func (f *fakeDovecot) Stop() { f.mu.Lock(); f.up, f.heldConf = false, nil; f.mu.Unlock() }
 
 // Deliver applies the held reloads.
 func (f *fakeDovecot) Deliver() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.deliverLocked()
+}
+
+func (f *fakeDovecot) deliverLocked() {
 	for _, raw := range f.heldConf {
 		if f.loadConf(raw) {
 			f.newGeneration()
@@ -232,8 +237,13 @@ func (c fakeClient) Reload(context.Context) error {
 	switch {
 	case f.hold:
 		f.heldConf = append(f.heldConf, raw)
-	case !f.refuse && f.loadConf(raw):
-		f.newGeneration()
+	default:
+		// Dovecot handles reloads in order: earlier held ones finish
+		// before this one.
+		f.deliverLocked()
+		if !f.refuse && f.loadConf(raw) {
+			f.newGeneration()
+		}
 	}
 	err := f.reloadErr
 	f.record("reload")

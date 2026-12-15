@@ -414,3 +414,56 @@ func TestJournalV2MembersMonotone(t *testing.T) {
 		t.Fatalf("Dovecot apply record dropped: %v", e)
 	}
 }
+
+// TestJournalPublished: `published` is never cleared by an update, and a v2
+// journal written before the field existed opens with its staged volumes
+// published (saved once). Counter-proof rows: dropping the Update rule
+// fails cleared; no default on decode fails pre-field.
+func TestJournalPublished(t *testing.T) {
+	p := journalDir(t)
+	j, e := OpenJournal(p, strings.Repeat("ab", 16), 2)
+	if e != nil {
+		t.Fatal(e)
+	}
+	s := j.State()
+	s.HighestGeneration = 5
+	s.Volumes[EdgeGate] = Progress{Reserved: 5, Staged: true, Published: true}
+	s.Volumes[StoreGate] = Progress{Reserved: 3}
+	if e := j.Update(s); e != nil {
+		t.Fatal(e)
+	}
+	t.Run("cleared", func(t *testing.T) {
+		s := j.State()
+		s.Volumes[EdgeGate] = Progress{Reserved: 6}
+		if e := j.Update(s); !errors.Is(e, ErrRecovery) {
+			t.Fatalf("published cleared: %v", e)
+		}
+	})
+	_ = j.Close()
+	t.Run("pre-field", func(t *testing.T) {
+		path := filepath.Join(p, "journal.json")
+		raw, e := os.ReadFile(path)
+		if e != nil {
+			t.Fatal(e)
+		}
+		old := bytes.ReplaceAll(raw, []byte(`,"published":true`), nil)
+		if bytes.Equal(old, raw) {
+			t.Fatal("no published field to strip")
+		}
+		if e := os.WriteFile(path, old, 0o600); e != nil {
+			t.Fatal(e)
+		}
+		j, e := OpenJournal(p, strings.Repeat("ab", 16), 2)
+		if e != nil {
+			t.Fatalf("a v2 journal before published refused: %v", e)
+		}
+		got := j.State()
+		_ = j.Close()
+		if !got.Volumes[EdgeGate].Published || got.Volumes[StoreGate].Published {
+			t.Fatalf("published defaults: %+v", got.Volumes)
+		}
+		if saved, _ := os.ReadFile(path); !bytes.Equal(saved, raw) {
+			t.Fatalf("the default was not saved: %s", saved)
+		}
+	})
+}

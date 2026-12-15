@@ -173,6 +173,9 @@ type apply struct {
 	doneRun bool
 	// refused: this pass's poll saw the refusal (rollback, not a resume).
 	refused bool
+	// unloaded: the record is a first apply of another digest that was
+	// never loaded; decide applies afresh, with no previous set.
+	unloaded bool
 }
 
 func (p *apply) set(code, cause string, healthy bool) {
@@ -268,7 +271,27 @@ func (a *Agent) dovecotStep(ctx context.Context, v Volume, m dovecotset.Material
 	}
 	rec, has := a.journal.State().Dovecot[v]
 	p := &apply{a: a, v: v, role: role, vol: vol, api: api, mem: mem, rec: rec, has: has, want: want, g: g, onDone: onDone}
-	if has && rec.Phase != PhaseObserved && rec.Previous == 0 && mem.failed == want && mem.failedG == g {
+	if has && (rec.Phase == PhasePointerWritten || rec.Phase == PhaseReloadSent) && rec.Previous == 0 && rec.SetSHA256 != want {
+		// A first apply of another digest (an earlier G) that was not
+		// observed: probe it once; unless Dovecot shows it, the new
+		// material is a fresh first apply, not a reload of the old set.
+		gr, gerr := a.greeting(ctx, v)
+		switch p.classify(gr, gerr) {
+		case outTarget:
+			if err := p.observed(gr, gr.Start != p.rec.Start); err != nil {
+				return err
+			}
+		case outFailed:
+			// An earlier unloaded first set of the agent's, loaded late.
+			if err := p.commitForward(ctx); err != nil {
+				return err
+			}
+		default:
+			p.unloaded = true
+		}
+		return p.decide(ctx, m, t)
+	}
+	if has && rec.Phase != PhaseObserved && rec.Previous == 0 && rec.SetSHA256 == want && mem.failed == want && mem.failedG == g {
 		// A first apply that was not loaded is pinned like a refused set:
 		// no reload until G changes or the agent restarts. Its pointer
 		// stays, so a Dovecot restart may load it: only the probe runs.
@@ -299,13 +322,13 @@ func (p *apply) decide(ctx context.Context, m dovecotset.Material, t dovecotset.
 			return err
 		}
 	}
-	loaded := p.has && hasPtr && ptr.Set == p.rec.Set && ptr.Marker == p.rec.Marker
+	loaded := !p.unloaded && p.has && hasPtr && ptr.Set == p.rec.Set && ptr.Marker == p.rec.Marker
 	if loaded && p.rec.FailedSet != 0 {
 		// Late acceptance (design 5): a reload delivered after the rollback
 		// loaded the rolled-back set; the pointer moves forward to it.
 		g, gerr := p.a.greeting(ctx, p.v)
 		if p.classify(g, gerr) == outFailed {
-			if gerr != nil || g.Start != p.rec.Start {
+			if p.rec.Previous != 0 && (gerr != nil || g.Start != p.rec.Start) {
 				p.a.log().Error("dovecot: a restart loaded the rolled-back set while the pointer names another", "volume", p.v)
 				return ErrRecovery
 			}
@@ -353,13 +376,19 @@ func (p *apply) decide(ctx context.Context, m dovecotset.Material, t dovecotset.
 	// the only candidate.
 	var prev uint64
 	var prevMarker string
+	var failed uint64
+	var failedMarker string
 	keep := []uint64{}
 	switch {
 	case p.has && p.rec.Phase == PhaseObserved:
 		prev, prevMarker = p.rec.Set, p.rec.Marker
 		keep = append(keep, p.rec.Set)
-	case hasPtr:
+	case hasPtr && !p.unloaded:
 		prev, prevMarker = ptr.Set, ptr.Marker
+	case p.unloaded && hasPtr && ptr.Set == p.rec.Set && ptr.Marker == p.rec.Marker:
+		// The unloaded first set stays as the failed set: a reload of it
+		// still held by Dovecot may load it late (commit forward).
+		failed, failedMarker = ptr.Set, ptr.Marker
 	}
 	// Prune every set but the pointer's and the observed one; a failed set
 	// goes now, so its marker becomes unknown.
@@ -383,7 +412,7 @@ func (p *apply) decide(ctx context.Context, m dovecotset.Material, t dovecotset.
 		return err
 	}
 	// Step 3.
-	p.rec = DovecotProgress{Target: p.g, Set: seq, SetSHA256: p.want, Marker: marker, Start: p.rec.Start, Previous: prev, PreviousMarker: prevMarker, AnvilPID: p.rec.AnvilPID, Phase: PhaseSetWritten}
+	p.rec = DovecotProgress{Target: p.g, Set: seq, SetSHA256: p.want, Marker: marker, Start: p.rec.Start, Previous: prev, PreviousMarker: prevMarker, FailedSet: failed, FailedMarker: failedMarker, AnvilPID: p.rec.AnvilPID, Phase: PhaseSetWritten}
 	if err := p.save(); err != nil {
 		return err
 	}
@@ -512,7 +541,9 @@ func (p *apply) probe(ctx context.Context, reloaded bool) error {
 		// pointer, but the disk now names the target, so reload.
 		return p.reload(ctx, reloaded)
 	case outFailed:
-		if same {
+		if same || p.rec.Previous == 0 {
+			// With no previous set the failed set is an earlier first
+			// apply of the agent's, whatever S loaded it.
 			return p.commitForward(ctx)
 		}
 		ptr, hasPtr, err := p.pointer()
@@ -592,7 +623,7 @@ func (p *apply) poll(ctx context.Context, unknown bool) error {
 		if last == outTarget {
 			return p.observed(g, err == nil && g.Start != p.rec.Start)
 		}
-		if last == outFailed && err == nil && g.Start == p.rec.Start {
+		if last == outFailed && (p.rec.Previous == 0 || err == nil && g.Start == p.rec.Start) {
 			return p.commitForward(ctx)
 		}
 		if !p.a.now().Before(deadline) {
@@ -608,8 +639,12 @@ func (p *apply) poll(ctx context.Context, unknown bool) error {
 		// Refused: Dovecot stays on the old generation (design 5).
 		return p.rollback(ctx)
 	case p.rec.Previous == 0 && last != outNone:
-		// A first apply has no previous set: the pointer stays.
-		p.mem.failed, p.mem.failedG = p.want, p.g
+		// A first apply has no previous set: the pointer stays. Only the
+		// attempted digest is pinned (a resumed attempt of an earlier G
+		// pins nothing for the current one).
+		if p.rec.SetSHA256 == p.want {
+			p.mem.failed, p.mem.failedG = p.want, p.g
+		}
 		p.a.log().Error("dovecot: the first set was not loaded", "volume", p.v)
 		p.set(DovecotApplyFailed, "the first set was not loaded", false)
 		return nil

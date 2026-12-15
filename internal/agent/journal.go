@@ -247,6 +247,7 @@ func OpenJournal(dir string, deploymentID string, serverID int64) (*Journal, err
 // version 2 journal. Internally generated canonical JSON makes unknown,
 // duplicate, missing, null and trailing members unambiguously invalid,
 // including nested ones. Version 1 is upgraded: the new members start empty.
+// The bool reports a state changed on decode, saved before anything runs.
 func decodeJournal(raw []byte) (State, bool, error) {
 	var head struct {
 		Version int `json:"version"`
@@ -276,13 +277,28 @@ func decodeJournal(raw []byte) (State, bool, error) {
 		return s, true, nil
 	case JournalVersion:
 		var s State
-		if json.Unmarshal(raw, &s) != nil || validate(s) != nil {
+		if json.Unmarshal(raw, &s) != nil {
 			return State{}, false, ErrRecovery
 		}
 		if canonical, _ := json.Marshal(s); !bytes.Equal(raw, canonical) {
 			return State{}, false, ErrRecovery
 		}
-		return s, false, nil
+		// A v2 journal written before `published` existed (a development
+		// build of main) has staged volumes without it: a staged volume
+		// had a completed write, so it counts as published. The default is
+		// saved once on open.
+		defaulted := false
+		for v, p := range s.Volumes {
+			if p.Staged && !p.Published {
+				p.Published = true
+				s.Volumes[v] = p
+				defaulted = true
+			}
+		}
+		if validate(s) != nil {
+			return State{}, false, ErrRecovery
+		}
+		return s, defaulted, nil
 	}
 	return State{}, false, ErrRecovery
 }

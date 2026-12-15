@@ -97,7 +97,8 @@ Each gate writer reserves `max(on-volume+1,reserved+1,G)` before writing, retain
 existing pending-marker protocol, and writes generation last. A corrupt counter
 refuses immediately, and so does a missing one on a volume that had a completed
 publication (the journal's `published`, kept once set; a v1 journal's reserved
-volumes count as published): that volume was wiped. A reservation whose first
+volumes and a staged volume of a v2 journal written before the field count as
+published, saved once on open): that volume was wiped. A reservation whose first
 write never completed (a read-only volume) retries on a pristine volume with a
 number above it; any leftover of an interrupted write still refuses for operator
 recovery. Gate observation requires
@@ -245,7 +246,12 @@ After the 10 s bound: the previous marker with the same S means refused (the
 pointer is rolled back, the failed set kept, its digest not retried until G
 changes or the agent restarts); a first apply has no previous set and stays
 `apply_failed`, pinned the same way: its pointer stays, so later passes only
-probe (a Dovecot restart that loads it is observed) and never reload it. S
+probe (a Dovecot restart that loads it is observed) and never reload it.
+Only the attempted digest is pinned. A new G after a first apply that was not
+loaded probes it once; unless Dovecot shows it, the new material is a fresh
+first apply (a new set, still no previous set), not a reload of the old one.
+The old set stays as its failed set: with no previous set, any later load of
+it (a delayed reload, whatever S) is the agent's own and commits forward. S
 is the one read right before the Reload: the store journals the current S
 in the reload decision and on passes with nothing to apply (the edge with
 its anvil baseline), so a store restart since the last observation is not
