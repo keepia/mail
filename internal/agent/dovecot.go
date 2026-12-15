@@ -888,10 +888,15 @@ func (p *apply) allowed(ctx context.Context) (bool, error) {
 		p.set(DovecotDeferred, "session state unknown: "+st.cause, true)
 		return false, nil //nolint:nilerr // an unknown state defers the normal reload; it is a state, not an error of the pass.
 	}
-	if err := p.anvilBaseline(start, st.anvil); err != nil {
+	// Without an S (no Keepia greeting: no set of ours is loaded, so no
+	// kick of ours can be lost) a Dovecot restart and an anvil restart
+	// look alike; the anvil guard needs an S.
+	if start == "" {
+		p.mem.anvilS = ""
+	} else if err := p.anvilBaseline(start, st.anvil); err != nil {
 		return false, err
 	}
-	if p.mem.anvilS == start {
+	if start != "" && p.mem.anvilS == start {
 		p.set(DovecotDeferred, causeAnvilRestarted, false)
 		return false, nil
 	}

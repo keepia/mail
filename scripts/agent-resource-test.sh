@@ -105,9 +105,10 @@ for role in edge store; do
  docker start "$name" >/dev/null
 done
 create_agent() {
- # The refusal phase makes the edge gate's material read-only: the edge
- # gate is written before the replica (D1 order), so a refused output
- # publishes nothing and keeps G pending.
+ # The refusal phase makes the edge gate's material read-only: its first
+ # write fails after the store outputs (D1 order), so the edge gate, the
+ # replica and the edge Dovecot step are withheld and G stays pending; the
+ # cancel phase retries the reserved, never-published edge gate.
  local phase=$1 edge_gate_mode=rw
  [ "$phase" != refusal ] || edge_gate_mode=ro
  agent="$agent_prefix-worker-$phase"

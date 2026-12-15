@@ -420,7 +420,9 @@ func (a *Agent) preflightOutputs() error {
 			if e == nil {
 				raw, readErr := d.Read("generation", 20, 0444)
 				if errors.Is(readErr, fs.ErrNotExist) {
-					if a.journal.State().Volumes[v].Reserved > 0 {
+					// Wiped only if a write reached it: a first write that
+					// failed (read-only) leaves a reservation and retries.
+					if p := a.journal.State().Volumes[v]; p.Reserved > 0 && p.Published {
 						e = ErrRecovery
 					}
 				} else if readErr != nil {
@@ -627,15 +629,15 @@ func (a *Agent) publishGate(ctx context.Context, c *candidate, v Volume) error {
 	var n uint64
 	var e error
 	if v == StoreGate {
-		n, e = gatebundle.WriteWithFloor(a.cfg.Volumes[v], c.gateBundle, p.Reserved, c.manifest.Generation, reserve)
+		n, e = gatebundle.WriteWithFloorState(a.cfg.Volumes[v], c.gateBundle, p.Reserved, p.Published, c.manifest.Generation, reserve)
 	} else {
-		n, e = gatebundle.PublishWithFloor(a.cfg.Volumes[v], "egress.json", c.routes, p.Reserved, c.manifest.Generation, reserve)
+		n, e = gatebundle.PublishWithFloorState(a.cfg.Volumes[v], "egress.json", c.routes, p.Reserved, p.Published, c.manifest.Generation, reserve)
 	}
 	if e != nil {
 		return ErrRecovery
 	}
 	s = a.journal.State()
-	s.Volumes[v] = Progress{Reserved: n, Staged: true}
+	s.Volumes[v] = Progress{Reserved: n, Staged: true, Published: true}
 	if a.journal.Update(s) != nil {
 		return ErrRecovery
 	}
@@ -706,7 +708,7 @@ func (a *Agent) reserveWritten(v Volume) error {
 func (a *Agent) finishWritten(v Volume) error {
 	s := a.journal.State()
 	p := s.Volumes[v]
-	p.Staged = true
+	p.Staged, p.Published = true, true
 	s.Volumes[v] = p
 	return a.journal.Update(s)
 }

@@ -59,6 +59,10 @@ type Progress struct {
 	Reserved uint64 `json:"reserved"`
 	Staged   bool   `json:"staged"`
 	Applied  bool   `json:"applied"`
+	// Published: a write reached this volume once. Only then does a missing
+	// generation file mean a wiped volume; a reservation whose first write
+	// failed (a read-only volume) retries.
+	Published bool `json:"published,omitempty"`
 }
 
 // JournalVersion is the journal schema. Version 1 is upgraded once on open;
@@ -260,6 +264,12 @@ func decodeJournal(raw []byte) (State, bool, error) {
 			return State{}, false, ErrRecovery
 		}
 		s := State{Version: JournalVersion, DeploymentID: o.DeploymentID, ServerID: o.ServerID, HighestGeneration: o.HighestGeneration, Digests: o.Digests, NonemptyHistory: o.NonemptyHistory, PendingGeneration: o.PendingGeneration, Volumes: o.Volumes, Trust: o.Trust, Certificates: o.Certificates, ErrorCode: o.ErrorCode, Dovecot: map[Volume]DovecotProgress{}, Floors: map[string]Floor{}}
+		// Version 1 did not record publication: every reserved volume
+		// counts as published, so wipe detection stays.
+		for v, p := range s.Volumes {
+			p.Published = true
+			s.Volumes[v] = p
+		}
 		if validate(s) != nil {
 			return State{}, false, ErrRecovery
 		}
@@ -323,7 +333,7 @@ func (j *Journal) Update(s State) error {
 		return ErrRecovery
 	}
 	for v, p := range o.Volumes {
-		if s.Volumes[v].Reserved < p.Reserved {
+		if s.Volumes[v].Reserved < p.Reserved || (p.Published && !s.Volumes[v].Published) {
 			return ErrRecovery
 		}
 	}
@@ -397,7 +407,7 @@ func validate(s State) error {
 		return ErrRecovery
 	}
 	for v, p := range s.Volumes {
-		if !slices.Contains(volumes, v) || p.Reserved == 0 || p.Reserved > gatebundle.MaxGeneration || (p.Applied && (!p.Staged || v == Postfix || v == Unbound)) {
+		if !slices.Contains(volumes, v) || p.Reserved == 0 || p.Reserved > gatebundle.MaxGeneration || (p.Applied && (!p.Staged || v == Postfix || v == Unbound)) || (p.Staged && !p.Published) {
 			return ErrRecovery
 		}
 	}

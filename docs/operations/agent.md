@@ -48,7 +48,10 @@ not built yet).
 `agent journal recovery required` means a durable identity/list/G/counter or file
 invariant failed. Preserve both identity and journal and the role volumes. Do not
 remove markers, reset counters, rewrite a lower control G as a higher value, or
-restore only selected files to make the error disappear. A lower restored control
+restore only selected files to make the error disappear. A gate volume that had
+a publication and lost its `generation` file counts as wiped; a gate whose first
+write failed (for example a read-only volume) is not wiped and retries once it is
+writable. A lower restored control
 publication remains refused even after agent restart. Recovery of a simultaneous
 control and agent disk rollback is not claimed.
 

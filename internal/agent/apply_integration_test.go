@@ -226,3 +226,43 @@ func TestUsersMtimeRaise(t *testing.T) {
 		t.Fatalf("users mtime %v, want now %v", got, f.clock.Now())
 	}
 }
+
+// TestFailedFirstGateWriteRetries: a reservation whose first write never
+// reached the volume (a read-only edge gate, scripts/agent-resource-test.sh)
+// retries once the volume is writable; a volume that had a publication and
+// lost its counter is still a wiped volume (recovery).
+// Counter-proof rows: treating every reservation as published fails
+// first-write; dropping wipe detection fails wiped.
+func TestFailedFirstGateWriteRetries(t *testing.T) {
+	t.Run("first-write", func(t *testing.T) {
+		f := newProducerFixture(t)
+		must(t, f.a.transport.bootstrap(f.ctx))
+		must(t, f.a.openJournal())
+		must(t, f.a.ensureCertificates(f.ctx))
+		// The state a failed first write leaves: the number reserved and
+		// journaled, nothing on the volume.
+		must(t, f.a.journal.Reserve(EdgeGate, 5))
+		f.publish()
+		if e := f.a.Reconcile(f.ctx); !errors.Is(e, ErrNotReady) {
+			t.Fatal("a reservation without a publication blocked the retry:", e)
+		}
+		s := f.a.journal.State()
+		if p := s.Volumes[EdgeGate]; s.PendingGeneration != 0 || p.Reserved <= 5 || !p.Published {
+			t.Fatalf("edge gate after the retry: %+v pending %d", p, s.PendingGeneration)
+		}
+	})
+	t.Run("wiped", func(t *testing.T) {
+		f := newProducerFixture(t)
+		f.provision()
+		dir := f.cfg.Volumes[EdgeGate]
+		for _, name := range []string{"generation", "egress.json"} {
+			must(t, os.Remove(filepath.Join(dir, name)))
+		}
+		must(t, f.st.SetStoreState(f.ctx, f.cfg.Name+".store.keepia.internal", "active"))
+		addMailbox(t, f, "wiped.test", "w1")
+		f.publish()
+		if e := f.a.Reconcile(f.ctx); !errors.Is(e, ErrRecovery) {
+			t.Fatal("a wiped edge gate after a publication did not stop the agent:", e)
+		}
+	})
+}

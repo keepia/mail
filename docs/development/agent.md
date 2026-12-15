@@ -94,8 +94,13 @@ This is ordinary input-file lifecycle, not page-cache advice or peak manipulatio
 
 The journal durably accepts G/digests/trust/nonempty history before publication.
 Each gate writer reserves `max(on-volume+1,reserved+1,G)` before writing, retains the
-existing pending-marker protocol, and writes generation last. Missing/corrupt
-counters beside prior reservations refuse immediately. Gate observation requires
+existing pending-marker protocol, and writes generation last. A corrupt counter
+refuses immediately, and so does a missing one on a volume that had a completed
+publication (the journal's `published`, kept once set; a v1 journal's reserved
+volumes count as published): that volume was wiped. A reservation whose first
+write never completed (a read-only volume) retries on a pristine volume with a
+number above it; any leftover of an interrupted write still refuses for operator
+recovery. Gate observation requires
 ready, exact local counter, role and applied material/routes digest. The edge
 replica is not exposed until its route target is observed. Identical complete G
 performs no new output writes; an interrupted target resumes from durable progress.
@@ -245,7 +250,10 @@ is the one read right before the Reload: the store journals the current S
 in the reload decision and on passes with nothing to apply (the edge with
 its anvil baseline), so a store restart since the last observation is not
 mistaken for a new S. No greeting in the reload decision means no decision
-(`pending`).
+(`pending`). A greeting without the Keepia marker (no keepia.conf loaded, so
+no set of ours) is an answer with no S: the decision goes on, but without the
+anvil guard, which needs an S to tell an anvil restart from a Dovecot restart
+(no set of ours means no kick of ours to lose).
 
 | Crash after | Resume |
 |---|---|
@@ -268,7 +276,8 @@ of `who`, `processStatus` or `reload` by the allowlist and 401 are logged at
 ERROR once and make the role unhealthy; on the edge `who` and `processStatus`
 are probed at start and after every new S even with nothing pending. On both
 roles a new S clears a persistent cause (the role is healthy again) until a
-probe or a reload sees it again. The
+probe or a reload sees it again; a cause recorded without a greeting (no S)
+clears on the next greeting. The
 store has no kick and no budget.
 
 **Flags:** `--edge-dovecot-api` and `--store-dovecot-api` (default
@@ -448,7 +457,7 @@ second partial response is cancelled by SIGTERM only after an observer has seen
 private staging-file progress. A separate RO shared Loader must still load the
 preceding exact producer G/bytes/signed CRL. The third process resumes, advances G
 and both gate counters, and the shared consumer verifies the final maximum object.
-The refusal phase proves RO write refusal/retry: the edge gate's material is read-only, and since the edge gate is written before the replica, nothing is published and G stays pending; injected fsync-error semantics
+The refusal phase proves RO write refusal/retry: the edge gate's material is read-only, so its first write fails after the store gate, the store's data and the store Dovecot step; the edge gate, the replica and the edge Dovecot step are withheld and G stays pending. The next phase retries the reserved edge gate on its now writable, still pristine volume; injected fsync-error semantics
 remain focused-test evidence rather than a claimed native kernel fault injection.
 
 The controller fixture receives the resolved Compose control GOMEMLIMIT from its

@@ -995,7 +995,8 @@ crash tables: `docs/development/agent.md`, "Dovecot apply".
   never loaded, so it cannot trigger the key promotion early. A probe that
   login processes do not serve is a handoff to part 4b and #44. No greeting
   means no decision (`pending`): S, the anvil baseline and the persistent
-  causes need it.
+  causes need it. A greeting without the Keepia marker (no set of ours
+  loaded) has no S; the decision then skips the anvil guard.
 - **Normal reloads** (a new set without a need) wait for a known edge
   state: `who`, then `processStatus` (`imap-login`, `pop3-login`, `anvil`);
   a session whose login pid is not a current login pid belongs to an old
