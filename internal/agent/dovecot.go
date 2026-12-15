@@ -171,6 +171,8 @@ type apply struct {
 	// doneRun: onDone ran in this pass (a resume and the no-op check of
 	// the same pass call done twice).
 	doneRun bool
+	// refused: this pass's poll saw the refusal (rollback, not a resume).
+	refused bool
 }
 
 func (p *apply) set(code, cause string, healthy bool) {
@@ -280,6 +282,16 @@ func (p *apply) decide(ctx context.Context, m dovecotset.Material, t dovecotset.
 	ptr, hasPtr, err := p.pointer()
 	if err != nil {
 		return err
+	}
+	if p.has && p.rec.FailedSet != 0 && hasPtr && ptr.Set == p.rec.FailedSet && ptr.Marker == p.rec.FailedMarker {
+		// A late acceptance's rename without its journal (a crash after the
+		// rename in this function or in probe): finish the commit forward.
+		if err := p.commitForward(ctx); err != nil {
+			return err
+		}
+		if ptr, hasPtr, err = p.pointer(); err != nil {
+			return err
+		}
 	}
 	loaded := p.has && hasPtr && ptr.Set == p.rec.Set && ptr.Marker == p.rec.Marker
 	if loaded && p.rec.FailedSet != 0 {
@@ -512,16 +524,7 @@ func (p *apply) reload(ctx context.Context, unknown bool) error {
 		return err
 	}
 	if !ok {
-		if p.rec.Previous == 0 || p.rec.Set == p.rec.Previous {
-			return nil // a first apply has nothing to roll back to
-		}
-		if err := p.writePointer(p.rec.Previous, p.rec.PreviousMarker); err != nil {
-			return err
-		}
-		if err := p.a.step(p.v, "deferral-rollback"); err != nil {
-			return err
-		}
-		return p.deferredBack()
+		return p.deferralRollback()
 	}
 	// Seam for 4b: a need reload kicks the old generation's (user, IP)
 	// pairs here, right before the snapshot and Reload.
@@ -542,7 +545,9 @@ func (p *apply) reload(ctx context.Context, unknown bool) error {
 			start = g.Start
 		}
 		p.persistent("reload refused by the doveadm API ("+errText(err)+"): restart "+string(p.v)+" Dovecot or fix its allowlist", start)
-		return nil
+		// Dovecot never loaded T: the pointer goes back to P in this pass,
+		// without a reload, as for a deferral.
+		return p.deferralRollback()
 	}
 	// A timeout or a protocol error still polls: only the marker decides.
 	return p.poll(ctx, unknown)
@@ -609,6 +614,7 @@ func (p *apply) rollback(ctx context.Context) error {
 	if err := p.a.step(p.v, "rollback-pointer"); err != nil {
 		return err
 	}
+	p.refused = true
 	return p.rolledBack(ctx)
 }
 
@@ -627,7 +633,9 @@ func (p *apply) rolledBack(ctx context.Context) error {
 	if err := p.save(); err != nil {
 		return err
 	}
-	if attempt == p.want {
+	if p.refused && attempt == p.want {
+		// Only a refusal seen by this pass's poll pins the digest; a resumed
+		// rollback may have been a deferral (design 4, crash table).
 		p.mem.failed, p.mem.failedG = p.want, p.g
 	}
 	p.a.log().Error("dovecot: the new set was refused; the previous configuration stays", "volume", p.v)
@@ -639,6 +647,21 @@ func (p *apply) rolledBack(ctx context.Context) error {
 	}
 	p.set(DovecotApplyFailed, "the new set was refused; the previous configuration stays", false)
 	return nil
+}
+
+// deferralRollback writes the previous keepia.conf byte for byte without a
+// reload: the reload is not allowed now, or the API refused it.
+func (p *apply) deferralRollback() error {
+	if p.rec.Previous == 0 || p.rec.Set == p.rec.Previous {
+		return nil // a first apply has nothing to roll back to
+	}
+	if err := p.writePointer(p.rec.Previous, p.rec.PreviousMarker); err != nil {
+		return err
+	}
+	if err := p.a.step(p.v, "deferral-rollback"); err != nil {
+		return err
+	}
+	return p.deferredBack()
 }
 
 // deferredBack journals a deferral rollback: observed at P, no failed set.
@@ -654,7 +677,7 @@ func (p *apply) deferredBack() error {
 	if err := p.save(); err != nil {
 		return err
 	}
-	if p.mem.status.Code != DovecotDeferred {
+	if p.mem.status.Code != DovecotDeferred && p.mem.persistent == "" {
 		p.set(DovecotDeferred, "the reload is no longer allowed", p.mem.status.Healthy)
 	}
 	return nil
@@ -903,14 +926,21 @@ func (p *apply) loginPIDs(ctx context.Context) []int {
 
 // probePersistent probes who and processStatus once at start and after every
 // new S (design 6), so an allowlist refusal is loud even when no reload is
-// pending. The store's allowlist has only reload, which cannot be probed.
+// pending. The store's allowlist has only reload, which cannot be probed; on
+// both roles a new S clears a persistent cause until it reappears.
 func (p *apply) probePersistent(ctx context.Context) error {
-	if p.v != EdgeDovecot {
-		return nil
-	}
 	g, err := p.a.greeting(ctx, p.v)
-	if err != nil || g.Start == p.mem.probedS {
+	if err != nil {
 		return nil //nolint:nilerr // no greeting: nothing to probe now; the next pass probes again.
+	}
+	if p.mem.persistent != "" && g.Start != p.mem.persistentS {
+		// A new S (a restart or a fixed allowlist): the cause is probed
+		// again; until it reappears the loaded set counts as applied.
+		p.mem.persistent, p.mem.persistentS = "", ""
+		p.set(DovecotApplied, "", true)
+	}
+	if p.v != EdgeDovecot || g.Start == p.mem.probedS {
+		return nil
 	}
 	p.mem.probedS = g.Start
 	st, err := p.classifySessions(ctx)

@@ -325,6 +325,9 @@ type applyFixture struct {
 	logs    *logBuffer
 	crashAt string
 	done    int
+	// loadedEdge is the edge set classifierFixture applied first.
+	loadedEdge  dovecotset.Material
+	loadedTrust dovecotset.Trust
 }
 
 var errCrash = errors.New("injected crash")

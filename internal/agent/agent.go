@@ -676,8 +676,8 @@ func (a *Agent) publishStoreData() error {
 			// Unchanged bytes are not rewritten.
 		case e == nil || errors.Is(e, fs.ErrNotExist):
 			at := a.now()
-			if e == nil && !at.After(mtime) {
-				at = mtime.Add(time.Second)
+			if e == nil && at.Before(mtime.Add(time.Second)) {
+				at = mtime.Add(time.Second) // max(now, previous + 1 s)
 			}
 			if d.CopyFromAt(f.name, a.staging, f.stage, 8<<20, 0600, 0440, at) != nil {
 				return ErrRecovery

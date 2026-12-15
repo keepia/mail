@@ -258,9 +258,15 @@ func TestApplyAPIKeyImmutable(t *testing.T) {
 	f.g++
 	f.now = f.now.Add(2 * reloadSpacing)
 	m = storeSet(t)
+	p := f.rec()
 	must(t, f.run(m, dovecotset.Trust{}))
-	if f.rec().Phase == PhaseObserved || f.status().Healthy || f.logs.count("restart store-dovecot Dovecot") != 1 {
+	// Dovecot never loaded T: the pointer goes back to P in the same pass
+	// (with the new key), loud and unhealthy.
+	if r := f.rec(); r.Phase != PhaseObserved || r.Set != p.Set || f.status().Healthy || f.status().Code != DovecotApplyFailed || f.logs.count("restart store-dovecot Dovecot") != 1 {
 		t.Fatalf("401 not loud: %+v %+v", f.rec(), f.status())
+	}
+	if ptr, err := dovecotset.ParsePointer(dovecotset.Store, f.pointer()); err != nil || ptr.Set != p.Set || ptr.APIKey == key {
+		t.Fatalf("pointer after the 401: %+v %v", ptr, err)
 	}
 	f.dc.Start()
 	must(t, f.run(m, dovecotset.Trust{}))
@@ -413,8 +419,54 @@ func TestApplyCrash(t *testing.T) {
 			}
 			f.reopen()
 			must(t, f.run(m, dovecotset.Trust{}))
-			if r := f.requireObserved("after " + step); r.Set != p.Set || r.FailedSet != 2 || f.dc.reloads != 1 {
+			// The resumed rollback does not pin the digest (it may have been
+			// a deferral); after the restart the set is tried once more and
+			// refused again.
+			if r := f.requireObserved("after " + step); r.Set != p.Set || r.FailedSet != 3 || f.dc.reloads != 2 || f.status().Code != DovecotApplyFailed {
 				t.Fatalf("rollback resume: %+v reloads %d", r, f.dc.reloads)
+			}
+		})
+	}
+	// The late acceptance's rename, before its journal, from decide and
+	// from the probe; then a refused next G must roll back to the accepted
+	// set, never end in ErrRecovery.
+	for _, from := range []string{"decide", "probe"} {
+		t.Run("commit-forward/"+from, func(t *testing.T) {
+			f := newApplyFixture(t, StoreDovecot)
+			f.first(storeSet(t), dovecotset.Trust{})
+			f.dc.hold = true
+			f.g++
+			late := storeSet(t)
+			must(t, f.run(late, dovecotset.Trust{}))
+			if f.rec().FailedSet != 2 {
+				t.Fatalf("no failed set: %+v", f.rec())
+			}
+			f.dc.hold = false
+			f.dc.Deliver()
+			if from == "probe" {
+				// The rollback record is still in pointer_written: resume
+				// probes and sees the failed marker.
+				r := f.rec()
+				r.Phase = PhasePointerWritten
+				s := f.a.journal.State()
+				s.Dovecot[f.v] = r
+				must(t, f.a.journal.Update(s))
+			}
+			f.crashAt = "commit-forward"
+			if err := f.run(late, dovecotset.Trust{}); !errors.Is(err, errCrash) {
+				t.Fatal(err)
+			}
+			f.reopen()
+			must(t, f.run(late, dovecotset.Trust{}))
+			if r := f.requireObserved("after the commit-forward crash"); r.Set != 2 || r.FailedSet != 0 {
+				t.Fatalf("commit forward not finished: %+v", r)
+			}
+			f.dc.refuse = true
+			f.g++
+			f.now = f.now.Add(2 * reloadSpacing)
+			must(t, f.run(storeSet(t), dovecotset.Trust{}))
+			if r := f.requireObserved("refused next G"); r.Set != 2 || r.FailedSet != 3 {
+				t.Fatalf("refused next G: %+v", r)
 			}
 		})
 	}
@@ -478,6 +530,7 @@ func classifierFixture(t *testing.T) (*applyFixture, edgePKI) {
 	pki := newEdgePKI(t, f.now)
 	m, tr := pki.set(t, f.now)
 	f.first(m, tr)
+	f.loadedEdge, f.loadedTrust = m, tr
 	return f, pki
 }
 
@@ -630,6 +683,37 @@ func TestBudgetPersistentUnknownFailsLoudly(t *testing.T) {
 			t.Fatalf("start probe silent: %+v", f.status())
 		}
 	})
+	t.Run("clears-on-new-start", func(t *testing.T) {
+		f, pki := classifierFixture(t)
+		f.dc.whoErr = &dovecotapi.CommandError{Type: "unAuthorized"}
+		must(t, f.nextEdge(pki))
+		if f.status().Healthy {
+			t.Fatal("refusal not loud")
+		}
+		// Fixed allowlist, Dovecot restarted: a pass with nothing to apply
+		// clears the cause.
+		f.dc.whoErr = nil
+		f.dc.Start()
+		must(t, f.run(f.loadedEdge, f.loadedTrust))
+		if st := f.status(); !st.Healthy || st.Code != DovecotApplied || st.Cause != "" {
+			t.Fatalf("persistent cause kept after a new S: %+v", st)
+		}
+	})
+	t.Run("store-clears-on-new-start", func(t *testing.T) {
+		f := newApplyFixture(t, StoreDovecot)
+		f.first(storeSet(t), dovecotset.Trust{})
+		f.dc.reloadErr = &dovecotapi.CommandError{Type: "unAuthorized"}
+		f.g++
+		m := storeSet(t)
+		must(t, f.run(m, dovecotset.Trust{}))
+		f.dc.reloadErr = nil
+		f.dc.Start()
+		f.now = f.now.Add(2 * reloadSpacing)
+		must(t, f.run(m, dovecotset.Trust{}))
+		if r := f.requireObserved("after the restart"); r.Set == 1 || !f.status().Healthy {
+			t.Fatalf("store cause kept: %+v %+v", r, f.status())
+		}
+	})
 	t.Run("transient", func(t *testing.T) {
 		f, pki := classifierFixture(t)
 		f.dc.whoErr = dovecotapi.ErrUnavailable
@@ -645,7 +729,12 @@ func TestBudgetPersistentUnknownFailsLoudly(t *testing.T) {
 		f.dc.refuse = true
 		f.g++
 		m := storeSet(t)
+		before := f.pointer()
 		must(t, f.run(m, dovecotset.Trust{}))
+		// Same pass: the pointer is P again, byte for byte.
+		if !bytes.Equal(f.pointer(), before) || f.rec().Phase != PhaseObserved {
+			t.Fatalf("refused Reload left T as the pointer: %+v", f.rec())
+		}
 		f.now = f.now.Add(2 * reloadSpacing)
 		must(t, f.run(m, dovecotset.Trust{}))
 		// The pointer goes back to P without a reload (the deferral

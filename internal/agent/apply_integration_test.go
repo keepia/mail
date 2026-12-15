@@ -210,6 +210,15 @@ func TestUsersMtimeRaise(t *testing.T) {
 	if _, got := usersStat(t, f); !got.Equal(ahead.Add(time.Second)) {
 		t.Fatalf("users mtime %v, want %v", got, ahead.Add(time.Second))
 	}
+	// now in (previous, previous + 1 s): previous + 1 s, not now.
+	f.clock.seconds.Add(2 * 3600)
+	recent := f.clock.Now().Add(-500 * time.Millisecond)
+	must(t, os.Chtimes(path, recent, recent))
+	addMailbox(t, f, "first.test", "b2")
+	f.nextG()
+	if _, got := usersStat(t, f); !got.Equal(recent.Add(time.Second)) {
+		t.Fatalf("users mtime %v, want %v (max(now, previous + 1 s))", got, recent.Add(time.Second))
+	}
 	f.clock.seconds.Add(2 * 3600)
 	addMailbox(t, f, "first.test", "c")
 	f.nextG()
