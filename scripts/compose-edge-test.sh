@@ -17,11 +17,20 @@
 #     weight 256, pids 128, GOMAXPROCS, GOMEMLIMIT); inside keepia-edge, edge Dovecot
 #     and edge Postfix (as root, as postfix and as nobody), with each
 #     container's own uid, groups, capabilities and mounts, which sockets
-#     connect, their owners and modes, read-only consumer mounts, and that
-#     every edge Dovecot process keeps group 2526; a wrong password through
-#     edge Dovecot is refused by keepia-edge (AUTHENTICATIONFAILED) and a
-#     valid one verified there; Postfix's user reads the maps; a replica
-#     past its store deadline turns health red, a fresh one green again.
+#     connect, their owners and modes, read-only consumer mounts, and edge
+#     Dovecot's process table (keepia/mail#49: group 2526 on the auth worker
+#     only, no Compose group, edge-vmail and edge-auth-http read-only); each
+#     identity of edge Dovecot's processes replayed (edge-probe -mode
+#     identities: only the auth worker reaches the auth socket, the login
+#     processes get no userdb answer); a wrong password through edge Dovecot
+#     is refused by keepia-edge (AUTHENTICATIONFAILED) and a valid one
+#     verified there (the proxy then cannot start without keepia/mail#2's
+#     TLS material: NO [SERVERBUG] Account is temporarily unavailable.);
+#     Postfix's user reads the maps; after a doveadm reload
+#     edge Dovecot listens exactly as in test 8 and its identities are
+#     replayed again (the reloaded master takes keepia.conf's settings);
+#     a replica past its store
+#     deadline turns health red, a fresh one green again.
 #
 # The probe (tools/edge-probe -mode boundary) is bind-mounted read-only into
 # keepia-edge, edge-dovecot and edge-postfix only, by a test-only Compose
@@ -80,7 +89,7 @@ edge_counter() {
 }
 
 edge_checks() {
-	local v s c got want mounts before edge_addr out ok failed_before=$failed
+	local v s c got want mounts before edge_addr out ok since failed_before=$failed
 	echo "---- test 22: keepia-edge's boundary"
 	declare -A want_mounts=(
 		[edge-replica]="keepia-edge:/var/lib/keepia-edge:false"
@@ -110,8 +119,13 @@ edge_checks() {
 		.HostConfig.NanoCpus, .HostConfig.CpuShares, .HostConfig.PidsLimit, ([.Config.Env[] | select(startswith("GOMAXPROCS=") or startswith("GOMEMLIMIT="))] | sort)]')
 	want='["65532:65532",["2525","2526"],"none",["none"],true,["ALL"],null,["no-new-privileges:true"],402653184,402653184,2000000000,256,128,["GOMAXPROCS=2","GOMEMLIMIT=256MiB"]]'
 	[ "$got" = "$want" ] && pass "test 22: keepia-edge runtime $got" || fail "test 22: keepia-edge runtime $got, want $want"
-	got=$(docker inspect "$(container edge-dovecot)" | jq -c '.[0].HostConfig.GroupAdd')
-	[ "$got" = '["2526"]' ] && pass "test 22: edge-dovecot has the auth group only: $got" || fail "test 22: edge-dovecot GroupAdd $got, want [\"2526\"]"
+	# Edge Dovecot's master runs as root without a Compose group; only its
+	# auth worker gets 2526 (keepia/mail#49). Its two volumes are read-only.
+	got=$(docker inspect "$(container edge-dovecot)" | jq -c --arg p "$project" '.[0] | [.HostConfig.GroupAdd,
+		([.Mounts[] | select(.Name == "\($p)_edge-vmail" or .Name == "\($p)_edge-auth-http") | "\(.Destination):\(.RW)"] | sort)]')
+	want='[null,["/run/keepia-edge-auth:false","/srv/vmail:false"]]'
+	[ "$got" = "$want" ] && pass "test 22: edge-dovecot has no Compose group and read-only edge-vmail and auth mounts: $got" ||
+		fail "test 22: edge-dovecot GroupAdd and mounts $got, want $want"
 	# Through the real chain first, so edge Dovecot's auth workers exist for
 	# the group check below.
 	edge_addr=$(jq -r '.services["edge-dovecot"].networks["edge-private"].ipv4_address' <<<"$config")
@@ -125,10 +139,12 @@ edge_checks() {
 	before=$(edge_counter auth_ok)
 	out=$(client edge-private imap_login "$edge_addr" 143 one@example.test short) || true
 	# Verified at the edge; the store-client TLS material of keepia/mail#2 is
-	# missing, so the proxy to the gate cannot be completed and the login
-	# ends as a temporary failure, never as OK.
-	if [ "$(edge_counter auth_ok)" = $((before + 1)) ] && grep -q '^a NO ' <<<"$out"; then
-		pass "test 22: a valid password through edge-dovecot is verified by keepia-edge: $(grep -m1 '^a ' <<<"$out")"
+	# missing, so the proxy to the gate cannot be set up and Dovecot ends the
+	# login with "NO [SERVERBUG] Account is temporarily unavailable." (its
+	# answer for a proxy it cannot start; the same on main before
+	# keepia/mail#49, both architectures), never OK.
+	if [ "$(edge_counter auth_ok)" = $((before + 1)) ] && grep -q '^a NO \[SERVERBUG\] Account is temporarily unavailable\.' <<<"$out"; then
+		pass "test 22: a valid password through edge-dovecot is verified by keepia-edge; without keepia/mail#2's store TLS material the proxy cannot start: $(grep -m1 '^a ' <<<"$out")"
 	else
 		fail "test 22: a valid password through edge-dovecot: $(tr '\n' ' ' <<<"$out" | cut -c1-300) (auth_ok $before -> $(edge_counter auth_ok))"
 	fi
@@ -150,6 +166,37 @@ edge_checks() {
 		fi
 	done
 	[[ $out == *"maps=EACCES"* ]] || fail "test 22: nobody in edge-postfix was not refused the map socket by its group: $out"
+	# Every identity edge Dovecot's processes run with, replayed by the probe
+	# as root in the container (keepia/mail#49, design 5).
+	if out=$(timeout 60 docker exec "$(container edge-dovecot)" /edge-probe -mode identities -user one@example.test 2>&1); then
+		pass "test 22: edge-dovecot identities: $out"
+	else
+		fail "test 22: edge-dovecot identities: $out"
+	fi
+	# A reload keeps the listeners on the environment address
+	# (import_environment): after it, one login through the reloaded master,
+	# then its log since the reload holds the reload and no error.
+	c=$(container edge-dovecot)
+	since=$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)
+	if out=$(timeout 30 docker exec "$c" doveadm reload 2>&1); then
+		out=$(client edge-private imap_login "$edge_addr" 143 one@example.test wrong-password) || true
+		out=$(docker logs --since "$since" "$c" 2>&1)
+		if [[ $out == *'SIGHUP received - reloading configuration'* && $out != *'Error:'* && $out != *'Fatal:'* ]]; then
+			pass "test 22: edge-dovecot reloaded without an error"
+		else
+			fail "test 22: edge-dovecot's log after doveadm reload: $(tr '\n' ' ' <<<"$out" | cut -c1-400)"
+		fi
+		check_listeners "test 22 (after doveadm reload)" edge-dovecot
+		# On a reload the master takes its settings from the config process,
+		# which reads the agent's keepia.conf: the identity audit again.
+		if out=$(timeout 60 docker exec "$c" /edge-probe -mode identities -user one@example.test 2>&1); then
+			pass "test 22: edge-dovecot identities after doveadm reload: $out"
+		else
+			fail "test 22: edge-dovecot identities after doveadm reload: $out"
+		fi
+	else
+		fail "test 22: doveadm reload in edge-dovecot: $out"
+	fi
 	# Readiness: past the store deadline health is red, a fresh replica
 	# makes it green again.
 	ok=true

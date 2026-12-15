@@ -302,7 +302,7 @@ The final Keepia image includes that notice and provenance. Explicit checkers
 still validate product bounds before calling the corrected core; neither the
 upstream defective checkers nor generic registry dispatch is a fallback.
 
-The actual pinned Dovecot 2.4.5 image uses libxcrypt 4.4.38's public SHA-crypt
+The mail-dovecot image (Dovecot 2.4.5) uses libxcrypt 4.4.38's public SHA-crypt
 frontend, which accepts at most **511 password bytes**. At 512 and 1024 bytes,
 `doveadm pw` emits `{SCHEME}*0` despite exit status zero and refuses known-valid
 SHA hashes. This is a measured limitation of that image/backend, **not a reduced
@@ -342,7 +342,7 @@ there is no 0.2 fairness/ban guarantee.
 
 ```sh
 go test -race -shuffle=on -count=1 ./internal/edgereplica ./internal/password
-# After CI's existing pinned-image pull, never public network from the test:
+# With the verified mail-dovecot image loaded, never public network from the test:
 sh scripts/edge-password-test.sh
 GOMAXPROCS=2 go test -run '^$' -bench '^BenchmarkVerifyBounds$' \
   -benchtime=3x -count=1 -benchmem ./internal/password
@@ -354,7 +354,7 @@ Fixture generation is excluded. Native architecture, CPU model, Go version,
 GOMAXPROCS and shared-host limitations accompany published results. No
 approximate digest loops or emulated-arm64 timings satisfy this gate.
 The existing native amd64/arm64 Keepia build jobs run the focused benchmark.
-Pinned-image vectors run in an isolated network-none fixture; that is not
+The image vectors run in a network-none fixture container; that is not
 full mail delivery, SASL, Lua, service-permission or production-flow proof.
 
 ## Measured native amd64 verifier cost

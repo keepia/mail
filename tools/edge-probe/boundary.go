@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -30,9 +29,12 @@ var edgeSockets = []edgeSocket{
 
 // boundaryReach is which sockets each service of the template reaches with
 // its own credentials. Every other caller (-service other) reaches none.
+// In edge Dovecot the probe runs as the container's root, which has neither
+// group 2526 nor DAC_OVERRIDE: only the auth workers reach the auth socket
+// (keepia/mail#49; -mode identities replays them).
 var boundaryReach = map[string][]string{
 	"keepia-edge":  {"auth", "maps", "status"},
-	"edge-dovecot": {"auth"},
+	"edge-dovecot": {},
 	"edge-postfix": {"maps"},
 	"other":        {},
 }
@@ -44,8 +46,8 @@ var boundaryReach = map[string][]string{
 // every other must be refused with ENOENT (not mounted) or EACCES (no
 // permission). A consumer's socket directory must be read-only. In
 // keepia-edge the replica directory is read-only and there is no network
-// interface but loopback; in edge Dovecot every process keeps the auth
-// group 2526.
+// interface but loopback; in edge Dovecot only the auth workers have the
+// auth group 2526 (processTable).
 func boundary(s settings) error {
 	reach, ok := boundaryReach[s.service]
 	if !ok {
@@ -90,11 +92,15 @@ func boundary(s settings) error {
 		}
 		report = append(report, "replica=read-only", "interfaces=lo")
 	case "edge-dovecot":
-		n, err := groupsKept(2526)
+		procs, err := readProcs()
 		if err != nil {
 			return err
 		}
-		report = append(report, fmt.Sprintf("processes_with_2526=%d", n))
+		table, err := processTable(procs)
+		if err != nil {
+			return err
+		}
+		report = append(report, table)
 	}
 	groups, _ := os.Getgroups()
 	fmt.Printf("edge boundary service=%s uid=%d gid=%d groups=%v %s\n", s.service, os.Geteuid(), os.Getegid(), groups, strings.Join(report, " "))
@@ -168,46 +174,4 @@ func keepiaEdgeBoundary() error {
 		}
 	}
 	return nil
-}
-
-// groupsKept requires the group in the supplementary groups of every other
-// process in the container (edge Dovecot's master, auth and auth workers,
-// login and LMTP processes) and returns how many there are.
-func groupsKept(gid int) (int, error) {
-	entries, err := os.ReadDir("/proc")
-	if err != nil {
-		return 0, err
-	}
-	self, n, auth := os.Getpid(), 0, 0
-	want := strconv.Itoa(gid)
-	for _, e := range entries {
-		pid, err := strconv.Atoi(e.Name())
-		if err != nil || pid == self {
-			continue
-		}
-		raw, err := os.ReadFile(filepath.Join("/proc", e.Name(), "status")) // #nosec G304 -- a /proc status file of this container
-		if err != nil {
-			continue // the process has exited
-		}
-		name, groups := "", []string{}
-		for _, line := range strings.Split(string(raw), "\n") {
-			if v, ok := strings.CutPrefix(line, "Name:"); ok {
-				name = strings.TrimSpace(v)
-			}
-			if v, ok := strings.CutPrefix(line, "Groups:"); ok {
-				groups = strings.Fields(v)
-			}
-		}
-		if !slices.Contains(groups, want) {
-			return 0, fmt.Errorf("process %d (%s) has the groups %v, without %s", pid, name, groups, want)
-		}
-		if name == "auth" {
-			auth++
-		}
-		n++
-	}
-	if auth == 0 {
-		return 0, errors.New("no Dovecot auth process")
-	}
-	return n, nil
 }

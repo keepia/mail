@@ -174,7 +174,7 @@ func startDovecotWith(t *testing.T, ipc string, lua []byte, config string, group
 	}
 	probe := build(t, ".")
 	p := &dovecotProbe{t: t, name: fmt.Sprintf("keepia-edge-dovecot-%d-%d", os.Getpid(), time.Now().UnixNano())}
-	args := []string{"run", "-d", "--pull", "never", "--name", p.name, "--network", "none", "--cap-drop", "ALL", "--cap-add", "SYS_CHROOT", "--security-opt", "no-new-privileges", "--read-only",
+	args := []string{"run", "-d", "--pull", "never", "--name", p.name, "--network", "none", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--read-only",
 		"--memory", "128m", "--pids-limit", "64", "--user", "1000:1000"}
 	for _, g := range groups {
 		args = append(args, "--group-add", g)
@@ -225,7 +225,7 @@ func waitLog(t *testing.T, name, want string) {
 // requires the exit code (0 ok, 77 refused, 75 temporary failure).
 func (p *dovecotProbe) auth(kind, protocol, user, password string, code int, extra ...string) string {
 	p.t.Helper()
-	args := []string{"exec", p.name, "doveadm", "auth", kind, "-x", "service=" + protocol}
+	args := []string{"exec", "-u", "1000:1000", p.name, "doveadm", "auth", kind, "-x", "service=" + protocol}
 	for _, e := range extra {
 		args = append(args, "-x", e)
 	}

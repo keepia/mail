@@ -32,7 +32,8 @@
 #     the container's planned listeners (protocol, address and port,
 #     want_listen below), and every planned listener is there; so a bind on another of
 #     the container's own addresses fails too (#61). Dovecot has nothing on
-#     8080 or 9090.
+#     8080 or 9090. Test 22 runs the same check (check_listeners) for
+#     edge-dovecot again after a doveadm reload (keepia/mail#49).
 #  9  networks: every network but edge-public is internal, with the gateway
 #     mode isolated; the host has no address in their subnets and cannot
 #     reach rspamd, clamd, olefy or memcached, which a container on the
@@ -44,13 +45,17 @@
 #     form, checked before it runs) and run with no active profile, lists
 #     exactly the subnets this test checks (#66).
 # 10  privileges: CapDrop ALL, exactly the planned CapAdd (Postfix five,
-#     Dovecot SYS_CHROOT, all others none), no-new-privileges, not
-#     privileged, no host network, no Docker socket, the template's
-#     pids_limit; every process runs as a non-zero uid, except Postfix's
-#     master and its launchers. The same for edge-addresses, which also
-#     has no network and a read-only root. edge-postfix's entrypoint is
-#     its image's with the edge address check put in after `tini --`, and
-#     its command is the image's (#66).
+#     edge Dovecot CHOWN KILL SETGID SETUID SYS_CHROOT, all others none),
+#     no-new-privileges, not privileged, no host network, no Docker socket,
+#     the template's pids_limit; every process runs as a non-zero uid,
+#     except Postfix's master and its launchers and edge Dovecot's root set
+#     (keepia/mail#49: tini, dovecot, config; anvil as vmail, the login
+#     processes as dovenull 2527 without group 2526, which only the auth
+#     worker has); edge Dovecot runs read-only, its command is the start
+#     check and its health probe drops to nobody first. The same for
+#     edge-addresses, which also has no network and a read-only root.
+#     edge-postfix's entrypoint is its image's with the edge address check
+#     put in after `tini --`, and its command is the image's (#66).
 # 11  volumes: a user line in store-users and a message over LMTP to
 #     store-dovecot land as a file in the named volume store-mail;
 #     edge-vmail stays empty; no container has an anonymous volume.
@@ -121,8 +126,7 @@ expected_services=(
 # The capabilities each container gets back (#5 plan, test 10).
 declare -A want_caps=(
 	[edge-postfix]="CHOWN DAC_OVERRIDE FOWNER SETGID SETUID"
-	[edge-dovecot]="SYS_CHROOT"
-	[store-dovecot]="SYS_CHROOT"
+	[edge-dovecot]="CHOWN KILL SETGID SETUID SYS_CHROOT"
 )
 
 # The networks each container joins (#5 plan, "Networks"; test 9).
@@ -492,19 +496,21 @@ planned_listeners() {
 gate_mounts
 gate_init || die "gate fixture initialization failed"
 
-echo "---- test 8: listeners (R-BIND-PRIVATE, one planned protocol and address per listener)"
-loop6=$(full6 ::1)
-for s in "${expected_services[@]}"; do
+# check_listeners <test label> <service>: the service's listening sockets
+# are exactly its planned listeners plus loopback (test 8; test 22 after a
+# reload).
+check_listeners() {
+	local t=$1 s=$2 c planned socks n bad seen lo proto addr port key p
 	c=$(container "$s")
-	[ -n "$c" ] || continue
+	[ -n "$c" ] || return 0
 	if [ "$(docker inspect -f '{{.State.Running}}' "$c")" != true ]; then
-		fail "test 8: $s is not running"
-		continue
+		fail "$t: $s is not running"
+		return 0
 	fi
 	mapfile -t planned < <(planned_listeners "$s")
 	if ! socks=$(listeners "$c"); then
-		fail "test 8: could not read the sockets of $s"
-		continue
+		fail "$t: could not read the sockets of $s"
+		return 0
 	fi
 	n=0 bad=0 seen=" " lo=0
 	while read -r proto addr port; do
@@ -524,7 +530,7 @@ for s in "${expected_services[@]}"; do
 		esac
 		case $s:$port in
 		*dovecot:8080 | *dovecot:9090)
-			fail "test 8: $s listens on $proto $addr:$port (the image's HTTP listeners)"
+			fail "$t: $s listens on $proto $addr:$port (the image's HTTP listeners)"
 			bad=$((bad + 1))
 			continue
 			;;
@@ -534,21 +540,27 @@ for s in "${expected_services[@]}"; do
 		if [[ " ${planned[*]} " == *" $key "* ]]; then
 			seen+="$key "
 		else
-			fail "test 8: $s listens on $key, which is not one of its planned listeners [${planned[*]}] nor loopback"
+			fail "$t: $s listens on $key, which is not one of its planned listeners [${planned[*]}] nor loopback"
 			bad=$((bad + 1))
 		fi
 	done <<<"$socks"
 	for p in "${planned[@]}"; do
 		if [[ $seen != *" $p "* ]]; then
-			fail "test 8: $s does not listen on its planned $p"
+			fail "$t: $s does not listen on its planned $p"
 			bad=$((bad + 1))
 		fi
 	done
 	if [ "$n" = 0 ]; then
-		fail "test 8: $s has no listening socket"
+		fail "$t: $s has no listening socket"
 	elif [ "$bad" = 0 ]; then
-		pass "test 8: $s: $n listening sockets: exactly [${planned[*]}], and $lo on loopback"
+		pass "$t: $s: $n listening sockets: exactly [${planned[*]}], and $lo on loopback"
 	fi
+}
+
+echo "---- test 8: listeners (R-BIND-PRIVATE, one planned protocol and address per listener)"
+loop6=$(full6 ::1)
+for s in "${expected_services[@]}"; do
+	check_listeners "test 8" "$s"
 done
 
 # ---- test 9: networks -----------------------------------------------------
@@ -713,6 +725,41 @@ done
 
 # ---- test 10: privileges ----------------------------------------------------
 
+# edge_dovecot_audit <container>: edge Dovecot's privilege split
+# (keepia/mail#49, design 3 and 6): read-only root, the start check as
+# command after tini, the health probe as nobody, root only for tini, the
+# master and config (and the health probe's setpriv for the moment before
+# it drops to nobody, with exactly the probe's arguments), anvil as vmail,
+# the login processes as dovenull 2527 without group 2526, and group 2526 on
+# the auth worker only.
+edge_dovecot_audit() {
+	local c=$1 ok=0 got procs bad
+	got=$(docker inspect "$c" | jq -c '.[0] | {ro: .HostConfig.ReadonlyRootfs, entry: .Config.Entrypoint, cmd: .Config.Cmd,
+		health: (.Config.Healthcheck.Test // [] | .[0:3])}')
+	if [ "$got" != '{"ro":true,"entry":["/usr/bin/tini","--"],"cmd":["/usr/local/bin/keepia-dovecot-start","edge"],"health":["CMD","/usr/bin/setpriv","--reuid=65534"]}' ]; then
+		fail "test 10: edge-dovecot runtime $got, want a read-only root, tini, keepia-dovecot-start edge and the probe as nobody"
+		ok=1
+	fi
+	# docker top reads the host's ps: uid, gid, supplementary groups, comm.
+	procs=$(docker top "$c" -eo pid,uid,gid,supgid,comm,args | awk 'NR > 1 { $1 = ""; print substr($0, 2) }')
+	bad=$(awk '
+		$1 == 0 && $4 == "setpriv" && $5 == "/usr/bin/setpriv" && $6 == "--reuid=65534" && $7 == "--regid=65534" && $8 == "--clear-groups" { next }
+		$1 == 0 && $4 != "tini" && $4 != "dovecot" && $4 != "config" { print "root " $4 }
+		$4 == "anvil" && $1 != 1000 { print "anvil uid " $1 }
+		$4 ~ /-login$/ && ($1 != 2527 || $2 != 2527 || $3 != "2527") { print $4 " " $1 ":" $2 "[" $3 "]" }
+		("," $3 ",") ~ /,2526,/ && !($4 == "auth" && $1 == 1000 && $0 ~ /dovecot\/auth(-worker| -w)/) { print $4 " " $1 " has 2526" }
+		$4 ~ /-login$/ { l++ }
+		$4 == "anvil" { a++ }
+		END { if (l < 1) print "no login process"; if (a != 1) print a + 0 " anvil" }
+	' <<<"$procs" | xargs)
+	if [ -n "$bad" ]; then
+		fail "test 10: edge-dovecot process audit: $bad (processes: $(tr '\n' ';' <<<"$procs"))"
+		ok=1
+	fi
+	[ "$ok" = 0 ] && pass "test 10: edge-dovecot: read-only, tini and keepia-dovecot-start edge, probe as nobody; root only tini, dovecot, config; anvil 1000; logins 2527 without 2526; 2526 only on the auth worker"
+	return "$ok"
+}
+
 echo "---- test 10: privileges"
 for s in "${expected_services[@]}"; do
 	c=$(container "$s")
@@ -769,6 +816,8 @@ for s in "${expected_services[@]}"; do
 			fail "test 10: edge-postfix runs [$extra] as root; only the master and its launchers may"
 			ok=false
 		fi
+	elif [ "$s" = edge-dovecot ]; then
+		edge_dovecot_audit "$c" || ok=false
 	elif [ -n "$root" ]; then
 		fail "test 10: $s runs [$root] as root"
 		ok=false

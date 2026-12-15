@@ -16,18 +16,36 @@ core commit `0cbb641`):
 - the image ships no `dovecot.conf`: the roles mount theirs, and a bare
   `doveadm` runs with `-O` (built-in defaults), as the password
   interoperability test does;
-- no file capabilities: Compose keeps `SYS_CHROOT` only in the bounding set,
-  and nothing chroots (C13);
+- no file capabilities and, since keepia/mail#49, no setuid or setgid file
+  (the build strips the 11 the base image has; `check-install` refuses
+  one). Store Dovecot gets no capability and nothing chroots there (C13);
+  on the edge, C13 ends: a root master with CHOWN KILL SETGID SETUID
+  SYS_CHROOT chroots the login processes ([edge
+  service](edge-service.md#privileges));
 - no Lua module path: `deploy/edge/dovecot/keepia.lua` loads rxi/json.lua and
   the adapter below from their fixed image paths, as the provider fixture
   does;
 - the same uid and gid 1000 (`vmail`) and `VOLUME /srv/vmail`, and
   `/var/lib/dovecot` owned by 1000, so existing `store-mail`, `store-index`,
   `store-users` and `edge-vmail` volumes keep working unchanged;
-- every Dovecot process still runs as uid 1000: a rootless master cannot give
-  the login processes their own uid, drop the auth-socket group or chroot
-  them (accepted risk N18, [edge service](edge-service.md); keepia/mail#49
-  separates them).
+  keepia/mail#49 adds the user `dovenull` (2527) and the groups
+  `keepia-edge-auth` (2526) and `keepia-dovecot-api` (2528), and
+  `/run/dovecot` is 1000:1000 0755 (with 0700 a root master would repair
+  it at start);
+- store Dovecot runs every process as uid 1000 (a rootless master cannot
+  give login processes another uid, drop a group for them or chroot them);
+  edge Dovecot separates them with a root master and the start check
+  `keepia-dovecot-start edge` (keepia/mail#49). What that rests on in
+  2.4.5, measured: anvil kicks a proxied session over the login process's
+  own anvil connection (`anvil-connect-limit`, kick type A; not the
+  `srv.*-login/<pid>` admin socket) only with `client_limit > 1` and
+  `mail_max_userip_connections > 0`, otherwise it signals the pid; a
+  login process gets its anvil connection before it drops privileges, and
+  anvil takes the pid in a `CONNECT` on that shared pipe without checking
+  it, so a login process can name any pid; and when the signal fails
+  (anvil as vmail) anvil panics (upstream defect, avoided by the
+  high-performance login mode). The residual is accepted risk N18 ([edge
+  service](edge-service.md#privileges)).
 
 The approved recipe, JSON correction and ownership clarification (#137,
 comments 7016644294, 7017120646 and 7017289569) bind the source choices.
@@ -94,7 +112,8 @@ also exercised by the isolated native fixture.
 ## Runtime and tests
 
 The entrypoint is `tini -- dovecot -F`, uid/gid1000, with pre-owned mail, index
-and run directories. There is no runtime chown, setuid helper, file capability,
+and run directories; edge Dovecot replaces the command with
+`keepia-dovecot-start edge` and runs as 0:0 (keepia/mail#49). There is no runtime chown, setuid helper, file capability,
 wrapper supervisor or generic active config. Root-owned loader configuration
 names only `/usr/lib/dovecot`. The role mounts and hard caps of the Compose
 template did not change with the switch.

@@ -33,6 +33,9 @@ type settings struct {
 	mode, dir, edgeIP, storeIP, phase, dirMode string
 	user, password64, protocol, service        string
 	rcptReply                                  string
+	agentDir, apiSocket, apiKey, srv, addr     string
+	rip, sockets                               string
+	listen, target                             string
 	generation                                 uint64
 	stale, partialRoute, argon2id              bool
 	count                                      int
@@ -41,7 +44,7 @@ type settings struct {
 
 func main() {
 	var s settings
-	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health, status, counters, sasl, cgroup, boundary, imap-hold, lmtp-latency or auth-flood (synthetic fixtures only)")
+	flag.StringVar(&s.mode, "mode", "", "init-ipc, init-local, health, status, counters, sasl, sasl-flood, cgroup, boundary, identities, imap-hold, imap-keep, lmtp-latency, auth-flood or relay (synthetic fixtures only)")
 	flag.StringVar(&s.dir, "dir", "/var/lib/keepia-edge", "owned private directory (replica or socket parent)")
 	flag.StringVar(&s.dirMode, "dir-mode", "0750", "init-ipc: socket parent mode, 0750 (auth, maps) or 0700 (status)")
 	flag.StringVar(&s.edgeIP, "edge-gate-ip", "172.30.1.2", "configured private edge-gate IPv4")
@@ -50,14 +53,23 @@ func main() {
 	flag.BoolVar(&s.stale, "stale", false, "init-local: material already past its store deadline")
 	flag.BoolVar(&s.partialRoute, "partial-route", false, "init-local: an alias with an eligible but unroutable target")
 	flag.BoolVar(&s.argon2id, "argon2id", false, "init-local: production-cost Argon2id hashes instead of the cheap fixture hash")
-	flag.IntVar(&s.count, "count", 40, "imap-hold: connections; auth-flood: clients")
+	flag.IntVar(&s.count, "count", 40, "imap-hold: connections; auth-flood: clients; sasl-flood: logins")
 	flag.StringVar(&s.rcptReply, "rcpt-reply", "451 4.4.0", "lmtp-latency: the only accepted RCPT reply (code and enhanced code)")
 	flag.DurationVar(&s.hold, "hold", 30*time.Second, "imap-hold: how long the connections stay open; lmtp-latency and auth-flood: how long to run")
 	flag.StringVar(&s.phase, "phase", "ready", "health or status phase (waiting, ready, expired) or SASL verdict (ok, failed, tempfail)")
 	flag.StringVar(&s.user, "user", "one@example.test", "sasl: synthetic login")
 	flag.StringVar(&s.password64, "password-b64", "c2hvcnQ=", "sasl: synthetic password bytes, base64")
 	flag.StringVar(&s.protocol, "protocol", "smtp", "sasl: service")
+	flag.StringVar(&s.rip, "rip", "", "sasl: the client address Dovecot's auth penalty counts by (optional); sasl-flood: the first three octets, login i comes from <rip>.<i+1>")
 	flag.StringVar(&s.service, "service", "", "boundary: the template service this runs in (keepia-edge, edge-dovecot, edge-postfix or other)")
+	flag.StringVar(&s.agentDir, "agent-dir", "/var/lib/keepia/edge-dovecot", "identities: the agent directory (keepia.conf, client.key), if present")
+	flag.StringVar(&s.apiSocket, "api-socket", "", "identities: the agent-only doveadm HTTP socket, if any")
+	flag.StringVar(&s.apiKey, "api-key", "", "identities: the doveadm API key (base64) for -api-socket")
+	flag.StringVar(&s.srv, "srv", "", "identity-check (internal): per-pid admin sockets, comma separated")
+	flag.StringVar(&s.sockets, "sockets", "", "identity-check (internal): every other socket in /run/dovecot, comma separated")
+	flag.StringVar(&s.addr, "addr", "", "imap-keep: IMAP host:port")
+	flag.StringVar(&s.listen, "listen", "", "relay: the unix socket to listen on")
+	flag.StringVar(&s.target, "target", "", "relay: the unix socket to copy to")
 	flag.Parse()
 	if err := run(s); err != nil {
 		fmt.Fprintln(os.Stderr, "FAIL edge-probe:", err)
@@ -79,12 +91,22 @@ func run(s settings) error {
 		return countersStream()
 	case "sasl":
 		return saslProbe(s)
+	case "sasl-flood":
+		return saslFlood(s)
 	case "cgroup":
 		return cgroupMemory()
 	case "boundary":
 		return boundary(s)
+	case "identities":
+		return identities(s)
+	case "identity-check":
+		return identityCheck(s)
 	case "imap-hold":
 		return imapHold(s)
+	case "imap-keep":
+		return imapKeep(s)
+	case "relay":
+		return relay(s)
 	case "lmtp-latency":
 		return lmtpLatency(s)
 	case "auth-flood":
@@ -108,12 +130,16 @@ func initIPC(s settings) error {
 
 func pointer[T any](v T) *T { return &v }
 
-// cgroupMemory prints the container's memory peak and limit in bytes (the
-// fixture images have no cat).
+// cgroupMemory prints the container's memory peak and limit in bytes, and
+// its pids peak and limit where the kernel has them (the fixture images
+// have no cat).
 func cgroupMemory() error {
-	for _, name := range []string{"/sys/fs/cgroup/memory.peak", "/sys/fs/cgroup/memory.max"} {
-		raw, err := os.ReadFile(name) // #nosec G304 -- one of two fixed cgroup files.
+	for _, name := range []string{"/sys/fs/cgroup/memory.peak", "/sys/fs/cgroup/memory.max", "/sys/fs/cgroup/pids.peak", "/sys/fs/cgroup/pids.max"} {
+		raw, err := os.ReadFile(name) // #nosec G304 -- one of four fixed cgroup files.
 		name = filepath.Base(name)
+		if err != nil && strings.HasPrefix(name, "pids.") {
+			continue // pids.peak needs Linux 6.1
+		}
 		if err != nil {
 			return fmt.Errorf("%s unreadable", name)
 		}

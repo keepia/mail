@@ -33,11 +33,28 @@ COPY --from=build /out/ /
 COPY --chmod=u=rwX,go=rX common/LICENSE common/NOTICE /usr/share/doc/keepia-mail/
 COPY --chmod=0755 dovecot/keepia-health /usr/local/bin/keepia-health
 COPY --chmod=0644 dovecot/loader.conf /etc/ld.so.conf.d/keepia-dovecot.conf
+# The edge's start check (keepia/mail#49): refuses a wrong runtime, then
+# runs the root master (edge-service.md, "Privileges").
+COPY --chmod=0755 dovecot/keepia-dovecot-start /usr/local/bin/keepia-dovecot-start
+# Identities (keepia/mail#49, design 1): vmail 1000 runs the store and the
+# edge's auth, auth worker, stats, anvil, log and LMTP proxy; dovenull 2527
+# (no home, no shell, no supplementary group) runs the edge's chrooted login
+# processes; keepia-edge-auth 2526 is the auth socket's group, held only by
+# the edge's auth workers; keepia-dovecot-api 2528 is the group of the
+# agent-only doveadm socket (keepia/mail#44). /run/dovecot is 0755 for the
+# store, so Dovecot does not fix its mode at every start. The image's
+# setuid and setgid bits are stripped: the edge master runs as root
+# (defence in depth beside no-new-privileges; check-install scans for them).
 RUN --network=none groupadd --system --gid 1000 vmail \
  && useradd --system --uid 1000 --gid vmail --home-dir /srv/vmail --no-create-home --shell /usr/sbin/nologin vmail \
  && groupadd --system --gid 2525 keepia-auth \
+ && groupadd --system --gid 2526 keepia-edge-auth \
+ && groupadd --system --gid 2527 dovenull \
+ && useradd --system --uid 2527 --gid dovenull --home-dir /nonexistent --no-create-home --shell /usr/sbin/nologin dovenull \
+ && groupadd --system --gid 2528 keepia-dovecot-api \
  && install -d -o 1000 -g 1000 -m 0750 /srv/vmail /var/lib/dovecot \
- && install -d -o 1000 -g 1000 -m 0700 /run/dovecot \
+ && install -d -o 1000 -g 1000 -m 0755 /run/dovecot \
+ && find / -xdev -type f -perm /6000 -exec chmod ug-s {} + \
  && ldconfig \
  && sh /usr/share/dovecot/keepia/check-install
 USER 1000:1000

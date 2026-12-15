@@ -16,8 +16,10 @@
 #
 # Every container:
 # - drops every capability and runs with no-new-privileges; only Postfix
-#   (five) and Dovecot (SYS_CHROOT) get any back (#5 plan, C13, C14);
-# - runs as a fixed non-root uid, except Postfix's master;
+#   (five) and edge Dovecot (five) get any back (#5 plan, C14;
+#   keepia/mail#49);
+# - runs as a fixed non-root uid, except Postfix's master and edge
+#   Dovecot's master (keepia/mail#49);
 # - has a memory limit (architecture section 9), a process limit
 #   (pids_limit, well above what the service uses, so a fork or thread
 #   storm stops there and not at the host's limit; #61) and a protocol
@@ -27,8 +29,9 @@
 #   environment get it from a small config below (configs:);
 # - has a read-only root file system where the program allows it. A
 #   service with a configs: content cannot have one ("'file' is the sole
-#   supported option" for read-only services): Postfix, Dovecot, ClamAV
-#   and Unbound.
+#   supported option" for read-only services): Postfix, store Dovecot,
+#   ClamAV and Unbound. Edge Dovecot reads its address from the environment
+#   and is read-only (keepia/mail#49).
 #
 # Networks: one internal network per role (<role>-private), plus
 # filter-olefy, an internal network for rspamd and olefy only, and
@@ -301,10 +304,10 @@ services:
   # edge-socketmaps and the agent's status over edge-status, all from the
   # replica the agent writes into edge-replica (keepia/mail#2). No network,
   # no database, no capability. Its supplementary groups are the map
-  # socket's 2525 and the auth socket's 2526, which only edge Dovecot
-  # shares. The health is readiness: 503 until a valid, fresh replica is
-  # loaded, so the container shows unhealthy until the agent has provisioned
-  # it; nothing waits for it to be healthy and nothing restarts on it.
+  # socket's 2525 and the auth socket's 2526; in edge Dovecot only the auth
+  # workers hold 2526 (keepia/mail#49). The health is readiness: 503 until
+  # a valid, fresh replica is loaded, so the container shows unhealthy until
+  # the agent has provisioned it; nothing waits for it to be healthy and nothing restarts on it.
   keepia-edge:
     <<: *service
     profiles: [edge]
@@ -347,18 +350,28 @@ services:
     build:
       context: images
       dockerfile: dovecot/Dockerfile
-    # SYS_CHROOT only in the bounding set, as mail-dovecot is built and
-    # tested (images/dovecot; no file capability, no chroot: C13).
-    cap_add: [SYS_CHROOT]
-    user: "1000:1000"
-    # The auth socket's group, shared only with keepia-edge (not 1000, which
-    # will own the store-client key files of keepia/mail#2). Every Dovecot
-    # process has it, the login processes too: a rootless master cannot
-    # give them another uid or drop the group (architecture N18,
-    # keepia/mail#49).
-    group_add: ["2526"]
+    # Dovecot's privilege split (keepia/mail#49; edge-service.md,
+    # "Privileges"): a root master with exactly these five capabilities
+    # starts the login processes as dovenull (2527), chrooted, and the rest
+    # as vmail (1000); only the auth workers get the auth socket's group 2526
+    # (dovecot.conf), so there is no group_add. keepia-dovecot-start refuses
+    # any other user, capability set, mount or listen address, and the
+    # command must stay. Read-only root and read-only mounts: root without
+    # DAC_OVERRIDE could still change root-owned files, and CHOWN could
+    # take over a writable volume.
+    user: "0:0"
+    cap_add: [CHOWN, KILL, SETGID, SETUID, SYS_CHROOT]
+    read_only: true
+    command: ["/usr/local/bin/keepia-dovecot-start", "edge"]
+    environment:
+      # listen = $$ENV:KEEPIA_DOVECOT_LISTEN (R-BIND-PRIVATE).
+      KEEPIA_DOVECOT_LISTEN: ${KEEPIA_SUBNET4:-172.29}.2.11
+    tmpfs:
+      - /run/dovecot:rw,noexec,nosuid,nodev,size=32m,uid=0,gid=0,mode=0755
+      - /tmp:rw,noexec,nosuid,nodev,size=8m,mode=1777
     mem_limit: 256m
     pids_limit: 128
+    # file: only: a read-only service refuses configs: content.
     configs:
       - source: edge-dovecot
         target: /etc/dovecot/dovecot.conf
@@ -367,12 +380,13 @@ services:
       # failure.
       - source: edge-dovecot-lua
         target: /etc/dovecot/keepia.lua
-      - source: edge-dovecot-listen
-        target: /etc/dovecot/keepia-listen.conf
     volumes:
-      # The image's VOLUME /srv/vmail; it stays empty (R-EDGE-NO-STORAGE).
-      - edge-vmail:/srv/vmail
+      # The image's VOLUME /srv/vmail; it stays empty (R-EDGE-NO-STORAGE),
+      # read-only.
+      - edge-vmail:/srv/vmail:ro
       # keepia-edge's auth socket (65532:2526 0660 in a 0750 parent).
+      # keepia/mail#44's agent volume edge-dovecot-tls at
+      # /var/lib/keepia/edge-dovecot must be read-only too.
       - edge-auth-http:/run/keepia-edge-auth:ro
     depends_on:
       keepia-edge:
@@ -383,8 +397,16 @@ services:
       # reply required (an empty stdin races imap-login, and the "Waiting
       # for authentication process" banner must not pass); LMTP: the
       # greeting. Through the image's traditional netcat (nc -q 1, N15).
+      # As nobody (65534) with no group and no capability, never as the
+      # container's root (keepia/mail#49).
       test:
-        - CMD-SHELL
+        - CMD
+        - /usr/bin/setpriv
+        - --reuid=65534
+        - --regid=65534
+        - --clear-groups
+        - /bin/sh
+        - -c
         - >-
           r=$$( { printf 'a LOGOUT\r\n'; sleep 1; } | nc -q 1 -w 2 ${KEEPIA_SUBNET4:-172.29}.2.11 143) &&
           case $$r in *"a OK "*) ;; *) echo "IMAP: $$r"; exit 1 ;; esac &&
@@ -424,7 +446,6 @@ services:
     build:
       context: images
       dockerfile: dovecot/Dockerfile
-    cap_add: [SYS_CHROOT]
     user: "1000:1000"
     mem_limit: 512m
     pids_limit: 256
@@ -865,9 +886,6 @@ configs:
     file: ./deploy/edge/dovecot/dovecot.conf
   edge-dovecot-lua:
     file: ./deploy/edge/dovecot/keepia.lua
-  edge-dovecot-listen:
-    content: |
-      listen = ${KEEPIA_SUBNET4:-172.29}.2.11
   store-dovecot:
     file: ./deploy/store/dovecot/dovecot.conf
   store-dovecot-listen:

@@ -12,8 +12,11 @@ import (
 // TestDovecotWorkload is the edge pair under load (keepia/mail#35): the real
 // keepia-edge (384 MiB, 2 CPUs, pids 128) with a replica of production-cost
 // Argon2id hashes, and mail-dovecot with the production dovecot.conf
-// in edge-dovecot's limits (256 MiB, pids 128, group 2526). For 30 s, 40
-// real IMAP connections log in and stay open (an imap-login process each),
+// under the production runtime and edge-dovecot's limits (256 MiB, pids
+// 128; keepia/mail#49). For 30 s, 40 real IMAP connections log in and stay
+// open (since keepia/mail#49 the login processes serve up to 64 connections
+// each, #2's high-performance mode, so the 40 fit into the two
+// process_min_avail processes),
 // one probe process floods Dovecot's auth-client socket with 16 concurrent
 // clients (Dovecot's auth worker limit; every login from its own address,
 // half with a wrong password), and LMTP sessions time RCPT, the edge's
@@ -22,13 +25,15 @@ import (
 // requires: every RCPT answered 451 4.4.0 (the lookup succeeded, the proxy
 // to the store gate cannot connect before keepia/mail#2) within 1 s; the
 // flood's logins verified or refused at the edge, with queue_full there;
-// every IMAP connection still open after the hold; no fork refused in edge
-// Dovecot and its pids peak at most 90 % of 128; both memory peaks at most
-// 90 % of their limits; no OOM, restart or exit.
+// every IMAP connection still open after the hold, served by at most
+// process_min_avail (2) imap-login processes (one per connection, the
+// mode before keepia/mail#49, would be 40); no fork refused in edge Dovecot
+// and its pids peak at most 90 % of 128; both memory peaks at most 90 % of
+// their limits; no OOM, restart or exit.
 func TestDovecotWorkload(t *testing.T) {
 	e := startEdgeService(t)
 	e.load("1", "-argon2id")
-	p := startProductionDovecot(t, e.authVol, "2526")
+	p := startProductionDovecot(t, e.authVol)
 	counters := e.counters()
 	before := counters.read()
 	const hold = 30 * time.Second
@@ -40,7 +45,9 @@ func TestDovecotWorkload(t *testing.T) {
 	run := func(args ...string) chan result {
 		c := make(chan result, 1)
 		go func() {
-			out, code := docker(t, append([]string{"exec", p.name, "/probe"}, args...)...)
+			// As vmail: the auth flood uses Dovecot's auth-client socket, which
+			// the container's root (no DAC_OVERRIDE) cannot open.
+			out, code := docker(t, append([]string{"exec", "-u", "1000:1000", p.name, "/probe"}, args...)...)
 			c <- result{out, code}
 		}()
 		return c
@@ -62,6 +69,13 @@ func TestDovecotWorkload(t *testing.T) {
 	flood := run("-mode", "auth-flood", "-count", "16", "-hold", hold.String(), "-user", "one@example.test", "-password-b64", "c2hvcnQ=")
 	fl, l := <-flood, <-lmtp
 	elapsed := time.Since(start)
+	// imap-hold keeps its 40 connections 5 s longer than the flood runs.
+	logins := 0
+	for _, comm := range strings.Fields(must(t, "exec", p.name, "sh", "-c", `for d in /proc/[0-9]*; do read -r n < "$d/comm" && echo "$n"; done`)) {
+		if comm == "imap-login" {
+			logins++
+		}
+	}
 	im := <-imap
 	delta := counterDelta(before, counters.read())
 	dovecotPeak, dovecotMax := cgroupOf(t, p.name)
@@ -73,11 +87,14 @@ func TestDovecotWorkload(t *testing.T) {
 	}
 	ok, _ := strconv.Atoi(m[1])
 	failed, _ := strconv.Atoi(m[2])
-	logins := ok + failed
-	line := fmt.Sprintf("dovecot_workload elapsed=%s logins=%d logins_per_s=%.2f edge_queue_full=%d edge_auth_requests=%d dovecot_peak_mib=%.1f dovecot_limit_mib=%d edge_peak_mib=%.1f edge_limit_mib=%d %s %s %s",
-		elapsed.Round(time.Millisecond), logins, float64(logins)/elapsed.Seconds(), delta.QueueFull, delta.AuthRequests,
+	verified := ok + failed
+	line := fmt.Sprintf("dovecot_workload elapsed=%s imap_login_processes=%d logins=%d logins_per_s=%.2f edge_queue_full=%d edge_auth_requests=%d dovecot_peak_mib=%.1f dovecot_limit_mib=%d edge_peak_mib=%.1f edge_limit_mib=%d %s %s %s",
+		elapsed.Round(time.Millisecond), logins, verified, float64(verified)/elapsed.Seconds(), delta.QueueFull, delta.AuthRequests,
 		float64(dovecotPeak)/(1<<20), dovecotMax>>20, float64(edgePeak)/(1<<20), edgeMax>>20, strings.TrimSpace(fl.out), strings.TrimSpace(l.out), strings.TrimSpace(im.out))
 	t.Log(line)
+	if logins < 1 || logins > 2 {
+		t.Errorf("%d imap-login processes for 40 held connections, want 1 or 2 (64 connections each): %s", logins, line)
+	}
 	if fl.code != 0 || l.code != 0 || im.code != 0 {
 		t.Fatalf("flood exit %d, LMTP exit %d, IMAP hold exit %d: %s", fl.code, l.code, im.code, line)
 	}

@@ -42,7 +42,13 @@
 # - LICENSE and NOTICE in /usr/share/doc/keepia-mail/ (#16): directory and
 #   files root-owned with exact modes, equal to the repository's, readable by
 #   the image's own user (check_notices; every image);
-# - docker stop ends the service cleanly (status 0).
+# - docker stop ends the service cleanly (status 0);
+# - Dovecot (keepia/mail#49): no setuid or setgid file in the image; the
+#   store's /run/dovecot needs no "Fixing permissions"; edge Dovecot's start
+#   check (keepia-dovecot-start edge) starts the template's runtime with
+#   both historical edge-vmail shapes and with or without the agent
+#   directory, and refuses every wrong item of its design 4 with its one
+#   line (edge_matrix).
 #
 # Every wait reads a signal (docker events, a log line, docker wait), bounded
 # by a timeout. No network: the containers run with --network none.
@@ -720,28 +726,337 @@ check_notices() {
 
 postfix_caps=(--cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add SETUID --cap-add SETGID)
 
+# ---- edge Dovecot's start check (keepia/mail#49, design 4) ----
+
+# edge_volume <suffix> <owner> <mode> [<file> <owner> <mode>]...: a fresh
+# named volume with that owner and mode, holding files copied from
+# $edge_fixture, written by a disposable root container with CHOWN only.
+edge_volume() {
+	local v=$prefix-$1 script="set -eu"
+	docker volume create "$v" >/dev/null
+	volumes+=("$v")
+	local owner=$2 mode=$3
+	shift 3
+	while [ $# -ge 3 ]; do
+		script+="; cp /src/$1 /v/$1; chmod $3 /v/$1; chown $2 /v/$1"
+		shift 3
+	done
+	script+="; chmod $mode /v; chown $owner /v"
+	docker run --rm --pull never --network none --user 0:0 --cap-drop ALL --cap-add CHOWN \
+		--security-opt no-new-privileges:true --mount "type=bind,src=$edge_fixture,dst=/src,readonly" \
+		-v "$v:/v" --entrypoint sh "$ref" -c "$script"
+}
+
+# edge_started <container>: follows its log until Dovecot starts (0) or the
+# start check refuses (3), bounded to 60 s (1). Not read_until: a refused
+# start ends the log at once, and a coprocess that has already exited
+# leaves no file descriptor to read. Kills only the follower it started.
+edge_started() {
+	local line rc=1
+	while IFS= read -r line; do
+		case $line in
+		*'starting up'*) rc=0 && break ;;
+		*'keepia-dovecot-start:'*) rc=3 && break ;;
+		esac
+	done < <(exec timeout 60 docker logs -f "$1" 2>&1)
+	kill "$!" 2>/dev/null || true
+	return "$rc"
+}
+
+# edge_case <label> <start | refuse> <text> [key=value]...: runs the edge
+# configuration under the template's runtime (docker-compose.yml,
+# edge-dovecot) with the named changes and requires that the start check
+# starts Dovecot, or refuses with exactly one line that starts with
+# "keepia-dovecot-start: " and contains <text>. Keys: vmail, auth, agent
+# (a volume and its mount options), caps (the added capabilities), nnp
+# (no-new-privileges, yes/no), run and tmp (the /run/dovecot and /tmp tmpfs
+# options, none for no tmpfs), ro (read-only root, yes/no), groups
+# (--group-add), entry (an entrypoint that runs before the start check,
+# setpriv's options), user (--user), listen (KEEPIA_DOVECOT_LISTEN), extra
+# (more docker run options, one per word), tiniwarn (yes: tini is not pid
+# 1 and warns before the refusal).
+edge_case() {
+	local label=$1 want=$2 text=$3 c=$prefix-edge out rc=0 kv k v
+	shift 3
+	local vmail="$prefix-vmail:ro,nocopy" auth="$prefix-auth:ro" agent="" caps="CHOWN KILL SETGID SETUID SYS_CHROOT" nnp=yes
+	local run="rw,noexec,nosuid,nodev,size=32m,uid=0,gid=0,mode=0755" tmp="rw,noexec,nosuid,nodev,size=8m,mode=1777"
+	local ro=yes groups="" entry="" user=0:0 listen=127.0.0.1 extra="" tiniwarn=no
+	for kv in "$@"; do
+		k=${kv%%=*} v=${kv#*=}
+		case $k in
+		vmail) vmail=$v ;;
+		auth) auth=$v ;;
+		agent) agent=$v ;;
+		caps) caps=$v ;;
+		nnp) nnp=$v ;;
+		run) run=$v ;;
+		tmp) tmp=$v ;;
+		user) user=$v ;;
+		listen) listen=$v ;;
+		extra) extra=$v ;;
+		tiniwarn) tiniwarn=$v ;;
+		ro) ro=$v ;;
+		groups) groups=$v ;;
+		entry) entry=$v ;;
+		*) fail "edge_case: unknown key $k" ;;
+		esac
+	done
+	# shellcheck disable=SC2054 # the commas are inside mount options
+	local args=(--pull never --network none --user "$user" --cap-drop ALL --no-healthcheck --memory 256m --pids-limit 128
+		-e "KEEPIA_DOVECOT_LISTEN=$listen"
+		--mount "type=bind,src=$edge_conf/dovecot.conf,dst=/etc/dovecot/dovecot.conf,readonly"
+		--mount "type=bind,src=$edge_conf/keepia.lua,dst=/etc/dovecot/keepia.lua,readonly"
+		-v "${vmail%%:*}:/srv/vmail${vmail#"${vmail%%:*}"}" -v "${auth%%:*}:/run/keepia-edge-auth${auth#"${auth%%:*}"}")
+	[ "$run" = none ] || args+=(--tmpfs "/run/dovecot:$run")
+	[ "$tmp" = none ] || args+=(--tmpfs "/tmp:$tmp")
+	# shellcheck disable=SC2206 # docker run options, one per word
+	[ -z "$extra" ] || args+=($extra)
+	for v in $caps; do args+=(--cap-add "$v"); done
+	for v in $groups; do args+=(--group-add "$v"); done
+	[ "$nnp" = no ] || args+=(--security-opt no-new-privileges:true)
+	[ "$ro" = no ] || args+=(--read-only)
+	[ -z "$agent" ] || args+=(-v "${agent%%:*}:/var/lib/keepia/edge-dovecot${agent#"${agent%%:*}"}")
+	local cmd=(/usr/local/bin/keepia-dovecot-start edge)
+	if [ -n "$entry" ]; then
+		# shellcheck disable=SC2206 # setpriv's options, one per word
+		args+=(--entrypoint setpriv)
+		# shellcheck disable=SC2206
+		cmd=($entry -- "${cmd[@]}")
+	fi
+	if [ "$want" = start ]; then
+		created+=("$c")
+		docker run -d --name "$c" "${args[@]}" "$ref" "${cmd[@]}" >/dev/null
+		edge_started "$c" || rc=$?
+		out=$(logs_of "$c")
+		docker rm -f "$c" >/dev/null
+		[ "$rc" = 0 ] || fail "start check, $label: did not start: ${out:0:400}"
+		pass "start check, $label: starts"
+		return 0
+	fi
+	out=$(timeout 60 docker run --rm "${args[@]}" "$ref" "${cmd[@]}" 2>&1) || rc=$?
+	[ "$rc" = 1 ] || fail "start check, $label: exit $rc, want 1: ${out:0:400}"
+	if [ "$tiniwarn" = yes ]; then
+		# tini not as pid 1 warns first (three lines); the refusal is the last.
+		[[ $out == *'Tini is not running as PID 1'* ]] || fail "start check, $label: no tini warning: ${out:0:400}"
+		out=${out##*$'\n'}
+	fi
+	{ [[ $out != *$'\n'* ]] && [[ $out == "keepia-dovecot-start: "* ]] && [[ $out == *"$text"* ]]; } ||
+		fail "start check, $label: refusal [$out], want one line with [$text]"
+	pass "start check, $label: $out"
+}
+
+# edge_matrix: the start check's matrix (keepia/mail#49, tests).
+edge_matrix() {
+	edge_conf=$repo_root/deploy/edge/dovecot
+	edge_fixture=$(mktemp -d)
+	chmod 755 "$edge_fixture"
+	local marker
+	marker=keepia-49-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
+	# Synthetic agent files: doveconf -x reads every referenced file; the
+	# proxy, which would parse them, is not used here.
+	printf 'ssl_client_ca_file = /var/lib/keepia/edge-dovecot/ca.pem\nssl_client_key_file = /var/lib/keepia/edge-dovecot/client.key\nssl_client_cert_file = /var/lib/keepia/edge-dovecot/ca.pem\n' >"$edge_fixture/keepia.conf"
+	printf 'fixture trust anchor %s\n' "$marker" >"$edge_fixture/ca.pem"
+	printf 'fixture client material %s\n' "$marker" >"$edge_fixture/client.key"
+	echo x >"$edge_fixture/stray"
+	chmod 644 "$edge_fixture"/*
+	# An unchanged copy of the start check: bound over the image's, it runs
+	# and has to refuse its own mount.
+	cp "$repo_root/images/dovecot/keepia-dovecot-start" "$edge_fixture/start-copy"
+	chmod 755 "$edge_fixture/start-copy"
+	local files=(keepia.conf 65532:1000 0640 ca.pem 65532:1000 0640 client.key 65532:1000 0640)
+	edge_volume auth 65532:2526 0750
+	edge_volume auth-wide 65532:2526 0770
+	# edge-vmail: today's image shape (a fresh volume takes 1000:1000 0750)
+	# and 0.1.0's vendor shape (0700). The shaped volumes are mounted with
+	# nocopy: Docker would otherwise copy the image's /srv/vmail (owner and
+	# mode) into an empty volume at the mount.
+	docker volume create "$prefix-vmail" >/dev/null
+	volumes+=("$prefix-vmail")
+	docker run --rm --pull never --network none --cap-drop ALL --security-opt no-new-privileges:true \
+		-v "$prefix-vmail:/srv/vmail" --entrypoint true "$ref"
+	edge_volume vmail-010 1000:1000 0700
+	edge_volume vmail-full 1000:1000 0750 stray 1000:1000 0640
+	edge_volume vmail-root 0:0 0750
+	edge_volume vmail-wide 1000:1000 0777
+	edge_volume agent 65532:1000 0750 "${files[@]}"
+	edge_volume agent-closed 65532:1000 0700 "${files[@]}"
+	edge_volume agent-noconf 65532:1000 0750 keepia.conf 65532:1000 0600 ca.pem 65532:1000 0640 client.key 65532:1000 0640
+	edge_volume agent-noca 65532:1000 0750 keepia.conf 65532:1000 0640 ca.pem 65532:1000 0600 client.key 65532:1000 0640
+	# keepia.conf beyond the closed edge template (the master applies it
+	# from the first reload on): a block, an include, another global key.
+	local extra name base=$edge_fixture
+	for extra in 'block:service imap-login {\n  extra_groups = keepia-edge-auth\n}' 'include:!include_try /etc/dovecot/conf.d/x.conf' \
+		'key:default_internal_user = root'; do
+		name=${extra%%:*}
+		edge_fixture=$base/$name
+		mkdir "$edge_fixture"
+		cp "$base/keepia.conf" "$base/ca.pem" "$base/client.key" "$edge_fixture/"
+		printf '%b\n' "${extra#*:}" >>"$edge_fixture/keepia.conf"
+		chmod 755 "$edge_fixture"
+		chmod 644 "$edge_fixture"/*
+		edge_volume "agent-$name" 65532:1000 0750 "${files[@]}"
+	done
+	# NUL bytes in a comment: a shell drops them in a command
+	# substitution, so the check counts them first (few: refused as NUL;
+	# many: refused by size before the lines after them are read).
+	for extra in nul:10 nulpad:70000; do
+		name=${extra%%:*}
+		edge_fixture=$base/$name
+		mkdir "$edge_fixture"
+		cp "$base/ca.pem" "$base/client.key" "$edge_fixture/"
+		{
+			printf '#'
+			printf "%${extra#*:}s" '' | tr ' ' '\000'
+			printf '\n'
+			cat "$base/keepia.conf"
+			printf 'service imap-login {\n  extra_groups = keepia-edge-auth\n}\n'
+		} >"$edge_fixture/keepia.conf"
+		chmod 755 "$edge_fixture"
+		chmod 644 "$edge_fixture"/*
+		edge_volume "agent-$name" 65532:1000 0750 "${files[@]}"
+	done
+	edge_fixture=$base
+	# keepia/mail#44's doveadm socket directory: a tmpfs volume
+	# (nosuid,nodev,noexec), or a plain one (api-plain, without them).
+	local api
+	for api in api:0750 api-wide:0770; do
+		docker volume create --driver local --opt type=tmpfs --opt device=tmpfs \
+			--opt "o=nosuid,nodev,noexec,size=1m,uid=0,gid=2528,mode=${api#*:}" "$prefix-${api%%:*}" >/dev/null
+		volumes+=("$prefix-${api%%:*}")
+	done
+	edge_volume api-plain 0:2528 0750
+	# A unix socket file (its listener gone; connect() needs only the
+	# file to reach a live one) in a volume, bound by its daemon-side path.
+	edge_volume sock 0:0 0755
+	docker run --rm --pull never --network none --user 0:0 --cap-drop ALL --security-opt no-new-privileges:true \
+		-v "$prefix-sock:/v" --entrypoint perl "$ref" -MIO::Socket::UNIX \
+		-e 'IO::Socket::UNIX->new(Type => SOCK_STREAM(), Local => "/v/s.sock", Listen => 1) or die "socket: $!\n"'
+	local sock
+	sock=$(docker volume inspect -f '{{.Mountpoint}}' "$prefix-sock")/s.sock
+	# Another container's pid namespace with tini as its pid 1.
+	created+=("$prefix-tini")
+	docker run -d --pull never --name "$prefix-tini" --network none --cap-drop ALL --security-opt no-new-privileges:true \
+		--entrypoint /usr/bin/tini "$ref" -- sleep 600 >/dev/null
+
+	edge_case 'template runtime, edge-vmail 0750, no agent directory' start ''
+	edge_case 'edge-vmail in 0.1.0 shape (1000:1000 0700)' start '' "vmail=$prefix-vmail-010:ro,nocopy"
+	edge_case 'agent directory 65532:1000 0750 with a valid keepia.conf' start '' "agent=$prefix-agent:ro"
+	edge_case 'edge-vmail writable' refuse 'mounts: /srv/vmail is rw' "vmail=$prefix-vmail"
+	edge_case 'auth mount writable' refuse 'mounts: /run/keepia-edge-auth is rw' "auth=$prefix-auth"
+	edge_case 'agent mount writable' refuse 'mounts: /var/lib/keepia/edge-dovecot is rw' "agent=$prefix-agent"
+	edge_case 'edge-vmail not empty' refuse 'vmail: /srv/vmail is not empty' "vmail=$prefix-vmail-full:ro,nocopy"
+	edge_case 'edge-vmail owned 0:0' refuse 'vmail: /srv/vmail is 0:0 750' "vmail=$prefix-vmail-root:ro,nocopy"
+	edge_case 'edge-vmail 0777' refuse 'vmail: /srv/vmail is 1000:1000 777' "vmail=$prefix-vmail-wide:ro,nocopy"
+	edge_case 'auth directory 0770' refuse 'auth-socket: /run/keepia-edge-auth is 65532:2526 770' "auth=$prefix-auth-wide:ro"
+	# Docker adds nodev to every tmpfs unless the options say dev.
+	edge_case '/run/dovecot without nodev' refuse 'mounts: /run/dovecot is' run=rw,noexec,nosuid,dev,size=32m,uid=0,gid=0,mode=0755
+	edge_case '/run/dovecot 0700' refuse 'mounts: /run/dovecot is 0:0 700' run=rw,noexec,nosuid,nodev,size=32m,uid=0,gid=0,mode=0700
+	edge_case 'writable root file system' refuse 'mounts: / is' ro=no
+	edge_case 'no-new-privileges off' refuse 'no-new-privileges: NoNewPrivs 0' nnp=no
+	edge_case 'an extra capability (DAC_OVERRIDE)' refuse 'capabilities: CapEff 00000000000400e3' 'caps=CHOWN DAC_OVERRIDE KILL SETGID SETUID SYS_CHROOT'
+	edge_case 'KILL missing' refuse 'capabilities: CapEff 00000000000400c1' 'caps=CHOWN SETGID SETUID SYS_CHROOT'
+	edge_case 'CapInh not 0' refuse 'capabilities: CapInh 0000000000000001' 'entry=--inh-caps=+chown'
+	edge_case 'CapAmb not 0' refuse 'capabilities: CapAmb 0000000000000001' 'entry=--inh-caps=+chown --ambient-caps=+chown'
+	edge_case 'group 2526 on the master' refuse 'identity: supplementary groups [0 2526], want [0]' groups=2526
+	edge_case 'keepia.conf present, agent directory 0700' refuse 'agent: agent directory not searchable by the config identity' "agent=$prefix-agent-closed:ro"
+	edge_case 'keepia.conf unreadable' refuse 'agent: ' "agent=$prefix-agent-noconf:ro"
+	edge_case 'a referenced file unreadable (the CA)' refuse 'agent: doveconf: ' "agent=$prefix-agent-noca:ro"
+	edge_case 'keepia.conf with a service block' refuse 'agent: keepia.conf line 4: not a template key' "agent=$prefix-agent-block:ro"
+	edge_case 'keepia.conf with an include' refuse 'agent: keepia.conf line 4: not a template key' "agent=$prefix-agent-include:ro"
+	edge_case 'keepia.conf with another global key' refuse 'agent: keepia.conf line 4: not a template key' "agent=$prefix-agent-key:ro"
+	edge_case 'keepia.conf with NUL bytes in a comment' refuse 'agent: keepia.conf contains a NUL byte' "agent=$prefix-agent-nul:ro"
+	edge_case 'keepia.conf padded past 64 KiB with NUL bytes' refuse 'agent: keepia.conf larger than 64 KiB' "agent=$prefix-agent-nulpad:ro"
+	# Check 6 sees the agent directory with the config identity: mounted at
+	# its parent instead, check 3 refuses it.
+	edge_case 'agent volume at /var/lib/keepia' refuse 'mounts: unexpected mount /var/lib/keepia' "extra=-v $prefix-agent:/var/lib/keepia:ro,nocopy"
+	# Check 3's allowlist (review N3 of PR #70).
+	edge_case 'a read-only bind over the start check' refuse 'mounts: unexpected mount /usr/local/bin/keepia-dovecot-start' \
+		"extra=--mount type=bind,src=$edge_fixture/start-copy,dst=/usr/local/bin/keepia-dovecot-start,readonly"
+	edge_case 'a read-only volume at /var' refuse 'mounts: unexpected mount /var' "extra=-v $prefix-api-plain:/var:ro,nocopy"
+	edge_case 'a read-only volume at /usr/lib/dovecot' refuse 'mounts: unexpected mount /usr/lib/dovecot' "extra=-v $prefix-api-plain:/usr/lib/dovecot:ro,nocopy"
+	edge_case 'a read-only file at a new top-level path' refuse 'mounts: unexpected mount /scratch' "extra=--mount type=bind,src=$edge_fixture/stray,dst=/scratch,readonly"
+	edge_case 'a read-only file at /probe (the tests'"'"' probe)' start '' "extra=--mount type=bind,src=$edge_fixture/stray,dst=/probe,readonly"
+	edge_case 'a writable file at /probe' refuse 'mounts: /probe is rw' "extra=--mount type=bind,src=$edge_fixture/stray,dst=/probe"
+	edge_case 'a read-only volume at /edge-probe' refuse 'mounts: /edge-probe is not a regular file' "extra=-v $prefix-api-plain:/edge-probe:ro,nocopy"
+	edge_case 'a read-only socket bind at /probe' refuse 'mounts: /probe is a socket' "extra=--mount type=bind,src=$sock,dst=/probe,readonly"
+	edge_case 'a read-only socket bind under /dev' refuse 'mounts: /dev/x is a socket' "extra=--mount type=bind,src=$sock,dst=/dev/x,readonly"
+	edge_case 'a device node at /probe' refuse 'mounts: /probe is a device node' "extra=--mount type=bind,src=/dev/null,dst=/probe,readonly"
+	# Docker's default kernel-fs protection (review F2 of PR #70).
+	edge_case 'systempaths=unconfined' refuse 'mounts: /proc/sys is not Docker'"'"'s read-only proc mount' 'extra=--security-opt systempaths=unconfined'
+	edge_case 'a writable cgroup bind' refuse 'mounts: /sys/fs/cgroup is ' 'extra=--mount type=bind,src=/sys/fs/cgroup,dst=/sys/fs/cgroup'
+	edge_case 'an extra device (--device)' refuse 'mounts: device node /dev/xnull' 'extra=--device /dev/null:/dev/xnull'
+	edge_case 'listen 0.0.0.0' refuse 'listen: KEEPIA_DOVECOT_LISTEN [0.0.0.0], want the container'"'"'s own address' listen=0.0.0.0
+	edge_case 'tty: true (devpts at /dev/console)' start '' extra=-t
+	edge_case 'the doveadm socket directory 0:2528 0750' start '' "extra=-v $prefix-api:/run/keepia/dovecot-api:nocopy"
+	edge_case 'the doveadm socket directory 0:2528 0770' refuse 'mounts: /run/keepia/dovecot-api is 0:2528 770' "extra=-v $prefix-api-wide:/run/keepia/dovecot-api:nocopy"
+	edge_case 'the doveadm socket directory without nosuid' refuse 'mounts: /run/keepia/dovecot-api is ' "extra=-v $prefix-api-plain:/run/keepia/dovecot-api:nocopy"
+	# Under /proc, /sys and /dev only Docker's own kernel file systems.
+	edge_case "a writable tmpfs volume under /dev" refuse "mounts: /dev/hostshm is tmpfs, want Docker's kernel file system there" "extra=-v $prefix-api:/dev/hostshm:nocopy"
+	edge_case "a disk volume under /dev" refuse "want Docker's kernel file system there" "extra=-v $prefix-api-plain:/dev/x:ro,nocopy"
+	edge_case '/tmp not tmpfs' refuse 'mounts: /tmp is not a tmpfs mount' tmp=none
+	edge_case '/run/dovecot a volume' refuse 'mounts: /run/dovecot is ' run=none "extra=-v $prefix-api-plain:/run/dovecot:nocopy"
+	edge_case 'pid: host' refuse 'pid-namespace: pid 1 is ' 'extra=--pid host' tiniwarn=yes
+	edge_case 'pid: container with tini as pid 1' refuse 'pid-namespace: parent pid ' "extra=--pid container:$prefix-tini" tiniwarn=yes
+	# --init binds Docker's init into the container, which check 3 refuses
+	# before check 3b would see it as pid 1.
+	edge_case 'docker-init as pid 1 (--init)' refuse 'mounts: unexpected mount /' extra=--init tiniwarn=yes
+	# Checks 1 and 7.
+	edge_case 'uid 1000' refuse 'identity: uid 1000 1000 1000 1000, want 0' user=1000:0
+	edge_case 'gid 1000' refuse 'identity: gid 1000 1000 1000 1000, want 0' user=0:1000
+	edge_case 'listen address empty' refuse 'listen: KEEPIA_DOVECOT_LISTEN [], want one IPv4 address' listen=
+	edge_case 'listen address IPv6' refuse 'listen: KEEPIA_DOVECOT_LISTEN [fd00::11], want one IPv4 address' listen=fd00::11
+	edge_case 'listen octet above 255' refuse 'listen: KEEPIA_DOVECOT_LISTEN [127.0.0.256], want one IPv4 address' listen=127.0.0.256
+	# The refusal carries doveconf's first stderr line only, never a file's
+	# content.
+	out=$(timeout 60 docker run --rm --pull never --network none --user 0:0 --cap-drop ALL --cap-add CHOWN --cap-add KILL \
+		--cap-add SETGID --cap-add SETUID --cap-add SYS_CHROOT --security-opt no-new-privileges:true --read-only --no-healthcheck \
+		-e KEEPIA_DOVECOT_LISTEN=127.0.0.1 --tmpfs /run/dovecot:rw,noexec,nosuid,nodev,size=32m,uid=0,gid=0,mode=0755 \
+		--tmpfs /tmp:rw,noexec,nosuid,nodev,size=8m,mode=1777 \
+		--mount "type=bind,src=$edge_conf/dovecot.conf,dst=/etc/dovecot/dovecot.conf,readonly" \
+		--mount "type=bind,src=$edge_conf/keepia.lua,dst=/etc/dovecot/keepia.lua,readonly" \
+		-v "$prefix-vmail:/srv/vmail:ro,nocopy" -v "$prefix-auth:/run/keepia-edge-auth:ro" -v "$prefix-agent-noca:/var/lib/keepia/edge-dovecot:ro" \
+		"$ref" /usr/local/bin/keepia-dovecot-start edge 2>&1) || true
+	[[ $out != *"$marker"* ]] || fail "start check: the refusal shows a file's content: $out"
+	pass "start check: the doveconf refusal names no file content"
+	rm -rf "$edge_fixture"
+}
+
 check_notices
 
 case $name in
 dovecot)
-	# Isolated #156 foundation; no production129 HTTP/auth diagnostic and no
-	# lifecycle/session/resource claim. Every invocation uses the verified ID.
+	# The source-built mail-dovecot (keepia/mail#38) with a synthetic fixture
+	# configuration, then edge Dovecot's start check (keepia/mail#49). Every
+	# invocation uses the verified ID.
 	check_config 1000:1000
 	fixture=$(cd "$(dirname "$0")/../images/dovecot/fixtures" && pwd)
 	address_check=$(cd "$(dirname "$0")/../deploy/edge" && pwd)/check-edge-addresses.sh
 	dovecot_flags=(--pull never --read-only --cap-drop ALL --cap-add SYS_CHROOT
 		--memory 256m --memory-swap 256m --cpus 2 --pids-limit 64
-		--tmpfs /run/dovecot:rw,noexec,nosuid,size=8m,uid=1000,gid=1000,mode=0700
+		--tmpfs /run/dovecot:rw,noexec,nosuid,size=8m,uid=1000,gid=1000,mode=0755
 		--tmpfs /var/lib/dovecot:rw,noexec,nosuid,size=8m,uid=1000,gid=1000,mode=0750
 		--tmpfs /srv/vmail:rw,noexec,nosuid,size=8m,uid=1000,gid=1000,mode=0750
 		--tmpfs /tmp:rw,noexec,nosuid,size=8m,uid=1000,gid=1000,mode=0700
 		--mount "type=bind,src=$fixture,dst=/fixture,readonly"
 		--mount "type=bind,src=$fixture/dovecot.conf,dst=/etc/dovecot/dovecot.conf,readonly")
 	# Inventory verification runs without a configuration mount: an active
-	# sample config in the image is a failure, never a wildcard fallback.
-	docker run --rm --pull never --network none --read-only --cap-drop ALL \
+	# sample config in the image is a failure, never a wildcard fallback. As
+	# root with DAC_READ_SEARCH, so its setuid scan reads every directory.
+	docker run --rm --pull never --network none --read-only --cap-drop ALL --cap-add DAC_READ_SEARCH --user 0:0 \
 		--security-opt no-new-privileges:true --memory 128m --pids-limit 32 \
 		--entrypoint sh "$ref" /usr/share/dovecot/keepia/check-install
+	# No setuid or setgid file anywhere (the edge master runs as root,
+	# keepia/mail#49); find must read every directory of the root file system.
+	out=$(docker run --rm --pull never --network none --read-only --cap-drop ALL --cap-add DAC_READ_SEARCH --user 0:0 \
+		--security-opt no-new-privileges:true --memory 128m --pids-limit 32 \
+		--entrypoint find "$ref" / -xdev -type f -perm /6000 -print) || fail "setuid scan failed: $out"
+	[ -z "$out" ] || fail "setuid or setgid files in the image: ${out//$'\n'/ }"
+	pass 'no setuid or setgid file in the image'
+	out=$(docker run --rm --pull never --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+		--memory 64m --pids-limit 16 --entrypoint sh "$ref" -c 'getent passwd vmail dovenull; getent group keepia-edge-auth dovenull keepia-dovecot-api; stat -c "%u:%g %a" /run/dovecot')
+	want=$'vmail:x:1000:1000::/srv/vmail:/usr/sbin/nologin\ndovenull:x:2527:2527::/nonexistent:/usr/sbin/nologin\nkeepia-edge-auth:x:2526:\ndovenull:x:2527:\nkeepia-dovecot-api:x:2528:\n1000:1000 755'
+	[ "$out" = "$want" ] || fail "users, groups and /run/dovecot: [$out], want [$want]"
+	pass "users, groups and /run/dovecot: ${out//$'\n'/; }"
 	out=$(docker run --rm --pull never --network none --read-only --cap-drop ALL \
 		--security-opt no-new-privileges:true --memory 128m --pids-limit 32 \
 		"$ref" /usr/sbin/dovecot --build-options)
@@ -757,9 +1072,11 @@ dovecot)
 	# forces the native Lua5.4 initialization/adapter assertions to execute.
 	rc=0
 	docker exec "$prefix-foundation" doveadm auth test fixture@example.invalid synthetic || rc=$?
-	[ "$rc" = 77 ] || fail "isolated provider fixture auth exit $rc, want permanent refusal 77"
+	[ "$rc" = 77 ] || fail "provider fixture auth exit $rc, want permanent refusal 77"
 	logs=$(logs_of "$prefix-foundation")
 	[[ $logs == *'keepia foundation JSON component checks passed'* ]] || fail 'native Lua component checks did not run'
+	# The store's /run/dovecot is 0755 (image and tmpfs): no repair at start.
+	[[ $logs != *'Fixing permissions'* ]] || fail "Dovecot fixed the permissions of its base_dir: $(grep -m1 'Fixing permissions' <<<"$logs")"
 	out=$(docker exec "$prefix-foundation" doveadm pw -l)
 	[[ $out == *ARGON2ID* ]] || fail 'libsodium Argon2id unavailable'
 	docker exec "$prefix-foundation" doveconf -n >/dev/null
@@ -805,7 +1122,8 @@ dovecot)
 		if [ "$v4" = 192.0.2.10 ]; then [ "$rc" = 0 ] || fail 'address helper valid-address failure'
 		else [ "$rc" != 0 ] || fail 'address helper allowed wildcard'; fi
 	done
-	pass 'isolated coherent Dovecot source, Lua, modules, protocol health and address helper; no lifetime claim'
+	pass 'coherent Dovecot source, Lua, modules, protocol health and address helper; no lifetime claim'
+	edge_matrix
 	;;
 keepia)
 	out=$(docker run --rm --name "$prefix-smoke" --network none "$ref" --version)
