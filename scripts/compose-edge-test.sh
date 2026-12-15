@@ -27,7 +27,9 @@
 #     verified there (the proxy then cannot start without keepia/mail#2's
 #     TLS material: NO [SERVERBUG] Account is temporarily unavailable.);
 #     Postfix's user reads the maps; after a doveadm reload
-#     edge Dovecot listens exactly as in test 8; a replica past its store
+#     edge Dovecot listens exactly as in test 8 and its identities are
+#     replayed again (the reloaded master takes keepia.conf's settings);
+#     a replica past its store
 #     deadline turns health red, a fresh one green again.
 #
 # The probe (tools/edge-probe -mode boundary) is bind-mounted read-only into
@@ -185,6 +187,13 @@ edge_checks() {
 			fail "test 22: edge-dovecot's log after doveadm reload: $(tr '\n' ' ' <<<"$out" | cut -c1-400)"
 		fi
 		check_listeners "test 22 (after doveadm reload)" edge-dovecot
+		# On a reload the master takes its settings from the config process,
+		# which reads the agent's keepia.conf: the identity audit again.
+		if out=$(timeout 60 docker exec "$c" /edge-probe -mode identities -user one@example.test 2>&1); then
+			pass "test 22: edge-dovecot identities after doveadm reload: $out"
+		else
+			fail "test 22: edge-dovecot identities after doveadm reload: $out"
+		fi
 	else
 		fail "test 22: doveadm reload in edge-dovecot: $out"
 	fi

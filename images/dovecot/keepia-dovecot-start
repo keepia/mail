@@ -70,10 +70,10 @@ set -- $nnp
 # directory (writable, nosuid,nodev,noexec, owner checked below), Docker's
 # own /etc/hosts, /etc/hostname and /etc/resolv.conf (read-only) and
 # Docker's kernel file systems under /proc, /sys and /dev (its masks
-# included). Any other mount is refused, read-only or not, but a read-only
-# regular file at a new top-level path, which shadows nothing of the image
-# (the tests' probes). No mount may be a socket.
-root_ro='' run_ok='' tmp_ok='' api=''
+# included), and the tests' probe binaries (/probe, /edge-probe; read-only
+# regular files). Any other mount is refused, read-only or not. No mount
+# may be a socket.
+root_ro='' run_ok='' tmp_ok='' api='' proc_sys='' proc_sysrq='' masks=' '
 while read -r _ _ _ mroot point options rest; do
 	fstype=${rest#*- }
 	fstype=${fstype%% *}
@@ -117,8 +117,16 @@ while read -r _ _ _ mroot point options rest; do
 		# links); /dev/console with tty; a tmpfs only as /dev and /dev/shm
 		# (fresh), as a mask of a file (a bind of /dev's null) or as an
 		# empty read-only mask of a directory under /proc or /sys.
+		# Docker's /sys and cgroup mounts and its proc sub-mounts are
+		# read-only (systempaths=unconfined, privileged or a rw bind make
+		# them writable).
 		case $fstype:$point in
-		proc:/proc | proc:/proc/* | sysfs:/sys | sysfs:/sys/* | cgroup2:/sys/fs/cgroup | cgroup2:/sys/fs/cgroup/unified | cgroup:/sys/fs/cgroup/*) ;;
+		proc:/proc) ;;
+		proc:/proc/* | sysfs:/sys | sysfs:/sys/* | cgroup2:/sys/fs/cgroup | cgroup2:/sys/fs/cgroup/unified | cgroup:/sys/fs/cgroup/*)
+			[ -n "$ro" ] || refuse mounts "$point is $options, want ro"
+			[ "$point" != /proc/sys ] || proc_sys=1
+			[ "$point" != /proc/sysrq-trigger ] || proc_sysrq=1
+			;;
 		devpts:/dev/pts | devpts:/dev/console | mqueue:/dev/mqueue) ;;
 		tmpfs:/dev | tmpfs:/dev/shm)
 			[ "$mroot" = / ] || refuse mounts "$point is a tmpfs bind, want Docker's own"
@@ -128,6 +136,7 @@ while read -r _ _ _ mroot point options rest; do
 				refuse mounts "/sys/fs/cgroup is a tmpfs, want cgroup v1's read-only one with controllers only"
 			;;
 		tmpfs:/proc/* | tmpfs:/sys/*)
+			[ "$mroot" != /null ] || masks="$masks$point "
 			[ "$mroot" = /null ] || { [ "$mroot" = / ] && [ -n "$ro" ] && [ -d "$point" ] && [ -z "$(find "$point" -mindepth 1 -print -quit 2>&1)" ]; } ||
 				refuse mounts "$point is a tmpfs, want Docker's mask"
 			;;
@@ -137,15 +146,38 @@ while read -r _ _ _ mroot point options rest; do
 	/*/* | /bin | /boot | /etc | /home | /lib* | /media | /mnt | /opt | /root | /run | /sbin | /srv | /usr | /var)
 		refuse mounts "unexpected mount $point"
 		;;
+	/probe | /edge-probe)
+		# The tests' probe binaries (tools/edge-probe): read-only regular
+		# files at paths the image does not have.
+		[ -n "$ro" ] || refuse mounts "$point is $options, want ro"
+		[ -f "$point" ] || refuse mounts "$point is not a regular file"
+		;;
 	*)
-		[ -n "$ro" ] || refuse mounts "unexpected writable mount $point"
-		[ -f "$point" ] || refuse mounts "unexpected mount $point, not a regular file"
+		refuse mounts "unexpected mount $point"
 		;;
 	esac
 done </proc/self/mountinfo || refuse mounts "/proc/self/mountinfo unreadable"
 [ -n "$root_ro" ] || refuse mounts "no root mount"
 [ -n "$run_ok" ] || refuse mounts "/run/dovecot is not a tmpfs mount"
 [ -n "$tmp_ok" ] || refuse mounts "/tmp is not a tmpfs mount"
+# Docker's default protection of /proc (absent with systempaths=unconfined
+# or privileged): /proc/sys and /proc/sysrq-trigger read-only, and its
+# file masks on every one of these the kernel has.
+[ -n "$proc_sys" ] || refuse mounts "/proc/sys is not Docker's read-only proc mount"
+[ -n "$proc_sysrq" ] || refuse mounts "/proc/sysrq-trigger is not Docker's read-only proc mount"
+for f in kcore keys latency_stats timer_list timer_stats sched_debug; do
+	[ -e "/proc/$f" ] || continue
+	case $masks in *" /proc/$f "*) ;; *) refuse mounts "/proc/$f is not masked" ;; esac
+done
+# /dev holds Docker's default device nodes only (no --device, no
+# privileged).
+nodes=$(find /dev -xdev \( -type c -o -type b \) -print 2>&1) || refuse mounts "/dev unreadable"
+for node in $nodes; do
+	case $node in
+	/dev/null | /dev/zero | /dev/full | /dev/random | /dev/urandom | /dev/tty | /dev/console) ;;
+	*) refuse mounts "device node $node, want Docker's default set" ;;
+	esac
+done
 owner=$(stat -c '%u:%g %a' /run/dovecot) || refuse mounts "/run/dovecot: stat failed"
 [ "$owner" = '0:0 755' ] || refuse mounts "/run/dovecot is $owner, want 0:0 755"
 if [ -n "$api" ]; then
@@ -181,17 +213,51 @@ owner=$(stat -c '%u:%g %a' /run/keepia-edge-auth) || refuse auth-socket "/run/ke
 # process's identity (uid 0, groups 0 and vmail), its presence included:
 # the root shell itself cannot see into a 65532:1000 0750 directory. Check 3
 # refuses any mount under /var/lib/keepia but exactly this one.
+#
+# From the first reload on, the master takes its settings from the config
+# process, keepia.conf's included: keepia.conf is as privileged as
+# dovecot.conf. So it must be keepia/mail#44's closed edge template
+# (internal/dovecotset): comments and the template's global keys only, no
+# block, no include, no other setting. A refusal names the line number,
+# never the content.
 agent=/var/lib/keepia/edge-dovecot
-if setpriv --groups=0,1000 test -e "$agent"; then
+seen=$(setpriv --groups=0,1000 sh -c 'if [ -e "$1" ]; then echo present; else echo absent; fi' sh "$agent" 2>&1)
+case $seen in
+absent) ;;
+present)
 	setpriv --groups=0,1000 test -x "$agent" ||
 		refuse agent "agent directory not searchable by the config identity"
-	if setpriv --groups=0,1000 test -e "$agent/keepia.conf"; then
-		err=$(setpriv --groups=0,1000 doveconf -x -c /etc/dovecot/dovecot.conf 2>&1 >/dev/null) ||
-			refuse agent "doveconf: $(printf '%s\n' "$err" | head -n 1 | cut -b 1-200)"
-		ca=$(setpriv --groups=0,1000 doveconf -c /etc/dovecot/dovecot.conf -h ssl_client_ca_file 2>/dev/null) ||
-			refuse agent "doveconf -h ssl_client_ca_file failed"
-		[ -n "$ca" ] || refuse agent "keepia.conf not read (ssl_client_ca_file empty)"
-	fi
+	seen=$(setpriv --groups=0,1000 sh -c 'if [ -e "$1" ]; then echo present; else echo absent; fi' sh "$agent/keepia.conf" 2>&1)
+	case $seen in absent | present) ;; *) refuse agent "keepia.conf presence unknown" ;; esac
+	;;
+*) refuse agent "agent directory presence unknown" ;;
+esac
+if [ "$seen" = present ]; then
+	conf=$(setpriv --groups=0,1000 head -c 65537 "$agent/keepia.conf" 2>/dev/null) ||
+		refuse agent "keepia.conf not readable by the config identity"
+	[ "${#conf}" -le 65536 ] || refuse agent "keepia.conf larger than 64 KiB"
+	n=0
+	while IFS= read -r line; do
+		n=$((n + 1))
+		case $line in
+		'' | '#'*) continue ;;
+		*\\) refuse agent "keepia.conf line $n: a continuation, want the closed template's lines" ;;
+		esac
+		key=${line%% = *}
+		case $key in
+		ssl_client_cert_file | ssl_client_key_file | ssl_client_ca_file | doveadm_api_key | login_greeting)
+			[ "$key = ${line#* = }" = "$line" ] || refuse agent "keepia.conf line $n: not a template key"
+			;;
+		*) refuse agent "keepia.conf line $n: not a template key" ;;
+		esac
+	done <<EOF_CONF
+$conf
+EOF_CONF
+	err=$(setpriv --groups=0,1000 doveconf -x -c /etc/dovecot/dovecot.conf 2>&1 >/dev/null) ||
+		refuse agent "doveconf: $(printf '%s\n' "$err" | head -n 1 | cut -b 1-200)"
+	ca=$(setpriv --groups=0,1000 doveconf -c /etc/dovecot/dovecot.conf -h ssl_client_ca_file 2>/dev/null) ||
+		refuse agent "doveconf -h ssl_client_ca_file failed"
+	[ -n "$ca" ] || refuse agent "keepia.conf not read (ssl_client_ca_file empty)"
 fi
 
 # 7: the listen address (docker-compose.yml: one IPv4 literal).
@@ -209,6 +275,7 @@ for o in "$@"; do
 	*) refuse listen "KEEPIA_DOVECOT_LISTEN [$listen], want one IPv4 address" ;;
 	esac
 done
+[ "$listen" != 0.0.0.0 ] || refuse listen "KEEPIA_DOVECOT_LISTEN [$listen], want the container's own address"
 
 # 8: the image's names and ids, which dovecot.conf uses by name.
 for want in passwd:vmail:1000:1000 passwd:dovenull:2527:2527 group:keepia-edge-auth:2526 group:keepia-dovecot-api:2528; do

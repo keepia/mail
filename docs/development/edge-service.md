@@ -464,41 +464,57 @@ ambient one (`capabilities`); `NoNewPrivs` 0; a writable root,
 the template's mounts read-only, keepia/mail#44's doveadm socket directory
 `/run/keepia/dovecot-api` only as 0:2528 0750 and `nosuid,nodev,noexec`
 (a tmpfs volume), Docker's own `/etc/hosts`, `/etc/hostname` and
-`/etc/resolv.conf` read-only, Docker's kernel file systems under `/proc`,
-`/sys` and `/dev`, each only where Docker puts it (cgroup v2, or v1's
-read-only tmpfs with its controller mounts; `/dev/console` with `tty:
-true`), and a tmpfs there only as Docker's own `/dev` and `/dev/shm` or
-as its masks (a bind of `/dev/null`, or an empty read-only directory
-mask); any other mount is refused, read-only or not, so a bind over the
-start check or a volume at `/var/lib/keepia` is too, but a read-only
-regular file at a new top-level path, which shadows nothing of the
-image, such as the tests' probes; no mount may be a socket, because
-`connect()` works on a read-only mount, and no device node but Docker's
-masks and `/dev/console`); pid 1 other than tini or
+`/etc/resolv.conf` read-only, the tests' probes `/probe` and
+`/edge-probe` as read-only regular files, Docker's kernel file systems
+under `/proc`, `/sys` and `/dev`, each only where Docker puts it and
+read-only (cgroup v2, or v1's read-only tmpfs with its controller mounts;
+`/dev/console` with `tty: true`), and a tmpfs there only as Docker's own
+`/dev` and `/dev/shm` or as its masks (a bind of `/dev/null`, or an empty
+read-only directory mask); any other mount is refused, read-only or not,
+so a bind over the start check or a volume at `/var/lib/keepia` is too;
+no mount may be a socket, because `connect()` works on a read-only mount,
+and no device node but Docker's masks and `/dev/console`; Docker's
+read-only `/proc/sys` and `/proc/sysrq-trigger` and its masks of `kcore`,
+`keys`, `latency_stats`, `timer_list`, `timer_stats` and `sched_debug`
+(where the kernel has them) must be there, so `systempaths=unconfined`
+and `privileged` are refused; `/dev` holds only Docker's default device
+nodes, so `--device` is refused); pid 1 other than tini or
 a parent other than pid 1, so a pid namespace not the container's own,
 where KILL would reach other processes (`pid-namespace`);
 `edge-vmail` not 1000:1000 without group or
 other write, or not empty for vmail (`vmail`); the auth directory not
 65532:2526 0750 (`auth-socket`); with the agent directory
 `/var/lib/keepia/edge-dovecot` present for the config identity (groups 0
-and vmail; the root shell cannot see into `/var/lib/keepia`), a directory
-it cannot search, or a `keepia.conf` that `doveconf -x`
-cannot read with the files it references (the line carries `doveconf`'s
-first stderr line only, never a file's content), or one without
-`ssl_client_ca_file` (`agent`); a listen address that is not one IPv4
-literal (`listen`); and the image's names and ids (`identities`). A
-Compose override of user, capabilities or mounts is refused. The check
-runs only as the container's command: an override of the command or the
-entrypoint skips it, and `scripts/compose-test.sh` test 10 checks both.
+and vmail; the root shell cannot see into `/var/lib/keepia`; a presence
+check that fails refuses), a directory it cannot search, a `keepia.conf`
+with any line but comments and the closed edge template's global keys
+(next paragraph; the refusal names the line number only), or one that
+`doveconf -x` cannot read with the files it references (the line carries
+`doveconf`'s first stderr line only, never a file's content), or one
+without `ssl_client_ca_file` (`agent`); a listen address that is not one
+IPv4 literal or is `0.0.0.0` (`listen`); and the image's names and ids
+(`identities`). A Compose override of user, capabilities or mounts is
+refused. The check runs only as the container's command: an override of
+the command or the entrypoint skips it, and `scripts/compose-test.sh`
+test 10 checks both. Not checked: the network namespace (`network_mode:
+host` binds the host's interfaces), the IPC namespace (`ipc: host` gives
+a `/dev/shm` that looks like Docker's own), the seccomp and AppArmor
+profiles, ulimits and the cgroup limits other than through the tests.
 
-**The master skips `keepia.conf`.** The master parses the configuration
-as root with groups [0] and cannot search the agent directory, so its
-`!include_try keepia.conf` finds nothing (measured: a `process_min_avail`
-there has no effect); only `config` (groups 0 and vmail) reads it.
-keepia/mail#44's `keepia.conf` must therefore hold no master-level
-setting (services, listeners, process limits, `base_dir`): only what the
-`config` process serves to the other processes (TLS client material, the
-greeting, proxy settings).
+**`keepia.conf` is as privileged as `dovecot.conf`.** At start the master
+parses the configuration as root with groups [0] and cannot search the
+agent directory, so its `!include_try keepia.conf` finds nothing; but on a
+reload it takes its settings from the `config` process (groups 0 and
+vmail), which reads `keepia.conf` (Dovecot 2.4.5 `src/master/main.c`,
+`reload_config`; measured: `service imap-login { extra_groups =
+keepia-edge-auth }` there gave the login processes group 2526 after
+`doveadm reload`, and a new root service's socket appeared). keepia/mail#44's
+closed edge template (`internal/dovecotset`: the `ssl_client_*` files,
+`doveadm_api_key`, `login_greeting`, global keys only) is therefore a
+security boundary: start check 6 refuses any other line (a block, an
+include, any other key), naming only its line number, and
+`TestEdgeDovecotPrivileges` and test 22 run the identity audit again
+after a reload.
 
 **Upgrade.** Image and template must match. A new template with an old
 image exits 127 (no `keepia-dovecot-start`) and fails closed; an old
@@ -513,18 +529,28 @@ exec -u 1000:1000 edge-dovecot doveadm ...`; each run as vmail parses the
 configuration into the 8 MiB `/tmp`, so a few at a time), and `doveadm
 reload` or `kick` as root.
 
-**Residual (accepted risk N18, [architecture](architecture.md)).** In
-high-performance mode one login process serves up to 64 connections, so a
+**Residual (accepted risk N18, [architecture](architecture.md)).** Every
+login process maps the whole parsed configuration, the store-client key
+and `doveadm_api_key` included; with the master credential of any session
+it serves it holds what R-STORE-KEY-EDGE-DOVECOT says opens a store, and
+only the doveadm socket's group keeps it from using the API key. In
+high-performance mode one login process serves up to 64 connections (a
+limit it enforces itself, no bound against a compromised one), so a
 compromised one sees the other sessions it serves, the master credential
 in their proxy replies included; per-mailbox credentials are
 keepia/mail#69. The login processes can write anvil's `who` (forged or
-dropped sessions), so keepia/mail#44's agent treats `who` as untrusted. A
-forged pid lets a kick signal any uid 1000 process, anvil itself
-included; the master restarts it, but a restarted anvil has an empty `who`
-and sessions open across it can no longer be kicked until they end. The
-agent of keepia/mail#44 detects an anvil restart around a kick and then
-falls back to a forced close (reload with `shutdown_clients = yes` or a
-restart of edge Dovecot). Lateral paths stay from the login chroot to
+dropped sessions), so keepia/mail#44's agent treats `who` as untrusted,
+and kick type A is self-reported: a compromised login process can answer
+a kick as done without closing the session. A forged pid lets a kick
+signal any uid 1000 process, anvil itself included; the master restarts
+it, but a restarted anvil has an empty `who` and sessions open across it
+can no longer be kicked until they end. So a kick is best effort, and a
+revocation that must hold uses the forced close unconditionally (reload
+with `shutdown_clients = yes` or a restart of edge Dovecot,
+keepia/mail#44). Known and unchanged by keepia/mail#49: each login
+process's anvil connection (`LOOKUP` tells whether a user has sessions),
+log pipe and status pipe to the root master, and LMTP on port 24 over
+edge-private (recipient enumeration, unfiltered delivery). Lateral paths stay from the login chroot to
 vmail processes: `login/stats-writer` (stats), `login/dns-client`
 (dns-client) and `login/login` (the auth process, which takes the login
 processes' authentication requests); a defect in one of them gives uid

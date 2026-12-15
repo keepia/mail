@@ -179,6 +179,13 @@ func checkListeners(e doveconfBlocks) []string {
 		user := resolve(svc["user"])
 		root := user == "" || user == "root"
 		if s == "config" || s == "doveadm" {
+			// Root by design (the agent's reload needs doveadm as root),
+			// reachable over unix sockets only: never an inet listener.
+			for _, l := range live {
+				if strings.HasPrefix(l, "inet_listener") {
+					bad = append(bad, fmt.Sprintf("root service %s has an inet listener %s", s, l))
+				}
+			}
 			continue
 		}
 		if root {
@@ -481,12 +488,16 @@ func TestEdgeDovecotPrivileges(t *testing.T) {
 	if f := fields(p.auth("lookup", "lmtp", "one@example.test", "", 0)); f["port"] != "20002" {
 		t.Fatalf("LMTP lookup through the auth worker: %v", f)
 	}
-	out := must(t, "exec", p.name, "/probe", "-mode", "identities", "-user", "one@example.test", "-api-socket", "/run/keepia/dovecot-api/doveadm.sock",
-		"-api-key", base64.StdEncoding.EncodeToString([]byte(apiKey)))
-	t.Log(out)
-	if !strings.Contains(out, "auth_workers_with_2526=") || strings.Contains(out, "auth_workers_with_2526=0 ") {
-		t.Fatalf("no auth worker was replayed: %s", out)
+	audit := func(when string) {
+		t.Helper()
+		out := must(t, "exec", p.name, "/probe", "-mode", "identities", "-user", "one@example.test", "-api-socket", "/run/keepia/dovecot-api/doveadm.sock",
+			"-api-key", base64.StdEncoding.EncodeToString([]byte(apiKey)))
+		t.Logf("%s: %s", when, out)
+		if !strings.Contains(out, "auth_workers_with_2526=") || strings.Contains(out, "auth_workers_with_2526=0 ") {
+			t.Fatalf("%s: no auth worker was replayed: %s", when, out)
+		}
 	}
+	audit("at start")
 
 	pids := func(name string) []string {
 		var out []string
@@ -590,6 +601,13 @@ func TestEdgeDovecotPrivileges(t *testing.T) {
 	if t.Failed() {
 		t.FailNow()
 	}
+	// On a reload the master takes its settings from the config process,
+	// which reads keepia.conf: the whole audit again, on the processes of
+	// the new generation (an LMTP lookup starts its auth worker).
+	if f := fields(p.auth("lookup", "lmtp", "one@example.test", "", 0)); f["port"] != "20002" {
+		t.Fatalf("LMTP lookup after the reload: %v", f)
+	}
+	audit("after the reload")
 
 	// A forged CONNECT in a login process's anvil pipe (fd 3, as a compromised
 	// login process could write it) names the master's pid; the next kick of

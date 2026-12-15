@@ -431,15 +431,13 @@ func settledRoots(id identity, roots []int) ([]proc, error) {
 }
 
 // otherSockets lists every socket under /run/dovecot but the per-pid admin
-// sockets, which identity-check checks one by one.
+// sockets, which identity-check checks one by one. It runs as root without
+// DAC_OVERRIDE; a directory it cannot read fails the audit.
 func otherSockets() ([]string, error) {
 	var out []string
 	err := filepath.WalkDir("/run/dovecot", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			if d != nil && d.IsDir() && path != "/run/dovecot" {
-				return fs.SkipDir
-			}
-			return err
+			return err // an unreadable directory would hide its sockets
 		}
 		if d.Type()&fs.ModeSocket != 0 && !strings.HasPrefix(path, "/run/dovecot/srv.") {
 			out = append(out, path)

@@ -615,20 +615,35 @@ These risks are accepted by the maintainer: M1 (comment
   run as their own uid (`dovenull`) in a chroot under a root master with
   five capabilities (keepia/mail#49; [edge
   service](edge-service.md#privileges)): they cannot open the auth socket,
-  the agent's files or the doveadm socket. What remains of N18 there: in
-  the high-performance login mode (keepia/mail#2) one login process serves
-  up to 64 connections, so a compromised one sees the master credential in
-  the proxy replies of the sessions it serves (per-mailbox credentials:
-  keepia/mail#69); login processes can write anvil's `who`, so the agent
-  treats it as untrusted; and a forged pid there lets a kick signal any
-  uid 1000 process, anvil itself included, which empties `who` and leaves
-  sessions open across the restart un-kickable until they end (the agent
-  then falls back to a forced close, keepia/mail#44). Lateral paths stay
-  from the login chroot to vmail processes: `login/stats-writer` (stats),
-  `login/dns-client` (dns-client) and `login/login` (the auth process,
-  which takes the login processes' authentication requests); a defect in
-  one of them gives uid 1000, and as its owner the auth process could
-  query `auth-userdb` with `PASS`. C13 (nothing
+  the agent's files or the doveadm socket. What remains of N18 there:
+  every login process maps the whole configuration Dovecot parsed
+  (`dovecot.conf` with `keepia.conf`: the store-client key and
+  `doveadm_api_key` are in its memory), so with the master credential
+  from any session it serves it has what R-STORE-KEY-EDGE-DOVECOT says
+  opens a store, and only the doveadm socket's group keeps it from using
+  the API key; in the high-performance login mode (keepia/mail#2) one
+  login process serves up to 64 connections, a limit the process enforces
+  itself, not one against a compromised process, and it sees the master
+  credential in the proxy replies of the sessions it serves (per-mailbox
+  credentials: keepia/mail#69). Login processes can write anvil's `who`,
+  so the agent treats it as untrusted, and kick type A is self-reported:
+  a compromised login process can drop a session from `who`
+  (`DISCONNECT`) or answer a kick as done without closing it. A forged
+  pid there lets a kick signal any uid 1000 process, anvil itself
+  included, which empties `who`. So a kick is best effort: a revocation
+  that must hold uses the forced close unconditionally (reload with
+  `shutdown_clients = yes` or a restart of edge Dovecot,
+  keepia/mail#44). Lateral paths stay from the login chroot to vmail
+  processes: `login/stats-writer` (stats), `login/dns-client`
+  (dns-client) and `login/login` (the auth process, which takes the
+  login processes' authentication requests); a defect in one of them
+  gives uid 1000, and as its owner the auth process could query
+  `auth-userdb` with `PASS`. Also known and unchanged by keepia/mail#49:
+  each login process's anvil connection (fd 3, `anvil-connect-limit`;
+  its `LOOKUP` tells whether a user has sessions), its log pipe (stderr)
+  and its status pipe to the root master, and LMTP on port 24 over
+  edge-private (recipient enumeration, unfiltered delivery into the
+  store path). C13 (nothing
   chroots) ends on the edge; store Dovecot stays rootless without
   capabilities. Ports below 1024 bind without `NET_BIND_SERVICE` because
   Docker sets `net.ipv4.ip_unprivileged_port_start=0` in the container
@@ -913,12 +928,17 @@ Dovecot 2.4.5, no source patch (maintainer, 2026-12-03).
   connection to anvil (`anvil-connect-limit`, kick type A; not the
   per-pid admin sockets), which needs the high-performance login mode
   (`client_limit > 1`, `mail_max_userip_connections > 0`); after a kick
-  the agent checks for an anvil restart (N18) before it relies on it. On
-  the edge the master parses the configuration as root with groups [0]
-  and skips `!include_try keepia.conf` (it cannot search the agent
-  directory; measured: a `process_min_avail` there has no effect), so
-  `keepia.conf` holds no master-level setting (no service, listener,
-  process limit or `base_dir`); only `config` reads it.
+  the agent checks for an anvil restart (N18) before it relies on it, and
+  a revocation that must hold (a disabled mailbox, a changed password)
+  uses the forced close unconditionally: login processes report kicks
+  themselves (N18). On
+  the edge `keepia.conf` is as privileged as `dovecot.conf`: from the
+  first reload on the master takes its settings from the `config`
+  process, which reads it (measured: a `service imap-login` block there
+  changed the login processes' groups after a reload). The closed edge
+  template (global keys `ssl_client_*`, `doveadm_api_key`,
+  `login_greeting`) is a security boundary: the writer emits nothing else,
+  and edge Dovecot's start check refuses any other line.
 - **Generation budget: one old generation** (maintainer, 2026-12-06,
   replaces "p ≤ K_old−2 with K_old ≥ 3"): on the edge every old generation
   keeps its login processes and their heap, about 100 MB per generation at

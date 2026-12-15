@@ -882,6 +882,21 @@ edge_matrix() {
 	edge_volume agent-closed 65532:1000 0700 "${files[@]}"
 	edge_volume agent-noconf 65532:1000 0750 keepia.conf 65532:1000 0600 ca.pem 65532:1000 0640 client.key 65532:1000 0640
 	edge_volume agent-noca 65532:1000 0750 keepia.conf 65532:1000 0640 ca.pem 65532:1000 0600 client.key 65532:1000 0640
+	# keepia.conf beyond the closed edge template (the master applies it
+	# from the first reload on): a block, an include, another global key.
+	local extra name base=$edge_fixture
+	for extra in 'block:service imap-login {\n  extra_groups = keepia-edge-auth\n}' 'include:!include_try /etc/dovecot/conf.d/x.conf' \
+		'key:default_internal_user = root'; do
+		name=${extra%%:*}
+		edge_fixture=$base/$name
+		mkdir "$edge_fixture"
+		cp "$base/keepia.conf" "$base/ca.pem" "$base/client.key" "$edge_fixture/"
+		printf '%b\n' "${extra#*:}" >>"$edge_fixture/keepia.conf"
+		chmod 755 "$edge_fixture"
+		chmod 644 "$edge_fixture"/*
+		edge_volume "agent-$name" 65532:1000 0750 "${files[@]}"
+	done
+	edge_fixture=$base
 	# keepia/mail#44's doveadm socket directory: a tmpfs volume
 	# (nosuid,nodev,noexec), or a plain one (api-plain, without them).
 	local api
@@ -927,6 +942,9 @@ edge_matrix() {
 	edge_case 'keepia.conf present, agent directory 0700' refuse 'agent: agent directory not searchable by the config identity' "agent=$prefix-agent-closed:ro"
 	edge_case 'keepia.conf unreadable' refuse 'agent: ' "agent=$prefix-agent-noconf:ro"
 	edge_case 'a referenced file unreadable (the CA)' refuse 'agent: doveconf: ' "agent=$prefix-agent-noca:ro"
+	edge_case 'keepia.conf with a service block' refuse 'agent: keepia.conf line 4: not a template key' "agent=$prefix-agent-block:ro"
+	edge_case 'keepia.conf with an include' refuse 'agent: keepia.conf line 4: not a template key' "agent=$prefix-agent-include:ro"
+	edge_case 'keepia.conf with another global key' refuse 'agent: keepia.conf line 4: not a template key' "agent=$prefix-agent-key:ro"
 	# Check 6 sees the agent directory with the config identity: mounted at
 	# its parent instead, check 3 refuses it.
 	edge_case 'agent volume at /var/lib/keepia' refuse 'mounts: unexpected mount /var/lib/keepia' "extra=-v $prefix-agent:/var/lib/keepia:ro,nocopy"
@@ -935,12 +953,18 @@ edge_matrix() {
 		"extra=--mount type=bind,src=$edge_fixture/start-copy,dst=/usr/local/bin/keepia-dovecot-start,readonly"
 	edge_case 'a read-only volume at /var' refuse 'mounts: unexpected mount /var' "extra=-v $prefix-api-plain:/var:ro,nocopy"
 	edge_case 'a read-only volume at /usr/lib/dovecot' refuse 'mounts: unexpected mount /usr/lib/dovecot' "extra=-v $prefix-api-plain:/usr/lib/dovecot:ro,nocopy"
-	edge_case 'a writable volume at a new top-level path' refuse 'mounts: unexpected writable mount /scratch' "extra=-v $prefix-api-plain:/scratch:nocopy"
-	edge_case 'a read-only volume at a new top-level path' refuse 'mounts: unexpected mount /scratch, not a regular file' "extra=-v $prefix-api-plain:/scratch:ro,nocopy"
-	edge_case 'a read-only file at a new top-level path' start '' "extra=--mount type=bind,src=$edge_fixture/stray,dst=/scratch,readonly"
-	edge_case 'a read-only socket bind at a new top-level path' refuse 'mounts: /scratch is a socket' "extra=--mount type=bind,src=$sock,dst=/scratch,readonly"
+	edge_case 'a read-only file at a new top-level path' refuse 'mounts: unexpected mount /scratch' "extra=--mount type=bind,src=$edge_fixture/stray,dst=/scratch,readonly"
+	edge_case 'a read-only file at /probe (the tests'"'"' probe)' start '' "extra=--mount type=bind,src=$edge_fixture/stray,dst=/probe,readonly"
+	edge_case 'a writable file at /probe' refuse 'mounts: /probe is rw' "extra=--mount type=bind,src=$edge_fixture/stray,dst=/probe"
+	edge_case 'a read-only volume at /edge-probe' refuse 'mounts: /edge-probe is not a regular file' "extra=-v $prefix-api-plain:/edge-probe:ro,nocopy"
+	edge_case 'a read-only socket bind at /probe' refuse 'mounts: /probe is a socket' "extra=--mount type=bind,src=$sock,dst=/probe,readonly"
 	edge_case 'a read-only socket bind under /dev' refuse 'mounts: /dev/x is a socket' "extra=--mount type=bind,src=$sock,dst=/dev/x,readonly"
-	edge_case 'a device node at a new top-level path' refuse 'mounts: /scratch is a device node' "extra=--mount type=bind,src=/dev/null,dst=/scratch,readonly"
+	edge_case 'a device node at /probe' refuse 'mounts: /probe is a device node' "extra=--mount type=bind,src=/dev/null,dst=/probe,readonly"
+	# Docker's default kernel-fs protection (review F2 of PR #70).
+	edge_case 'systempaths=unconfined' refuse 'mounts: /proc/sys is not Docker'"'"'s read-only proc mount' 'extra=--security-opt systempaths=unconfined'
+	edge_case 'a writable cgroup bind' refuse 'mounts: /sys/fs/cgroup is ' 'extra=--mount type=bind,src=/sys/fs/cgroup,dst=/sys/fs/cgroup'
+	edge_case 'an extra device (--device)' refuse 'mounts: device node /dev/xnull' 'extra=--device /dev/null:/dev/xnull'
+	edge_case 'listen 0.0.0.0' refuse 'listen: KEEPIA_DOVECOT_LISTEN [0.0.0.0], want the container'"'"'s own address' listen=0.0.0.0
 	edge_case 'tty: true (devpts at /dev/console)' start '' extra=-t
 	edge_case 'the doveadm socket directory 0:2528 0750' start '' "extra=-v $prefix-api:/run/keepia/dovecot-api:nocopy"
 	edge_case 'the doveadm socket directory 0:2528 0770' refuse 'mounts: /run/keepia/dovecot-api is 0:2528 770' "extra=-v $prefix-api-wide:/run/keepia/dovecot-api:nocopy"
