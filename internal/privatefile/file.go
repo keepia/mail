@@ -5,12 +5,14 @@ package privatefile
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -194,6 +196,40 @@ func (d *Dir) CopyFrom(name string, source *Dir, sourceName string, limit int, s
 	return d.WriteFrom(name, f, size, mode)
 }
 
+// CopyFromAt is CopyFrom with the published file's modification time set to
+// mtime on the temporary file before the rename. A reader that rereads the file
+// when its mtime changes (Dovecot's passwd-file) then sees every replacement,
+// also one of the same size within the same second.
+func (d *Dir) CopyFromAt(name string, source *Dir, sourceName string, limit int, sourceMode, mode fs.FileMode, mtime time.Time) error {
+	f, size, err := source.openRead(sourceName, limit, sourceMode)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = f.Close() }()
+	return d.writeFrom(name, f, size, mode, &mtime)
+}
+
+// Digest returns the SHA-256 of a verified file, streamed through a fixed
+// buffer, and its modification time.
+func (d *Dir) Digest(name string, limit int, mode fs.FileMode) ([32]byte, time.Time, error) {
+	var sum [32]byte
+	f, size, err := d.openRead(name, limit, mode)
+	if err != nil {
+		return sum, time.Time{}, err
+	}
+	defer func() { _ = f.Close() }()
+	var st unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &st) != nil {
+		return sum, time.Time{}, ErrRefused
+	}
+	h := sha256.New()
+	if n, err := io.CopyBuffer(h, io.LimitReader(f, int64(size)+1), make([]byte, 32<<10)); err != nil || n != int64(size) {
+		return sum, time.Time{}, ErrRefused
+	}
+	copy(sum[:], h.Sum(nil))
+	return sum, time.Unix(st.Mtim.Unix()), nil
+}
+
 func (d *Dir) step(name string) error {
 	if d.after != nil {
 		return d.after(name)
@@ -238,6 +274,10 @@ func (d *Dir) Write(name string, data []byte, mode fs.FileMode) error {
 // WriteFrom streams exactly size bytes into a private temporary file. The caller
 // bounds the reader with a deadline; short/long streams never replace the target.
 func (d *Dir) WriteFrom(name string, reader io.Reader, size int, mode fs.FileMode) error {
+	return d.writeFrom(name, reader, size, mode, nil)
+}
+
+func (d *Dir) writeFrom(name string, reader io.Reader, size int, mode fs.FileMode, mtime *time.Time) error {
 	if !validName(name) || (d.group >= 0 && mode != 0o440) || size < 0 || size > 8<<20 || (mode != 0o600 && mode != 0o400 && mode != 0o440 && mode != 0o444) {
 		return ErrRefused
 	}
@@ -286,6 +326,12 @@ func (d *Dir) WriteFrom(name string, reader io.Reader, size int, mode fs.FileMod
 	}
 	if err := d.step("written"); err != nil {
 		return err
+	}
+	if mtime != nil {
+		ts := unix.NsecToTimespec(mtime.UnixNano())
+		if unix.UtimesNanoAt(d.FD(), tmp, []unix.Timespec{ts, ts}, unix.AT_SYMLINK_NOFOLLOW) != nil {
+			return ErrRefused
+		}
 	}
 	if d.fsync(f) != nil {
 		return ErrRefused
