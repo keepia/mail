@@ -138,3 +138,27 @@ func TestAgentCounterDamageAndReserveFailure(t *testing.T) {
 		})
 	}
 }
+
+// A reservation whose first write never reached the directory retries on a
+// pristine directory; a completed publication or a leftover refuses.
+func TestAgentFailedFirstWrite(t *testing.T) {
+	b := controlBundle(t, pkitest.NewKeys(t, testNow))
+	reserve := func(uint64) error { return nil }
+	p := agentDir(t)
+	if _, e := WriteWithFloorState(p, b, 5, true, 2, reserve); !errors.Is(e, ErrRefused) {
+		t.Fatal("a published volume without a counter was reset:", e)
+	}
+	if e := os.WriteFile(filepath.Join(p, pendingFile), nil, 0o400); e != nil {
+		t.Fatal(e)
+	}
+	if _, e := WriteWithFloorState(p, b, 5, false, 2, reserve); !errors.Is(e, ErrRefused) {
+		t.Fatal("a leftover of an interrupted write was accepted:", e)
+	}
+	if e := os.Remove(filepath.Join(p, pendingFile)); e != nil {
+		t.Fatal(e)
+	}
+	n, e := WriteWithFloorState(p, b, 5, false, 2, reserve)
+	if e != nil || n != 6 {
+		t.Fatalf("retry after a failed first write: %d %v", n, e)
+	}
+}

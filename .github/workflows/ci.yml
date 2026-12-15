@@ -435,6 +435,19 @@ jobs:
           GOFLAGS: -mod=readonly
           GOWORK: "off"
         run: bash scripts/dovecot-primitives-test.sh
+      # The agent's Dovecot apply (keepia/mail#40, part 4a): its Dovecot step
+      # as a new agent per phase against real edge and store Dovecots of the
+      # verified mail-dovecot image (migration, first apply, data-only G,
+      # mail_crypt, deferral, refused set, API key, anvil restart). The test
+      # binary runs in the verified Keepia image.
+      - name: Native Dovecot apply (agent)
+        env:
+          KEEPIA_DOVECOT_TEST_IMAGE: ${{ steps.dovecot.outputs.image }}
+          KEEPIA_GATE_TEST_IMAGE: ${{ steps.keepia.outputs.image }}
+          GOENV: "off"
+          GOFLAGS: -mod=readonly
+          GOWORK: "off"
+        run: bash scripts/dovecot-apply-test.sh
       - name: Compose template (tests 6, 8-14, 22)
         env:
           KEEPIA_IMAGE: ${{ steps.keepia.outputs.image }}

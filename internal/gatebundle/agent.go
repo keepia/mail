@@ -26,17 +26,34 @@ func NextGeneration(file, reserved uint64, generation int64) (uint64, error) {
 // the agent must reserve a fresh number on retry, including after restart.
 // Unlike control Write, corrupt/missing existing counters never use wall time.
 func WriteWithFloor(dir string, b *Bundle, reserved uint64, generation int64, reserve func(uint64) error) (uint64, error) {
+	return WriteWithFloorState(dir, b, reserved, reserved != 0, generation, reserve)
+}
+
+// WriteWithFloorState is WriteWithFloor with the journal's knowledge whether
+// a write ever reached dir (PublishWithFloorState).
+func WriteWithFloorState(dir string, b *Bundle, reserved uint64, published bool, generation int64, reserve func(uint64) error) (uint64, error) {
 	content, err := encode(b)
 	if err != nil {
 		return 0, err
 	}
-	return PublishWithFloor(dir, BundleFile, content, reserved, generation, reserve)
+	return PublishWithFloorState(dir, BundleFile, content, reserved, published, generation, reserve)
 }
 
 // PublishWithFloor publishes a validated bundle or egress routes, with generation
 // last. Callers must validate the complete role object before calling; names are
 // a closed set. The durable pending marker retains the control-writer contract.
 func PublishWithFloor(dir, name string, content []byte, reserved uint64, generation int64, reserve func(uint64) error) (uint64, error) {
+	return PublishWithFloorState(dir, name, content, reserved, reserved != 0, generation, reserve)
+}
+
+// PublishWithFloorState is PublishWithFloor where published says whether a
+// publication ever completed on dir. A missing counter is refused only
+// then (a wiped volume); with a reservation but no completed publication
+// (the first write failed, for example on a read-only volume) a pristine
+// volume, holding none of the publication's names, takes the next number
+// above the reservation. Any leftover of an interrupted write is still
+// refused for operator recovery.
+func PublishWithFloorState(dir, name string, content []byte, reserved uint64, published bool, generation int64, reserve func(uint64) error) (uint64, error) {
 	if (name != BundleFile && name != "egress.json") || len(content) == 0 || len(content) > maxBundle || reserve == nil {
 		return 0, ErrRefused
 	}
@@ -56,7 +73,7 @@ func PublishWithFloor(dir, name string, content []byte, reserved uint64, generat
 	if errors.Is(err, fs.ErrNotExist) {
 		// A pristine volume is the only safe missing-counter case. A durable
 		// reservation alone also proves this is no longer a first publication.
-		if reserved != 0 {
+		if published {
 			return 0, ErrRefused
 		}
 		for _, n := range []string{BundleFile, "egress.json", pendingFile, BundleFile + ".tmp", "egress.json.tmp", GenerationFile + ".tmp"} {

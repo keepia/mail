@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strconv"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 )
@@ -138,4 +139,34 @@ func TestPrivateCopyFrom(t *testing.T) {
 			noSourceDescriptor(t, sourceFile)
 		})
 	}
+}
+
+// TestPrivateCopyFromAtAndDigest: the mtime is set on the temporary file
+// before the rename (keepia/mail#40, design 10), and Digest streams the
+// checked file's SHA-256 with that mtime.
+func TestPrivateCopyFromAtAndDigest(t *testing.T) {
+	sourcePath, destinationPath := privateDir(t), privateDir(t)
+	source, destination := openTest(t, sourcePath), openTest(t, destinationPath)
+	raw := []byte("a@example.test::1000:1000::::userdb_quota_storage_size=1\n")
+	if e := os.WriteFile(filepath.Join(sourcePath, "source"), raw, 0600); e != nil {
+		t.Fatal(e)
+	}
+	at := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+	if e := destination.CopyFromAt("target", source, "source", 1<<20, 0600, 0400, at); e != nil {
+		t.Fatal(e)
+	}
+	sum, mtime, e := destination.Digest("target", 1<<20, 0400)
+	if e != nil || sum != sha256.Sum256(raw) || !mtime.Equal(at) {
+		t.Fatalf("digest %x mtime %v: %v", sum, mtime, e)
+	}
+	if _, _, e := destination.Digest("target", 1<<20, 0600); e == nil {
+		t.Fatal("Digest ignored the mode")
+	}
+	if _, _, e := destination.Digest("target", len(raw)-1, 0400); e == nil {
+		t.Fatal("Digest ignored the limit")
+	}
+	if _, _, e := destination.Digest("missing", 1<<20, 0400); !errors.Is(e, os.ErrNotExist) {
+		t.Fatal("missing file:", e)
+	}
+	noSourceDescriptor(t, filepath.Join(sourcePath, "source"))
 }

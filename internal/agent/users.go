@@ -7,12 +7,13 @@ import (
 	"github.com/keepia/mail/internal/desiredstate"
 )
 
-// userLine renders the fixed interface from an already shared-validated user.
+// userLine renders the fixed interface from an already shared-validated user:
+// no password (every direct login is refused; master logins work), uid and
+// gid 1000, no home (Dovecot takes it from mail_home) and the quota
+// (keepia/mail#40, design 10).
 func userLine(dst []byte, u desiredstate.User) []byte {
 	dst = append(dst, u.Address...)
-	dst = append(dst, "::1000:1000::/var/vmail/"...)
-	dst = strconv.AppendInt(dst, u.ID, 10)
-	dst = append(dst, "::userdb_quota_storage_size="...)
+	dst = append(dst, "::1000:1000::::userdb_quota_storage_size="...)
 	dst = strconv.AppendInt(dst, u.Quota, 10)
 	return append(dst, '\n')
 }

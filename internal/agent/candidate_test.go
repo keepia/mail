@@ -22,13 +22,19 @@ func snapshotOutputs(t *testing.T, c Config) map[string]string {
 	t.Helper()
 	out := map[string]string{}
 	for _, v := range c.requiredVolumes() {
-		files, e := os.ReadDir(c.Volumes[v])
-		must(t, e)
-		for _, file := range files {
-			raw, e := os.ReadFile(filepath.Join(c.Volumes[v], file.Name()))
-			must(t, e)
-			out[string(v)+"/"+file.Name()] = sum(raw)
-		}
+		root := c.Volumes[v]
+		must(t, filepath.WalkDir(root, func(path string, d os.DirEntry, e error) error {
+			if e != nil || d.IsDir() {
+				return e
+			}
+			raw, e := os.ReadFile(path)
+			if e != nil {
+				return e
+			}
+			rel, _ := filepath.Rel(root, path)
+			out[string(v)+"/"+rel] = sum(raw)
+			return nil
+		}))
 	}
 	return out
 }

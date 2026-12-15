@@ -959,6 +959,62 @@ Dovecot 2.4.5, no source patch (maintainer, 2026-12-03).
   in high-performance mode with `client_limit = 64` and the per-class caps of
   Q2 (b) (`docs/development/dovecot-reload.md`).
 
+**The agent's apply** (keepia/mail#40, part 4a; the need reloads, pair
+kicks and their unknown policy follow in part 4b). Details, the phase and
+crash tables: `docs/development/agent.md`, "Dovecot apply".
+
+- **Data never waits for a set:** per G the agent writes the store gate,
+  promotes the store-gate key, writes `users` and `master` (only changed
+  bytes), then runs the store's Dovecot step; on the edge the gate routes,
+  `replica.json` (while G's service anchor is the loaded set's `trust.pem`,
+  always in 0.2.0), then the edge's Dovecot step. A deferred, refused or
+  pending set only sets that role's Dovecot status. Only a foreign write
+  into the agent's own volume or journal (an unknown name, a key or marker
+  the agent did not write) stops the pass with `ErrRecovery`.
+- **Material:** the edge `client.pem` is the PKCS#8 key, then the leaf;
+  `trust.pem` holds only the service anchor, which issues the store gates'
+  server certificates (the `store-client` anchor issues the edge leaf and
+  verifies nothing for it). The store set is the PKCS#8 mail_crypt pair.
+  `users` lines have no password and no home
+  (`address::1000:1000::::userdb_quota_storage_size=N`): every direct login
+  is refused, master logins work, home comes from `mail_home`. A rewrite
+  raises the file's mtime to at least the previous one plus 1 s.
+- **Rollback by the pointer, never by a reload:** a reload whose marker does
+  not appear while Dovecot keeps the previous marker with the same S was
+  refused; the agent writes the previous `keepia.conf` byte for byte and
+  keeps the refused set until its next set write. If that refused set's
+  marker appears later (a delayed reload), the pointer moves forward to it
+  (late acceptance). The previous configuration is always the last one
+  observed, never just the pointer on disk.
+- **The greeting path is the login processes':** the probe connects to the
+  role's private plain IMAP listener, which login processes serve. On the
+  edge a compromised login process (N18) can answer it: showing the previous
+  marker after a real reload gives a false refusal (rollback, `apply_failed`,
+  the digest pinned until G changes), and an unknown marker or a new S gives
+  `ErrRecovery`. It cannot show the target marker of a set its generation
+  never loaded, so it cannot trigger the key promotion early. A probe that
+  login processes do not serve is a handoff to part 4b and #44. No greeting
+  means no decision (`pending`): S, the anvil baseline and the persistent
+  causes need it. A greeting without the Keepia marker (no set of ours
+  loaded) has no S; the decision then skips the anvil guard.
+- **Normal reloads** (a new set without a need) wait for a known edge
+  state: `who`, then `processStatus` (`imap-login`, `pop3-login`, `anvil`);
+  a session whose login pid is not a current login pid belongs to an old
+  generation and defers the reload. This order can only over-count. A
+  session row without an IP or with a name outside the address grammar,
+  refused or unreachable calls, or an anvil pid other than the one
+  journaled under the same S (anvil restarted and lost its kick table)
+  defer it too. Refusals by the allowlist and a key Dovecot has not loaded
+  are logged at ERROR and make the role unhealthy until they clear. Normal
+  reloads are at least 60 s apart; a refused set's digest is not retried
+  until G changes or the agent restarts. The store has no kick and no
+  budget.
+- **The doveadm API key is immutable per volume:** it is read back from
+  `keepia.conf`, kept in memory, and replaced only when neither exists (a
+  pointer lost while the agent was down: Dovecot answers 401 until it
+  restarts, logged at ERROR). The edge allowlist gains `"process status"`:
+  `reload who "proxy kick" "process status"`; the store's is `reload`.
+
 **Where #5 implements the reload paths** (from the coordinator
 note, which records the approved #5 plan, comment 6811730209, approved in
 comment 6812459586; it adds no new requirement):

@@ -919,7 +919,10 @@ ruleset requires `docker`, `compose` and `compose (arm64)`.
   measurement (`scripts/dovecot-reload-test.sh`) and the agent's Dovecot
   apply primitives (`scripts/dovecot-primitives-test.sh`: sets and
   `keepia.conf` through `doveconf -n`, the doveadm HTTP API on its Unix
-  socket, marker and per-start token across reload and restart). Then
+  socket, marker and per-start token across reload and restart) and the
+  agent's Dovecot apply (`scripts/dovecot-apply-test.sh`, keepia/mail#40:
+  migration, first apply, data-only G, mail_crypt, deferral, refused set,
+  API key, anvil restart; [agent](agent.md#native-dovecot-apply-fixture)). Then
   `scripts/compose-test.sh` (tests 6 and 8–14), `./km migrate` and `./km
   migrate status` (test 7: version 1 applied), `scripts/km-cli-test.sh`
   (test 7b: the [operator CLI](#operator-cli) through `./km`, with a store
