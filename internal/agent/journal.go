@@ -74,17 +74,29 @@ const (
 	PhaseObserved       = "observed"
 )
 
-// DovecotProgress is the apply state of one Dovecot volume: the target G, the
-// set the pointer names (or is about to name) with its digest, the marker T,
-// the last seen per-start token S, the previous set and the phase.
+// MaxReloadPIDs bounds the login pid snapshot journaled with reload_sent.
+const MaxReloadPIDs = 32
+
+// DovecotProgress is the apply record of one Dovecot volume (plan of
+// keepia/mail#40, design 4): the target G; the set the pointer names (or is
+// about to name) with its digest and marker T; the previous configuration,
+// always the last one observed loaded (the rollback target); the set and
+// marker of a rolled-back attempt, kept for late acceptance until the next
+// set write; the last seen per-start token S and the anvil pid seen under it;
+// the login pids taken right before the reload; and the phase.
 type DovecotProgress struct {
-	Target    int64  `json:"target_generation"`
-	Set       uint64 `json:"set"`
-	SetSHA256 string `json:"set_sha256"`
-	Marker    string `json:"marker"`
-	Start     string `json:"start"`
-	Previous  uint64 `json:"previous_set"`
-	Phase     string `json:"phase"`
+	Target         int64  `json:"target_generation"`
+	Set            uint64 `json:"set"`
+	SetSHA256      string `json:"set_sha256"`
+	Marker         string `json:"marker"`
+	Start          string `json:"start"`
+	Previous       uint64 `json:"previous_set"`
+	PreviousMarker string `json:"previous_marker"`
+	FailedSet      uint64 `json:"failed_set"`
+	FailedMarker   string `json:"failed_marker"`
+	AnvilPID       int    `json:"anvil_pid"`
+	ReloadPIDs     []int  `json:"reload_pids,omitempty"`
+	Phase          string `json:"phase"`
 }
 
 // Floor is the last accepted report of one component, so reports stay
@@ -152,16 +164,15 @@ type stateV1 struct {
 }
 
 // journalNames is the closed name set of the journal directory: the journal,
-// its initialization marker, the revocation files (design 9) and the session
-// snapshot files (design 4), each with its temporary name. Anything else
-// refuses recovery.
+// its initialization marker and the revocation files (design 9), each with its
+// temporary name. Anything else refuses recovery. The session snapshot names
+// of keepia/mail#39 are gone: the login pids live in the apply record
+// (keepia/mail#40, design 14).
 var journalNames = []string{
 	"journal.json", "journal.json.tmp", "initialized", "initialized.tmp",
 	"revocation-applied.idx", "revocation-applied.idx.tmp",
 	"revocation-next.idx", "revocation-next.idx.tmp",
 	"revocation-kicks.set", "revocation-kicks.set.tmp",
-	"dovecot-sessions-edge.bin", "dovecot-sessions-edge.bin.tmp",
-	"dovecot-sessions-store.bin", "dovecot-sessions-store.bin.tmp",
 }
 
 // Journal owns one locked identity directory and a durable state snapshot.
@@ -421,8 +432,7 @@ func validateV2(s State) error {
 		return ErrRecovery
 	}
 	for v, p := range s.Dovecot {
-		phase := slices.Contains([]string{PhaseSetWritten, PhasePointerWritten, PhaseReloadSent, PhaseObserved}, p.Phase)
-		if (v != EdgeDovecot && v != StoreDovecot) || !phase || p.Target < 1 || p.Target > s.HighestGeneration || p.Set < 1 || p.Set > dovecotset.MaxSet || p.Previous > dovecotset.MaxSet || p.Previous == p.Set || !digest(p.SetSHA256) || !hexToken(p.Marker, 16) || (p.Start != "" && !hexToken(p.Start, 16)) {
+		if (v != EdgeDovecot && v != StoreDovecot) || validDovecot(p, s.HighestGeneration) != nil {
 			return ErrRecovery
 		}
 	}
@@ -441,6 +451,28 @@ func validateV2(s State) error {
 			return ErrRecovery
 		}
 		if r.Phase == RevocationIndexed && r.NextIndex == "" {
+			return ErrRecovery
+		}
+	}
+	return nil
+}
+
+// validDovecot checks one apply record. The previous and failed sets come
+// with their markers or not at all; a rollback record names the previous set
+// as its target, so Previous may equal Set, while a failed set never does.
+func validDovecot(p DovecotProgress, highest int64) error {
+	phase := slices.Contains([]string{PhaseSetWritten, PhasePointerWritten, PhaseReloadSent, PhaseObserved}, p.Phase)
+	marker := func(set uint64, m string) bool {
+		return set <= dovecotset.MaxSet && (set == 0) == (m == "") && (m == "" || hexToken(m, 16))
+	}
+	if !phase || p.Target < 1 || p.Target > highest || p.Set < 1 || p.Set > dovecotset.MaxSet || !digest(p.SetSHA256) || !hexToken(p.Marker, 16) || (p.Start != "" && !hexToken(p.Start, 16)) {
+		return ErrRecovery
+	}
+	if !marker(p.Previous, p.PreviousMarker) || !marker(p.FailedSet, p.FailedMarker) || (p.FailedSet != 0 && p.FailedSet == p.Set) || p.AnvilPID < 0 || len(p.ReloadPIDs) > MaxReloadPIDs {
+		return ErrRecovery
+	}
+	for _, pid := range p.ReloadPIDs {
+		if pid < 1 {
 			return ErrRecovery
 		}
 	}

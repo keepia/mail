@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -246,7 +247,7 @@ func TestJournalUpgradesV1Once(t *testing.T) {
 }
 
 func TestJournalRefusesUnknownVersionsFieldsAndNames(t *testing.T) {
-	for _, kind := range []string{"v1-unknown-field", "v1-v2-field", "v1-invalid", "v2-unknown-field", "v2-null-floors", "v3", "v0", "unknown-name", "known-names"} {
+	for _, kind := range []string{"v1-unknown-field", "v1-v2-field", "v1-invalid", "v2-unknown-field", "v2-null-floors", "v3", "v0", "unknown-name", "session-snapshot-name", "known-names"} {
 		t.Run(kind, func(t *testing.T) {
 			p := journalDir(t)
 			j, e := OpenJournal(p, strings.Repeat("ab", 16), 2)
@@ -281,8 +282,10 @@ func TestJournalRefusesUnknownVersionsFieldsAndNames(t *testing.T) {
 				raw = bytes.Replace(raw, []byte(`"version":2`), []byte(`"version":0`), 1)
 			case "unknown-name":
 				must(t, os.WriteFile(filepath.Join(p, "revocation.idx"), nil, 0600))
+			case "session-snapshot-name": // #39's names left the closed set in #40
+				must(t, os.WriteFile(filepath.Join(p, "dovecot-sessions-edge.bin"), nil, 0600))
 			case "known-names":
-				for _, n := range []string{"revocation-applied.idx", "revocation-next.idx.tmp", "revocation-kicks.set", "dovecot-sessions-edge.bin", "dovecot-sessions-store.bin.tmp"} {
+				for _, n := range []string{"revocation-applied.idx", "revocation-next.idx.tmp", "revocation-kicks.set", "revocation-kicks.set.tmp"} {
 					must(t, os.WriteFile(filepath.Join(p, n), nil, 0600))
 				}
 			}
@@ -315,7 +318,7 @@ func TestJournalV2MembersMonotone(t *testing.T) {
 	defer j.Close()
 	s := j.State()
 	s.HighestGeneration = 8
-	s.Dovecot[EdgeDovecot] = DovecotProgress{Target: 8, Set: 2, SetSHA256: strings.Repeat("d", 64), Marker: strings.Repeat("1", 32), Start: strings.Repeat("2", 32), Previous: 1, Phase: PhaseReloadSent}
+	s.Dovecot[EdgeDovecot] = DovecotProgress{Target: 8, Set: 2, SetSHA256: strings.Repeat("d", 64), Marker: strings.Repeat("1", 32), Start: strings.Repeat("2", 32), Previous: 1, PreviousMarker: strings.Repeat("3", 32), AnvilPID: 6, ReloadPIDs: []int{41, 42}, Phase: PhaseReloadSent}
 	s.Floors["edge-dovecot/dovecot"] = Floor{Written: 8, Applied: 7, Counter: 4, SHA256: strings.Repeat("e", 64)}
 	s.Floors["edge/postfix"] = Floor{Written: 8, Counter: 2, SHA256: strings.Repeat("e", 64)}
 	s.Revocation = &Revocation{Phase: RevocationReplicaPending, AppliedIndex: strings.Repeat("f", 64), KickSet: strings.Repeat("a", 64), TargetReplica: strings.Repeat("b", 64), TargetGeneration: 8, Pass1DoneAt: 1700000000}
@@ -328,10 +331,10 @@ func TestJournalV2MembersMonotone(t *testing.T) {
 		t.Fatal(e)
 	}
 	got := j.State()
-	if got.Dovecot[EdgeDovecot] != s.Dovecot[EdgeDovecot] || got.Floors["edge-dovecot/dovecot"] != s.Floors["edge-dovecot/dovecot"] || *got.Revocation != *s.Revocation {
+	if !reflect.DeepEqual(got.Dovecot[EdgeDovecot], s.Dovecot[EdgeDovecot]) || got.Floors["edge-dovecot/dovecot"] != s.Floors["edge-dovecot/dovecot"] || *got.Revocation != *s.Revocation {
 		t.Fatalf("v2 members lost: %+v", got)
 	}
-	for _, kind := range []string{"floor-written", "floor-applied", "floor-counter", "floor-same-counter-digest", "floor-removed", "floor-name", "floor-watcher-applied", "floor-non-watcher-null", "floor-above-highest", "dovecot-volume", "dovecot-phase", "dovecot-marker", "dovecot-start", "dovecot-previous", "dovecot-target", "revocation-phase", "revocation-digest", "revocation-indexed-without-next"} {
+	for _, kind := range []string{"floor-written", "floor-applied", "floor-counter", "floor-same-counter-digest", "floor-removed", "floor-name", "floor-watcher-applied", "floor-non-watcher-null", "floor-above-highest", "dovecot-volume", "dovecot-phase", "dovecot-marker", "dovecot-start", "dovecot-previous", "dovecot-failed-is-target", "dovecot-failed-marker", "dovecot-anvil", "dovecot-reload-pids", "dovecot-reload-pid-zero", "dovecot-target", "revocation-phase", "revocation-digest", "revocation-indexed-without-next"} {
 		t.Run(kind, func(t *testing.T) {
 			s := j.State()
 			f := s.Floors["edge-dovecot/dovecot"]
@@ -365,7 +368,20 @@ func TestJournalV2MembersMonotone(t *testing.T) {
 			case "dovecot-start":
 				d.Start = strings.Repeat("Z", 32)
 			case "dovecot-previous":
-				d.Previous = d.Set
+				d.PreviousMarker = ""
+			case "dovecot-failed-is-target":
+				d.FailedSet, d.FailedMarker = d.Set, strings.Repeat("4", 32)
+			case "dovecot-failed-marker":
+				d.FailedSet = 3
+			case "dovecot-anvil":
+				d.AnvilPID = -1
+			case "dovecot-reload-pids":
+				d.ReloadPIDs = make([]int, MaxReloadPIDs+1)
+				for i := range d.ReloadPIDs {
+					d.ReloadPIDs[i] = i + 1
+				}
+			case "dovecot-reload-pid-zero":
+				d.ReloadPIDs = []int{0}
 			case "dovecot-target":
 				d.Target = 9
 			case "revocation-phase":

@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"crypto/ecdsa"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
 	"net/netip"
@@ -13,6 +12,7 @@ import (
 
 	"github.com/keepia/mail/internal/agentprotocol"
 	"github.com/keepia/mail/internal/desiredstate"
+	"github.com/keepia/mail/internal/dovecotset"
 	"github.com/keepia/mail/internal/edgereplica"
 	"github.com/keepia/mail/internal/gate"
 	"github.com/keepia/mail/internal/gatebundle"
@@ -23,14 +23,18 @@ import (
 type renderedFile struct {
 	stage, name string
 	volume      Volume
+	// obsolete stage names of the flat writer stay in staging's closed set
+	// for removal only (keepia/mail#40, design 11): set material stays in
+	// memory, only users and master are staged.
+	obsolete bool
 }
 
 // Names are compiled; no wire string is ever used as a file path.
 var renderedFiles = []renderedFile{
-	{"store-users", "users", StoreDovecot}, {"store-master", "master", StoreDovecot},
-	{"store-crypt-private", "mail-crypt-private.pem", StoreDovecot}, {"store-crypt-public", "mail-crypt-public.pem", StoreDovecot},
-	{"store-trust", "trust.pem", StoreDovecot}, {"store-config", "keepia.conf", StoreDovecot},
-	{"edge-tls", "client.pem", EdgeDovecot}, {"edge-trust", "trust.pem", EdgeDovecot}, {"edge-config", "keepia.conf", EdgeDovecot},
+	{"store-users", "users", StoreDovecot, false}, {"store-master", "master", StoreDovecot, false},
+	{"store-crypt-private", "", StoreDovecot, true}, {"store-crypt-public", "", StoreDovecot, true},
+	{"store-trust", "", StoreDovecot, true}, {"store-config", "", StoreDovecot, true},
+	{"edge-tls", "", EdgeDovecot, true}, {"edge-trust", "", EdgeDovecot, true}, {"edge-config", "", EdgeDovecot, true},
 }
 
 func stageName(kind string) (string, bool) {
@@ -68,6 +72,49 @@ type candidate struct {
 	materialDigest string
 	nonempty       bool
 	storeID        int64
+	// Dovecot set material, in memory (each file at most 16 KiB).
+	storeSet  *dovecotset.Material
+	edgeLeaf  *x509.Certificate
+	edgeKey   *ecdsa.PrivateKey
+	edgeSet   *dovecotset.Material
+	edgeTrust dovecotset.Trust
+}
+
+// buildEdgeSet renders the edge set once every role is validated (design 2):
+// client.pem is the PKCS#8 key, then the leaf; trust.pem holds only the
+// service anchor, which issues the store gates' server certificates. The
+// store-client anchor issues the edge leaf and verifies nothing for it.
+func (c *candidate) buildEdgeSet(now time.Time) error {
+	if c.edgeLeaf == nil {
+		return nil
+	}
+	client, e := keyPEM(c.edgeKey)
+	if e != nil {
+		return e
+	}
+	client = append(client, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: c.edgeLeaf.Raw})...)
+	var service, issuer *x509.Certificate
+	for _, tr := range c.trust {
+		cert, e := x509.ParseCertificate(tr.Anchor)
+		if e != nil {
+			return ErrPublication
+		}
+		switch tr.Name {
+		case "service":
+			service = cert
+		case "store-client":
+			issuer = cert
+		}
+	}
+	if service == nil || issuer == nil {
+		return ErrPublication
+	}
+	c.edgeSet = &dovecotset.Material{Role: dovecotset.Edge, ClientPEM: client, TrustPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: service.Raw})}
+	c.edgeTrust = dovecotset.Trust{Issuers: []*x509.Certificate{issuer}, Anchors: []*x509.Certificate{service}, Now: now}
+	if c.edgeSet.Validate(c.edgeTrust) != nil {
+		return ErrPublication
+	}
+	return nil
 }
 
 func (a *Agent) validateManifest(raw []byte) (agentprotocol.Manifest, error) {
@@ -124,12 +171,7 @@ func (a *Agent) validateRole(c *candidate, b agentprotocol.Bundle, raw []byte) e
 		}
 		c.certificates[kind] = leaf.Raw
 		if kind == "edge-dovecot" {
-			material, e := keyPEM(key)
-			if e != nil {
-				return e
-			}
-			material = append(material, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})...)
-			return a.stageFiles(map[string][]byte{"edge-tls": material, "edge-trust": trustPEM(p.Trust), "edge-config": []byte("# Agent material interface; service activation is incomplete.\nssl_client_cert_file = /var/lib/keepia/edge-dovecot/client.pem\nssl_client_key_file = /var/lib/keepia/edge-dovecot/client.pem\nssl_client_ca_file = /var/lib/keepia/edge-dovecot/trust.pem\n")})
+			c.edgeLeaf, c.edgeKey = leaf, key
 		}
 	case "store":
 		// Read only the store selector before shared validation; do not retain
@@ -171,7 +213,12 @@ func (a *Agent) validateRole(c *candidate, b agentprotocol.Bundle, raw []byte) e
 		if e := a.stageUsers(p.Users); e != nil {
 			return e
 		}
-		return a.stageFiles(map[string][]byte{"store-master": []byte(p.MasterUser + ":" + p.MasterHash + "\n"), "store-crypt-private": []byte(p.MailCryptPrivate), "store-crypt-public": []byte(p.MailCryptPublic), "store-trust": trustPEM(p.Trust), "store-config": []byte("# Agent material interface; full mail policy belongs to role configuration.\nmail_uid = 1000\nmail_gid = 1000\n")})
+		set := dovecotset.Material{Role: dovecotset.Store, CryptPrivatePEM: []byte(p.MailCryptPrivate), CryptPublicPEM: []byte(p.MailCryptPublic)}
+		if set.Validate(dovecotset.Trust{Now: a.now()}) != nil {
+			return ErrPublication
+		}
+		c.storeSet = &set
+		return a.stageFiles(map[string][]byte{"store-master": []byte(p.MasterUser + ":" + p.MasterHash + "\n")})
 	case "edge":
 		info, e := edgereplica.Inspect(raw, edgereplica.Identity{DeploymentID: dep, EdgeServerID: sid, EdgeGateIP: a.cfg.EdgeGateIP}, a.now())
 		if e != nil || info.Generation != uint64(g) { // #nosec G115 -- manifest validates positive signed G.
@@ -280,12 +327,18 @@ func (a *Agent) matchCertificate(kind string, certs []desiredstate.Certificate) 
 	if e != nil {
 		return nil, nil, ErrPublication
 	}
-	for _, raw := range [][]byte{k.Pending, k.Current} {
+	for i, raw := range [][]byte{k.Pending, k.Current} {
 		if len(raw) == 0 {
 			continue
 		}
 		key, e := parseKey(raw)
 		if e == nil && key.PublicKey.Equal(leaf.PublicKey) {
+			if i == 0 {
+				if a.pendingSeen == nil {
+					a.pendingSeen = map[string]string{}
+				}
+				a.pendingSeen[kind] = sum(raw)
+			}
 			return leaf, key, nil
 		}
 	}
@@ -297,14 +350,6 @@ func keyPEM(key *ecdsa.PrivateKey) ([]byte, error) {
 		return nil, ErrPublication
 	}
 	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
-}
-func trustPEM(trust []desiredstate.Trust) []byte {
-	var b []byte
-	for _, tr := range trust {
-		der, _ := base64.StdEncoding.DecodeString(tr.AnchorDER)
-		b = append(b, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})...)
-	}
-	return b
 }
 func makeBundle(leaf *x509.Certificate, key *ecdsa.PrivateKey, trust []desiredstate.Trust) (*gatebundle.Bundle, error) {
 	b := &gatebundle.Bundle{Key: key, Anchors: map[pki.AnchorName]*x509.Certificate{}, Lists: map[pki.AnchorName][]byte{}}

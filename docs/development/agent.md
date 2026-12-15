@@ -149,9 +149,8 @@ The ordinary full Compose template is not activated by this part.
 ## Dovecot apply primitives (keepia/mail#39)
 
 Part 3 of keepia/mail#2 adds the pieces the agent applies Dovecot with; part 4
-(keepia/mail#40) wires them into reconciliation, so the volumes above still get
-the flat files until then. Architecture, section 5, "Dovecot reload and apply",
-has the design.
+(keepia/mail#40) wires them into reconciliation ("Dovecot apply" below).
+Architecture, section 5, "Dovecot reload and apply", has the design.
 
 - `internal/dovecotset` validates material before any write (PEM, key and leaf,
   chain to an accepted anchor and validity, mail_crypt pair), writes
@@ -172,9 +171,10 @@ has the design.
   floors (written, applied, counter, digest); and the fixed revocation record.
   Floors never go down, an equal counter keeps its digest, and none of these
   records is dropped once written. The journal directory's closed name set adds
-  the revocation files and the Dovecot session snapshots, each with its
-  temporary name. A version 1 journal is upgraded once on open, durably, before
-  anything else runs; unknown fields, versions and names still refuse recovery.
+  the revocation files, each with its temporary name (#40 dropped the Dovecot
+  session snapshot names; the apply record holds the login pids instead). A
+  version 1 journal is upgraded once on open, durably, before anything else
+  runs; unknown fields, versions and names still refuse recovery.
   **An image older than this part refuses a version 2 journal, so the upgrade
   blocks an image downgrade** (N12; [operator guide](../operations/agent.md)).
   Version 1 never shipped in a release (v0.1.0 has no journal), so the
@@ -183,6 +183,121 @@ has the design.
   with its own upgrade.
 - `scripts/dovecot-primitives-test.sh` runs these against the real
   `mail-dovecot` image in both compose jobs.
+
+## Dovecot apply (keepia/mail#40, part 4a)
+
+The agent applies the edge and store Dovecot sets on the normal path. Need
+reloads (a revoked or expiring loaded leaf), pair kicks and the remnant check
+follow in part 4b; the code marks their seams.
+
+**Order per G** (data never waits for a set): store gate, then the store-gate
+key, then `users` and `master` (each only when its bytes changed; a rewrite
+sets the temporary file's mtime to max(now, previous + 1 s)), then the store
+Dovecot step; edge gate routes, `replica.json` (before the edge step while G's
+service anchor is the loaded set's `trust.pem` or no set is loaded, otherwise
+right after it), then the edge Dovecot step; last the agent key. A same-G pass
+re-runs both Dovecot steps, so a deferred set applies later. Set material
+stays in memory; only `users` and `master` use staging. The edge-dovecot key
+moves from pending to current only once a set holding its leaf is observed;
+until then a pending CSR whose leaf a validated publication carried is not
+POSTed again (until the agent restarts).
+
+**The Dovecot step** (`internal/agent/dovecot.go`): nothing happens while the
+observed record's digest equals the new one. Otherwise: (1) a normal reload
+must be allowed (below; only with a loaded configuration); (2) the next set
+number is above the pointer's, the failed set's and every set on the volume;
+every set but the observed one is pruned; the set is written; (3) the journal
+records `set_written`; (4) `keepia.conf` is renamed; (5) `pointer_written`;
+(6) the greeting decides (table); (7) the reload decision again, then the
+current login pids and `reload_sent`; (8) `Reload`, then the marker every
+250 ms for up to 10 s (a timeout or a protocol error still polls; an API
+refusal or 401 is a persistent cause); (9) a refusal rolls back; (10)
+`observed`, then the sets other than the previous and a failed one are
+pruned. If step 7 no longer allows the reload, `keepia.conf` goes back byte
+for byte without a reload and the record is observed at the previous set.
+
+The apply record (journal v2, `dovecot`): target G, set, set digest, marker,
+S, `previous_set`/`previous_marker` (the last observed configuration),
+`failed_set`/`failed_marker`, `anvil_pid` (the baseline under S),
+`reload_pids` (at most 32) and the phase.
+
+| Greeting (probe after the pointer write) | Same S | New S |
+|---|---|---|
+| target marker | observed | observed (S and anvil baseline restart) |
+| previous marker | not applied yet: reload | the restart loaded the previous pointer, the disk names the target: reload |
+| failed marker | late acceptance: commit forward | commit forward if the pointer names the failed set, otherwise `ErrRecovery` |
+| other marker or no Keepia greeting | one reload to the current pointer; `ErrRecovery` if it stays | `ErrRecovery` |
+| no connection, `Waiting for authentication process` | no decision, `pending` | no decision |
+
+After the 10 s bound: the previous marker with the same S means refused (the
+pointer is rolled back, the failed set kept, its digest not retried until G
+changes or the agent restarts); a first apply has no previous set and stays
+`apply_failed`.
+
+| Crash after | Resume |
+|---|---|
+| set written, before `set_written` | the next number is above it; a new set |
+| `set_written` | pointer names the target: `pointer_written`; else write the pointer |
+| pointer renamed, before `pointer_written` | reads the pointer first: `pointer_written`, probe |
+| `pointer_written`, `reload_sent` | probe (table); a pointer at the previous set is the deferral rollback (`pointer_written`) or the refused rollback (`reload_sent`) |
+| rollback pointer written | the rollback record, failed set kept |
+| marker seen, before `observed` | probe: observed |
+| observed, before the key promotion | the promotion repeats (idempotent) |
+
+**Normal reload rule:** the 60 s spacing; no persistent cause under the
+current S; on the edge a known state: `who`, then `processStatus` for
+`imap-login`, `pop3-login` and `anvil`. A session whose login pid is not a
+current login pid is old and defers the reload. Unknown (a row without an IP,
+a name outside the address grammar, `ErrTooLarge`, a protocol error) defers
+it with a WARN. An anvil pid other than the journaled baseline under the
+same S defers it with an ERROR until S changes ("anvil restarted"). Refusals
+of `who`, `processStatus` or `reload` by the allowlist and 401 are logged at
+ERROR once and make the role unhealthy; on the edge `who` and `processStatus`
+are probed at start and after every new S even with nothing pending. The
+store has no kick and no budget.
+
+**Flags:** `--edge-dovecot-api` and `--store-dovecot-api` (default
+`/run/keepia/<volume>-api/doveadm.sock`), `--edge-dovecot-imap` and
+`--store-dovecot-imap` (the Dovecot's private plain IMAP address, an IP
+literal inside the private and outside the mesh networks). Without an IMAP
+address sets and pointer are written but never observed (`pending`).
+
+**Migration:** at start and before each step the flat files of earlier
+builds go (edge `client.pem`, `trust.pem`; store `mail-crypt-*.pem`,
+`trust.pem`; their temporary files), and `keepia.conf` only if it is byte for
+byte one of the two old renderings. A modified one refuses recovery and
+removes nothing. `users` and `master` stay.
+
+**Latency:** a data-only G reaches Dovecot with the next lookup (no reload).
+A new set applies within one pass when allowed; a deferred set waits for the
+next pass that allows it (with part 4a alone an edge set waits while any
+old-generation session lives).
+
+### Native Dovecot apply fixture
+
+`scripts/dovecot-apply-test.sh` (both compose jobs) runs
+`TestDovecotApplyNative` once per phase as a new agent (uid 65532, group
+1000, read-only root) against real edge and store Dovecots of the verified
+`mail-dovecot` image: migration and first apply (N9, N1), a data-only G with
+a master login (N3), mail_crypt (N8), deferral by an old-generation session
+(N4), a refused set (N5), the API key (N7) and an anvil restart between two
+agent runs (N11). Its configurations (`scripts/testdata/dovecot-apply`)
+carry the apply contract as deltas, which the script checks and #44 makes
+production:
+
+| Config | Delta from main |
+|---|---|
+| Edge `dovecot.conf` | `service doveadm` `unix_listener /run/keepia/dovecot-api/doveadm.sock { type = http; mode = 0660 }`; `doveadm_allowed_commands = reload who "proxy kick" "process status"`; `KEEPIA_START` in `import_environment` |
+| Edge passdb | fallback: a passwd-file proxy passdb (`proxy=y host=… master=master pass=…`) instead of the Lua passdb with keepia-edge |
+| Store `dovecot.conf` (main has none of these) | `!include_try /var/lib/keepia/store-dovecot/keepia.conf` first; `shutdown_clients = no`; `import_environment { KEEPIA_START }`; master passdb (`passwd-file`, `master = yes`) on `…/store-dovecot/master`; the regular `passdb passwd-file` and the userdb on `…/store-dovecot/users` (with a master passdb alone logins hang waiting for the authentication process); `mail_crypt` in `mail_plugins` (keys from `keepia.conf`); the doveadm `unix_listener` with `doveadm_allowed_commands = reload` |
+| Store Compose (handoff) | `store-users` at `/etc/dovecot/users` replaced by the agent's store volume, read-only |
+
+Not in this fixture (open for the next round or #44): the real control API,
+gates and the agent's 64 MiB cgroup around these phases, proxied logins
+through the gates with the key-first `client.pem` and the service-only
+`trust.pem` (N2), the strace and socket-proxy SIGKILL rows (the in-process
+crash hooks of `TestApplyCrash` cover every row), and the anvil restart
+between steps 4 and 7 (`TestApplyDeferredRollsPointerBack`).
 
 ## Resource and verification evidence
 

@@ -1,9 +1,10 @@
 # Provisioning an agent
 
 `keepia-mail agent` joins a server and publishes its validated role files. It needs
-neither a database URL nor a KEK. This part does not reload services or activate a
-store; `configuration_incomplete` is expected until the subsequent integration is
-installed. See the [agent contract](../development/agent.md) for the exact files,
+neither a database URL nor a KEK. It reloads edge and store Dovecot through their
+doveadm API sockets (keepia/mail#40, "Dovecot apply messages" below) but does not
+activate a store; `configuration_incomplete` is expected until the subsequent
+integration is installed. See the [agent contract](../development/agent.md) for the exact files,
 permissions and resource limits.
 
 Prepare separate private identity, journal and staging volumes owned by uid65532,
@@ -68,3 +69,43 @@ depend on the restored controller accepting a status report at the held G.
 After a long control outage, public-list recovery can restore strict agent TLS.
 It does not refresh an already-published consumer replica: the edge continues to
 enforce its original signed deadline independently of agent/control health.
+
+## Dovecot apply messages
+
+The agent logs these on stderr with `volume=edge-dovecot` or
+`volume=store-dovecot` (keepia/mail#40, part 4a). Mail data (users, master
+passwords, the replica) never waits for them; only that role's Dovecot set
+waits.
+
+- WARN `the session state is unknown; the normal reload waits` (with a
+  cause): a session row without an IP, a name outside the address grammar, a
+  `who` answer too large or malformed. The new set applies on a later pass
+  once the state is known. Nothing to do unless it persists.
+- Deferred, `an old-generation session is still open`: a session from before
+  the last reload is still connected; the new set applies once it ends. With
+  this release an edge set can wait while any old session lives.
+- ERROR `anvil restarted: restart edge Dovecot to restore kicks`: edge
+  Dovecot's anvil process has a new pid under the same Dovecot start, so it
+  lost its session table and kicks would miss sessions. Normal reloads wait
+  until edge Dovecot is restarted.
+- ERROR `who refused by the doveadm API …`, `process status refused …` or
+  `reload refused by the doveadm API …`: the allowlist lacks a command the
+  agent needs, or (`the key is not loaded`) Dovecot has not loaded the
+  agent's key, typically after `keepia.conf` was lost while the agent was
+  down. Fix the allowlist or restart that Dovecot; the role stays unhealthy
+  until then.
+- ERROR `the new set was refused; the previous configuration stays`: Dovecot
+  did not load the new set; the agent restored `keepia.conf` byte for byte
+  without a reload and retries only with a new G or after its own restart.
+  Dovecot's log names the reason (`Failed to read configuration`).
+- WARN `late acceptance of the rolled-back set`: a delayed reload loaded the
+  set the agent had rolled back; the agent moved `keepia.conf` forward to it.
+  Nothing to do.
+- ERROR `the first set was not loaded`: the first set on a new volume did not
+  load; check Dovecot's log.
+- ERROR `a configuration the agent did not write is loaded`, `an unknown
+  configuration stays loaded after a reload` or `a restart loaded the
+  rolled-back set while the pointer names another`, followed by `agent
+  journal recovery required`: something other than the agent wrote into the
+  Dovecot volume or its configuration. Preserve the volume and the journal as
+  for every recovery error.

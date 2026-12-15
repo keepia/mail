@@ -26,6 +26,13 @@ type Config struct {
 	Volumes                                        map[Volume]string
 	Status                                         map[Volume]string
 	Release                                        string
+	// DovecotAPI is the doveadm HTTP API socket of each Dovecot volume's
+	// service; DovecotIMAP its private plain IMAP address (port 143) for the
+	// greeting probe. Without an IMAP address the agent writes sets and the
+	// pointer but never observes a marker, so nothing is applied (keepia/mail#40,
+	// design 12).
+	DovecotAPI  map[Volume]string
+	DovecotIMAP map[Volume]netip.Addr
 }
 
 // ErrConfig refuses an unsafe operator configuration.
@@ -48,6 +55,8 @@ func ParseFlags(args []string, release string) (Config, error) {
 	c.Release = release
 	c.Volumes = map[Volume]string{}
 	c.Status = map[Volume]string{}
+	c.DovecotAPI = map[Volume]string{}
+	c.DovecotIMAP = map[Volume]netip.Addr{}
 	f.StringVar(&c.Name, "name", "", "local server name")
 	roles := f.String("roles", "", "enabled control,edge,store roles")
 	gates := f.String("gates", "", "local role gate private IP literals")
@@ -65,6 +74,12 @@ func ParseFlags(args []string, release string) (Config, error) {
 	}
 	for _, v := range []Volume{StoreGate, EdgeGate} {
 		status[v] = f.String(string(v)+"-status-dir", "/var/lib/keepia/"+string(v)+"-status", "private gate status directory")
+	}
+	api := map[Volume]*string{}
+	imap := map[Volume]*string{}
+	for _, v := range []Volume{EdgeDovecot, StoreDovecot} {
+		api[v] = f.String(string(v)+"-api", "/run/keepia/"+string(v)+"-api/doveadm.sock", "doveadm HTTP API socket of the role's Dovecot")
+		imap[v] = f.String(string(v)+"-imap", "", "private IP literal of the role's Dovecot plain IMAP listener (port 143)")
 	}
 	if err := f.Parse(args); err != nil {
 		return c, err
@@ -100,6 +115,16 @@ func ParseFlags(args []string, release string) (Config, error) {
 	}
 	for v, p := range status {
 		c.Status[v] = *p
+	}
+	for v, p := range api {
+		c.DovecotAPI[v] = *p
+		if *imap[v] != "" {
+			a, e := netip.ParseAddr(*imap[v])
+			if e != nil || a.String() != *imap[v] {
+				return c, ErrConfig
+			}
+			c.DovecotIMAP[v] = a
+		}
 	}
 	return c, c.Check()
 }
@@ -139,8 +164,18 @@ func (c Config) Check() error {
 			return ErrConfig
 		}
 	}
+	for v, a := range c.DovecotIMAP {
+		if (v != EdgeDovecot && v != StoreDovecot) || !a.IsPrivate() || a.Is4In6() || a.Zone() != "" || !inNetworks(a, c.Private) || inNetworks(a, c.Mesh) {
+			return ErrConfig
+		}
+	}
 	paths := []string{c.IdentityDir, c.JournalDir, c.StagingDir}
 	for _, v := range c.requiredVolumes() {
+		if v == EdgeDovecot || v == StoreDovecot {
+			if p, ok := c.DovecotAPI[v]; ok && (!validPath(p) || len(p) > 107) {
+				return ErrConfig
+			}
+		}
 		paths = append(paths, c.Volumes[v])
 		if v == StoreGate || v == EdgeGate {
 			paths = append(paths, c.Status[v])

@@ -291,7 +291,9 @@ Edge 384 MiB (402,653,184 bytes; 90 % = 362.4 MB), pids 200 (90 % = 180),
 32 MiB tmpfs, with a budget of **one old generation**. Before a reload, if an
 older generation than the current one still holds sessions, the agent kicks
 that generation's sessions (the clients reconnect into the current
-generation), waits until it has drained, then reloads. Reloads happen only on
+generation), then reloads right away and checks afterwards that the old
+generation drained (kick once more, ERROR if not; maintainer, #40 Q2 (a),
+replacing "waits until it has drained"). Reloads happen only on
 need (material within 72 h of expiry, own leaf revoked, trust-anchor change).
 #39 and #40 implement the rule; it replaces the plan's generation budget
 p ≤ K_old − 2 with K_old ≥ 3.
@@ -313,6 +315,41 @@ need-reload kicks almost every user. The cost is "nearly all sessions per
 reload after the first", not "a few long-lived sessions"; #40 should
 account for it (kick, reload, then let clients reconnect, if the reconnect
 timing can be steered).
+
+### keepia/mail#40: window, classifier and kick masks
+
+- **Window after a reload** (maintainer, #40 Q1 (a)): the temporary
+  authentication and LMTP lookup failures for some seconds after a reload
+  are accepted and documented; clients retry, Postfix defers, nothing
+  bounces. Reloads are rare (a new leaf with no old session pinned, or a
+  need). `service auth-worker { process_min_avail = 16 }` is a
+  non-blocking measurement for #44.
+- **Classifier** (measured on 2.4.5, #40 plan): after a reload,
+  `processStatus` lists only the current generation's processes; the `who`
+  pids of old-generation login processes are missing from it, and anvil's
+  pid stays the same across reloads. The agent calls `who`, then
+  `processStatus` (`imap-login`, `pop3-login`, `anvil`), so a reload
+  between the two calls can only make a current session look old. A changed
+  anvil pid under the same start token means anvil restarted and lost its
+  table. Part 4a uses this for normal reloads (an old session defers them);
+  part 4b for the need reload's kicks.
+- **Kick masks** (`proxyKick`, measured on 2.4.5; 2.4.5 has no kick by pid,
+  process or generation):
+
+  | Mask | Result |
+  |---|---|
+  | `"user\|ip"` (one element) | 0 |
+  | `["u1","192.168.147.4/32"]` | exactly u1's session from that IP (its other-IP session in the current generation survived) |
+  | `["u3","u2","192.168.147.5/32"]` | only u2's session from that IP |
+  | `["192.168.147.4/32"]` | every session from that IP |
+  | `0.0.0.0/0`, `::/0` | 0 |
+  | `128.0.0.0/1` | 4, every IPv4 session, both generations |
+  | `8000::/1` | 2 (both `fd40::` sessions) |
+  | `::/1`, `0.0.0.0/1` | 0 (correctly: no such clients) |
+  | two IP masks in one call | `error` with `exitCode 64` |
+
+  Part 4b kicks (user, IP) pairs of the old generation, so a user's
+  sessions from other IPs survive.
 
 **M2 now.** The K = 1 step starts its generation with a 16-wide login burst
 (16 auth-workers, checked) and spreads 48 IMAP and 13 POP3 sessions over

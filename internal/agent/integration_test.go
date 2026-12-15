@@ -22,6 +22,7 @@ import (
 	"github.com/keepia/mail/internal/agentprotocol"
 	"github.com/keepia/mail/internal/controlgate"
 	"github.com/keepia/mail/internal/desiredstate"
+	"github.com/keepia/mail/internal/dovecotapi"
 	"github.com/keepia/mail/internal/edgereplica"
 	"github.com/keepia/mail/internal/gate"
 	"github.com/keepia/mail/internal/gatebundle"
@@ -105,6 +106,9 @@ type producerFixture struct {
 	logs    chan struct{}
 	calls   atomic.Int64
 	storeID int64
+	// dc are the fake Dovecots (keepia/mail#40); not started, they are
+	// unreachable and every set stays pending.
+	dc map[Volume]*fakeDovecot
 }
 
 func loopback(t testing.TB) netip.Addr {
@@ -190,6 +194,13 @@ func newProducerFixture(t testing.TB, streams ...*nativeStreams) *producerFixtur
 		var d net.Dialer
 		return d.DialContext(ctx, network, netip.AddrPortFrom(local, dest.Port()).String())
 	}, Observe: func(ctx context.Context, path string) (gate.Status, error) { return f.waitStatus(ctx, path) }}
+	f.dc = map[Volume]*fakeDovecot{}
+	for _, v := range []Volume{EdgeDovecot, StoreDovecot} {
+		f.dc[v] = newFakeDovecot(f.cfg.Volumes[v], dovecotRole(v))
+	}
+	opt.DovecotAPI = func(v Volume, key string) (DovecotAPI, error) { return f.dc[v].API(v, key) }
+	opt.Greeting = func(ctx context.Context, v Volume) (dovecotapi.Greeting, error) { return f.dc[v].Greeting(ctx, v) }
+	opt.Wait = func(context.Context, time.Duration) error { f.clock.seconds.Add(1); return nil }
 	f.a, e = Open(f.cfg, opt)
 	must(t, e)
 	t.Cleanup(func() { _ = f.a.Close() })
@@ -372,18 +383,19 @@ func TestAgentProducerThroughGatesToReplica(t *testing.T) {
 	if bytes.Contains(master, []byte(f.kr.MasterPassword())) || !bytes.Contains(master, []byte("{ARGON2ID}")) {
 		t.Fatal("store received plaintext master")
 	}
+	priv, _, e := f.kr.MailCrypt()
+	must(t, e)
 	for _, v := range []Volume{EdgeGate, EdgeReplica, EdgeDovecot} {
-		entries, e := os.ReadDir(f.cfg.Volumes[v])
-		must(t, e)
-		for _, entry := range entries {
-			raw, e := os.ReadFile(filepath.Join(f.cfg.Volumes[v], entry.Name()))
-			must(t, e)
-			priv, _, e := f.kr.MailCrypt()
-			must(t, e)
-			if bytes.Contains(raw, priv) {
+		must(t, filepath.WalkDir(f.cfg.Volumes[v], func(path string, d os.DirEntry, e error) error {
+			if e != nil || d.IsDir() {
+				return e
+			}
+			raw, e := os.ReadFile(path)
+			if e == nil && bytes.Contains(raw, priv) {
 				t.Fatal("mailcrypt crossed store boundary")
 			}
-		}
+			return e
+		}))
 	}
 	if f.a.id.key("edge-dovecot").Pending == nil || f.a.id.key("edge-dovecot").Current != nil {
 		t.Fatal("unacknowledged Dovecot key falsely activated")

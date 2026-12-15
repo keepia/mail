@@ -4,6 +4,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"runtime/debug"
 
@@ -23,7 +24,7 @@ func newAgentCmd() *cobra.Command {
 		}
 		configureAgentRuntime()
 		fmt.Fprintf(cmd.ErrOrStderr(), "agent: runtime go_memory_limit=%d gomaxprocs=%d\n", debug.SetMemoryLimit(-1), runtime.GOMAXPROCS(0))
-		a, e := agent.Open(cfg, agent.Options{Result: func(err error) {
+		a, e := agent.Open(cfg, agent.Options{Log: slog.New(slog.NewTextHandler(cmd.ErrOrStderr(), nil)), Result: func(err error) {
 			if err != nil {
 				fmt.Fprintln(cmd.ErrOrStderr(), "agent: not ready")
 			}

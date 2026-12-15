@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -19,6 +20,8 @@ import (
 
 	"github.com/keepia/mail/internal/agentprotocol"
 	"github.com/keepia/mail/internal/desiredstate"
+	"github.com/keepia/mail/internal/dovecotapi"
+	"github.com/keepia/mail/internal/dovecotset"
 	"github.com/keepia/mail/internal/gate"
 	"github.com/keepia/mail/internal/gatebundle"
 	"github.com/keepia/mail/internal/pki"
@@ -33,6 +36,12 @@ type Options struct {
 	Dial    func(context.Context, string, string) (net.Conn, error)
 	Observe func(context.Context, string) (gate.Status, error)
 	Result  func(error)
+	// DovecotAPI and Greeting replace the doveadm socket client and the IMAP
+	// greeting probe of a Dovecot volume (local fixtures only).
+	DovecotAPI func(Volume, string) (DovecotAPI, error)
+	Greeting   func(context.Context, Volume) (dovecotapi.Greeting, error)
+	// Log receives the apply's WARN and ERROR lines; nil discards them.
+	Log *slog.Logger
 }
 
 // Agent owns all handles and reconciles sequentially. Only Run or one caller of
@@ -47,6 +56,13 @@ type Agent struct {
 	now        func() time.Time
 	lastReport time.Time
 	reconcile  sync.Mutex
+	dovecot    map[Volume]*dovecotMemory
+	// pendingSeen holds, per key kind, the digest of a pending key whose leaf
+	// a validated publication carried: its CSR is not posted again until the
+	// agent restarts (keepia/mail#40, design 8).
+	pendingSeen map[string]string
+	// hook is the unexported crash hook of the Dovecot apply; nil in production.
+	hook func(Volume, string) error
 }
 
 // Open locks the private identity and staging volumes and recovers durable state.
@@ -208,6 +224,9 @@ func (a *Agent) applyStaged(ctx context.Context, manifest agentprotocol.Manifest
 			return e
 		}
 	}
+	if e = c.buildEdgeSet(a.now()); e != nil {
+		return e
+	}
 	if e = a.preflightOutputs(); e != nil {
 		return e
 	}
@@ -225,6 +244,11 @@ func (a *Agent) applyStaged(ctx context.Context, manifest agentprotocol.Manifest
 			if e = a.observe(ctx, EdgeGate, gate.RoleEdge, s.Volumes[EdgeGate].Reserved, c.routeDigest); e != nil {
 				return e
 			}
+		}
+		// A deferred set must apply later: same-G passes re-run the Dovecot
+		// steps (keepia/mail#40, design 1). Data is already written.
+		if e = a.dovecotSteps(ctx, c); e != nil {
+			return e
 		}
 		if a.lastReport.IsZero() || a.now().Sub(a.lastReport) >= 30*time.Second {
 			if e = a.report(ctx, c); e != nil {
@@ -338,6 +362,11 @@ func (a *Agent) ensureCertificates(ctx context.Context) error {
 				continue
 			}
 		}
+		if k != nil && len(k.Pending) > 0 && a.pendingSeen[kind] == sum(k.Pending) {
+			// A validated publication already carried this key's leaf: no
+			// new CSR POST until the agent restarts (design 8).
+			continue
+		}
 		var e error
 		k, e = a.id.prepareKey(kind)
 		if e != nil {
@@ -410,6 +439,22 @@ func (a *Agent) preflightOutputs() error {
 			}
 			continue
 		}
+		if v == StoreDovecot || v == EdgeDovecot {
+			// The flat files of earlier builds migrate; the volume then holds
+			// only dovecotset's closed root names (design 11).
+			role := dovecotRole(v)
+			if dovecotset.MigrateFlat(a.cfg.Volumes[v], role) != nil {
+				return ErrRecovery
+			}
+			vol, e := dovecotset.Open(a.cfg.Volumes[v], role)
+			if e != nil {
+				return ErrRecovery
+			}
+			_ = vol.Close()
+			if v == EdgeDovecot {
+				continue
+			}
+		}
 		d, e := a.outputDir(v)
 		if e != nil {
 			return e
@@ -421,12 +466,16 @@ func (a *Agent) preflightOutputs() error {
 			mode = 0400
 		} else {
 			for _, f := range renderedFiles {
-				if f.volume == v {
+				if f.volume == v && !f.obsolete {
 					names = append(names, f.name, f.name+".tmp")
 				}
 			}
 		}
-		if e = d.CheckNames(names); e == nil {
+		if v != StoreDovecot {
+			// The store volume's closed name set is dovecotset's (above).
+			e = d.CheckNames(names)
+		}
+		if e == nil {
 			for _, n := range names {
 				if e = d.Check(n, mode); errors.Is(e, fs.ErrNotExist) {
 					e = nil
@@ -449,15 +498,24 @@ func (a *Agent) outputDir(v Volume) (*privatefile.Dir, error) {
 	}
 	return privatefile.Open(a.cfg.Volumes[v])
 }
+
+// publish writes one changed G (keepia/mail#40, design 1). Data never waits
+// for a Dovecot set: a deferred, failed or pending Dovecot step only sets that
+// volume's status, and only ErrRecovery (a foreign write) stops the pass.
 func (a *Agent) publish(ctx context.Context, c *candidate) error {
 	if c.gateBundle != nil {
 		if e := a.publishGate(ctx, c, StoreGate); e != nil {
 			return e
 		}
-		if e := a.publishDovecot(StoreDovecot); e != nil {
+		// The store-gate key moves after the gate observed its bundle, before
+		// the Dovecot step.
+		if e := a.promoteKey("store-gate", c.certificates["store-gate"]); e != nil {
 			return e
 		}
-		if e := a.promoteKey("store-gate", c.certificates["store-gate"]); e != nil {
+		if e := a.publishStoreData(); e != nil {
+			return e
+		}
+		if e := a.dovecotStoreStep(ctx, c); e != nil {
 			return e
 		}
 	}
@@ -465,17 +523,88 @@ func (a *Agent) publish(ctx context.Context, c *candidate) error {
 		if e := a.publishGate(ctx, c, EdgeGate); e != nil {
 			return e
 		}
-		if e := a.publishDovecot(EdgeDovecot); e != nil {
+		// The replica comes before the edge Dovecot step when G's service
+		// anchor is the loaded set's trust.pem (always in 0.2.0: an anchor
+		// change is refused), else right after it.
+		match, e := a.edgeAnchorsMatch(c)
+		if e != nil {
 			return e
 		}
-		// Dovecot activation belongs to part 5. Keep its previous active key
-		// and the pending replacement until that consumer acknowledges apply.
-		if e := a.publishReplica(); e != nil {
+		if match {
+			if e := a.publishReplica(); e != nil {
+				return e
+			}
+		}
+		if e := a.dovecotEdgeStep(ctx, c); e != nil {
 			return e
+		}
+		if !match {
+			if e := a.publishReplica(); e != nil {
+				return e
+			}
 		}
 	}
 	return a.promoteKey("agent", c.certificates["agent"])
 }
+
+// dovecotSteps re-runs both Dovecot steps on a same-G pass.
+func (a *Agent) dovecotSteps(ctx context.Context, c *candidate) error {
+	if c.gateBundle != nil {
+		if e := a.dovecotStoreStep(ctx, c); e != nil {
+			return e
+		}
+	}
+	if c.routes != nil {
+		return a.dovecotEdgeStep(ctx, c)
+	}
+	return nil
+}
+
+func (a *Agent) dovecotStoreStep(ctx context.Context, c *candidate) error {
+	if c.storeSet == nil {
+		return ErrPublication
+	}
+	return a.dovecotStep(ctx, StoreDovecot, *c.storeSet, dovecotset.Trust{Now: a.now()}, c.manifest.Generation, nil)
+}
+
+// dovecotEdgeStep applies the edge set; the edge-dovecot key moves from
+// pending to current only once the marker of a set holding it is observed
+// (design 8).
+func (a *Agent) dovecotEdgeStep(ctx context.Context, c *candidate) error {
+	if c.edgeSet == nil {
+		return ErrPublication
+	}
+	return a.dovecotStep(ctx, EdgeDovecot, *c.edgeSet, c.edgeTrust, c.manifest.Generation, func() error {
+		return a.promoteKey("edge-dovecot", c.certificates["edge-dovecot"])
+	})
+}
+
+// edgeAnchorsMatch reports whether G's service anchor is the loaded edge
+// set's trust.pem, or no set is loaded.
+func (a *Agent) edgeAnchorsMatch(c *candidate) (bool, error) {
+	rec, ok := a.journal.State().Dovecot[EdgeDovecot]
+	if !ok || c.edgeSet == nil {
+		return true, nil
+	}
+	if dovecotset.MigrateFlat(a.cfg.Volumes[EdgeDovecot], dovecotset.Edge) != nil {
+		return false, ErrRecovery
+	}
+	vol, e := dovecotset.Open(a.cfg.Volumes[EdgeDovecot], dovecotset.Edge)
+	if e != nil {
+		return false, ErrRecovery
+	}
+	defer func() { _ = vol.Close() }()
+	loaded, e := vol.ReadSet(rec.Set)
+	if e != nil {
+		return false, ErrRecovery
+	}
+	want, e := c.edgeSet.Canonical(c.edgeTrust)
+	if e != nil {
+		return false, ErrPublication
+	}
+	return bytes.Equal(bytes.TrimSpace(loaded.TrustPEM), bytes.TrimSpace(want.TrustPEM)), nil
+}
+
 func (a *Agent) publishGate(ctx context.Context, c *candidate, v Volume) error {
 	s := a.journal.State()
 	p := s.Volumes[v]
@@ -519,27 +648,48 @@ func (a *Agent) publishGate(ctx context.Context, c *candidate, v Volume) error {
 	s.Volumes[v] = p
 	return a.journal.Update(s)
 }
-func (a *Agent) publishDovecot(v Volume) error {
-	if e := a.reserveWritten(v); e != nil {
+
+// publishStoreData writes the store's users and master files, each only when
+// its bytes changed (keepia/mail#40, design 10). A rewrite raises the mtime
+// to max(now, previous + 1 s) on the temporary file, so Dovecot's passwd-file
+// rereads also an equal-size rewrite within the same second.
+func (a *Agent) publishStoreData() error {
+	if e := a.reserveWritten(StoreDovecot); e != nil {
 		return e
 	}
-	d, e := a.outputDir(v)
+	d, e := a.outputDir(StoreDovecot)
 	if e != nil {
 		return ErrRecovery
 	}
 	defer func() { _ = d.Close() }()
 	for _, f := range renderedFiles {
-		if f.volume != v {
+		if f.volume != StoreDovecot || f.obsolete {
 			continue
 		}
-		if d.CopyFrom(f.name, a.staging, f.stage, 8<<20, 0600, 0440) != nil {
+		staged, _, e := a.staging.Digest(f.stage, 8<<20, 0600)
+		if e != nil {
+			return ErrRecovery
+		}
+		current, mtime, e := d.Digest(f.name, 8<<20, 0440)
+		switch {
+		case e == nil && current == staged:
+			// Unchanged bytes are not rewritten.
+		case e == nil || errors.Is(e, fs.ErrNotExist):
+			at := a.now()
+			if e == nil && !at.After(mtime) {
+				at = mtime.Add(time.Second)
+			}
+			if d.CopyFromAt(f.name, a.staging, f.stage, 8<<20, 0600, 0440, at) != nil {
+				return ErrRecovery
+			}
+		default:
 			return ErrRecovery
 		}
 		if e := a.retireStage(f.stage); e != nil {
 			return e
 		}
 	}
-	return a.finishWritten(v)
+	return a.finishWritten(StoreDovecot)
 }
 func (a *Agent) reserveWritten(v Volume) error {
 	s := a.journal.State()
@@ -598,6 +748,7 @@ func (a *Agent) promoteKey(kind string, certificate []byte) error {
 	if e != nil {
 		return ErrRecovery
 	}
+	changed := !bytes.Equal(k.Certificate, certificate)
 	if len(k.Pending) > 0 {
 		key, e := parseKey(k.Pending)
 		if e != nil {
@@ -605,7 +756,11 @@ func (a *Agent) promoteKey(kind string, certificate []byte) error {
 		}
 		if key.PublicKey.Equal(leaf.PublicKey) {
 			k.Current, k.Pending, k.CSR = k.Pending, nil, nil
+			changed = true
 		}
+	}
+	if !changed {
+		return nil
 	}
 	k.Certificate = certificate
 	return a.id.save()
