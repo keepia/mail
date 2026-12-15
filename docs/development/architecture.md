@@ -986,6 +986,16 @@ crash tables: `docs/development/agent.md`, "Dovecot apply".
   marker appears later (a delayed reload), the pointer moves forward to it
   (late acceptance). The previous configuration is always the last one
   observed, never just the pointer on disk.
+- **The greeting path is the login processes':** the probe connects to the
+  role's private plain IMAP listener, which login processes serve. On the
+  edge a compromised login process (N18) can answer it: showing the previous
+  marker after a real reload gives a false refusal (rollback, `apply_failed`,
+  the digest pinned until G changes), and an unknown marker or a new S gives
+  `ErrRecovery`. It cannot show the target marker of a set its generation
+  never loaded, so it cannot trigger the key promotion early. A probe that
+  login processes do not serve is a handoff to part 4b and #44. No greeting
+  means no decision (`pending`): S, the anvil baseline and the persistent
+  causes need it.
 - **Normal reloads** (a new set without a need) wait for a known edge
   state: `who`, then `processStatus` (`imap-login`, `pop3-login`, `anvil`);
   a session whose login pid is not a current login pid belongs to an old

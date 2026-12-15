@@ -104,10 +104,16 @@ waits.
   set the agent had rolled back; the agent moved `keepia.conf` forward to it.
   Nothing to do.
 - ERROR `the first set was not loaded`: the first set on a new volume did not
-  load; check Dovecot's log.
+  load; check Dovecot's log. The agent does not reload it again until G
+  changes or the agent restarts; a Dovecot restart that loads it is seen.
 - ERROR `a configuration the agent did not write is loaded`, `an unknown
   configuration stays loaded after a reload` or `a restart loaded the
   rolled-back set while the pointer names another`, followed by `agent
   journal recovery required`: something other than the agent wrote into the
-  Dovecot volume or its configuration. Preserve the volume and the journal as
-  for every recovery error.
+  Dovecot volume or its configuration, or something other than Dovecot's
+  configuration answered the agent's greeting probe on the private IMAP
+  listener (on the edge, a compromised login process can; the greeting path
+  is the login processes'). `a restart loaded the rolled-back set while the
+  pointer names another` can also follow a Dovecot restart in the instant
+  between a delayed load of a refused set and the agent's rollback. Preserve
+  the volume and the journal as for every recovery error.

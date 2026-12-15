@@ -72,6 +72,17 @@ tmp=$(mktemp -d)
 pass() { echo "PASS $*"; }
 fail() { echo "FAIL $*"; failures=$((failures + 1)); }
 
+# bounded <seconds> <command...>: timeout where it exists (GNU coreutils,
+# busybox); without it (macOS) the command runs unbounded.
+bounded() {
+	if command -v timeout >/dev/null 2>&1; then
+		timeout "$@"
+	else
+		shift
+		"$@"
+	fi
+}
+
 cleanup() {
 	local rc=$? c
 	set +e
@@ -79,12 +90,12 @@ cleanup() {
 		for c in edge store edge-gate store-gate; do
 			echo "---- last log lines of $p-$c"
 			# The greeting probes' aborted logins are left out.
-			timeout 10 docker logs "$p-$c" 2>&1 | grep -v '(no_auth_attempts)' | tail -n 40 | head -c 8192
+			bounded 10 docker logs "$p-$c" 2>&1 | grep -v '(no_auth_attempts)' | tail -n 40 | head -c 8192
 		done
 	fi
-	for c in "${containers[@]}"; do timeout 30 docker rm -f -v "$c" >/dev/null 2>&1; done
-	for c in "${volumes[@]}"; do timeout 30 docker volume rm "$c" >/dev/null 2>&1 || rc=1; done
-	for c in "${networks[@]}"; do timeout 30 docker network rm "$c" >/dev/null 2>&1 || rc=1; done
+	for c in "${containers[@]}"; do bounded 30 docker rm -f -v "$c" >/dev/null 2>&1; done
+	for c in "${volumes[@]}"; do bounded 30 docker volume rm "$c" >/dev/null 2>&1 || rc=1; done
+	for c in "${networks[@]}"; do bounded 30 docker network rm "$c" >/dev/null 2>&1 || rc=1; done
 	[ ! -f "$tmp/agent.test" ] || unlink "$tmp/agent.test"
 	rmdir "$tmp" || rc=1
 	[ "$rc" = 0 ] && [ "$failures" = 0 ] || rc=1

@@ -98,7 +98,11 @@ func TestDovecotApplyNative(t *testing.T) {
 			t.Fatal("a data-only G changed the store marker")
 		}
 		n.storeMaster("c@example.test", true)
+		// Direct logins are refused with any password: the users file
+		// carries none (the edge password, then the master's).
 		n.storeLogin("c@example.test", "", false)
+		n.storeLogin("c@example.test", n.pass, false)
+		n.storeLogin("c@example.test", n.master, false)
 	case "crypt": // N8: mail_crypt with the agent's PKCS#8 pair
 		c := n.dial(StoreDovecot)
 		if r := c.cmd("AUTHENTICATE PLAIN " + base64.StdEncoding.EncodeToString([]byte("a@example.test\x00master\x00"+n.master))); !strings.HasPrefix(r, "a OK") {

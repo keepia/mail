@@ -232,14 +232,20 @@ S, `previous_set`/`previous_marker` (the last observed configuration),
 |---|---|---|
 | target marker | observed | observed (S and anvil baseline restart) |
 | previous marker | not applied yet: reload | the restart loaded the previous pointer, the disk names the target: reload |
-| failed marker | late acceptance: commit forward | commit forward if the pointer names the failed set, otherwise `ErrRecovery` |
+| failed marker | late acceptance: commit forward | commit forward if the pointer names the failed set, otherwise `ErrRecovery` (also reached when Dovecot restarts in the instant between a delayed load of the failed set and the rollback rename) |
 | other marker or no Keepia greeting | one reload to the current pointer; `ErrRecovery` if it stays | `ErrRecovery` |
 | no connection, `Waiting for authentication process` | no decision, `pending` | no decision |
 
 After the 10 s bound: the previous marker with the same S means refused (the
 pointer is rolled back, the failed set kept, its digest not retried until G
 changes or the agent restarts); a first apply has no previous set and stays
-`apply_failed`.
+`apply_failed`, pinned the same way: its pointer stays, so later passes only
+probe (a Dovecot restart that loads it is observed) and never reload it. S
+is the one read right before the Reload: the store journals the current S
+in the reload decision and on passes with nothing to apply (the edge with
+its anvil baseline), so a store restart since the last observation is not
+mistaken for a new S. No greeting in the reload decision means no decision
+(`pending`).
 
 | Crash after | Resume |
 |---|---|

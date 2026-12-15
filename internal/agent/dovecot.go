@@ -268,6 +268,12 @@ func (a *Agent) dovecotStep(ctx context.Context, v Volume, m dovecotset.Material
 	}
 	rec, has := a.journal.State().Dovecot[v]
 	p := &apply{a: a, v: v, role: role, vol: vol, api: api, mem: mem, rec: rec, has: has, want: want, g: g, onDone: onDone}
+	if has && rec.Phase != PhaseObserved && rec.Previous == 0 && mem.failed == want && mem.failedG == g {
+		// A first apply that was not loaded is pinned like a refused set:
+		// no reload until G changes or the agent restarts. Its pointer
+		// stays, so a Dovecot restart may load it: only the probe runs.
+		return p.pinnedFirst(ctx)
+	}
 	if has && rec.Phase != PhaseObserved {
 		if err := p.resume(ctx); err != nil || p.rec.Phase != PhaseObserved {
 			return err
@@ -447,6 +453,16 @@ func (p *apply) resume(ctx context.Context) error {
 		return p.probe(ctx, false)
 	}
 	return ErrRecovery
+}
+
+// pinnedFirst probes a pinned first apply without reloading.
+func (p *apply) pinnedFirst(ctx context.Context) error {
+	g, err := p.a.greeting(ctx, p.v)
+	if p.classify(g, err) == outTarget {
+		return p.observed(g, g.Start != p.rec.Start)
+	}
+	p.set(DovecotApplyFailed, "the first set was not loaded; waiting for a new G or an agent restart", false)
+	return nil
 }
 
 // outcome classifies one greeting against the record (design 5).
@@ -833,12 +849,17 @@ func (p *apply) allowed(ctx context.Context) (bool, error) {
 		p.set(DovecotDeferred, "normal reloads are at least 60 s apart", p.mem.persistent == "")
 		return false, nil
 	}
+	// No greeting, no decision: the S the reload is judged against, the
+	// anvil baseline and the persistent causes all need it. A greeting
+	// without the Keepia marker (no keepia.conf loaded, as before a first
+	// apply on an upgraded volume) is an answer with no S.
 	g, gerr := p.a.greeting(ctx, p.v)
-	start := ""
-	if gerr == nil {
-		start = g.Start
+	if gerr != nil && !errors.Is(gerr, dovecotapi.ErrProtocol) {
+		p.set(DovecotPending, "Dovecot is starting or unreachable", p.mem.persistent == "")
+		return false, nil
 	}
-	if p.mem.persistent != "" && (start == "" || start == p.mem.persistentS) {
+	start := g.Start
+	if p.mem.persistent != "" && start == p.mem.persistentS {
 		p.set(DovecotApplyFailed, p.mem.persistent, false)
 		return false, nil
 	}
@@ -846,6 +867,12 @@ func (p *apply) allowed(ctx context.Context) (bool, error) {
 		p.mem.persistent = "" // a new S: probe the cause again
 	}
 	if p.v == StoreDovecot {
+		// The store has no anvil baseline: S is refreshed here, so the
+		// marker poll after the Reload judges against the S it was sent
+		// under (a restart since the last observation is not a new S).
+		if err := p.refreshStart(start); err != nil {
+			return false, err
+		}
 		return true, nil
 	}
 	st, err := p.classifySessions(ctx)
@@ -861,14 +888,12 @@ func (p *apply) allowed(ctx context.Context) (bool, error) {
 		p.set(DovecotDeferred, "session state unknown: "+st.cause, true)
 		return false, nil //nolint:nilerr // an unknown state defers the normal reload; it is a state, not an error of the pass.
 	}
-	if gerr == nil {
-		if err := p.anvilBaseline(start, st.anvil); err != nil {
-			return false, err
-		}
-		if p.mem.anvilS == start {
-			p.set(DovecotDeferred, causeAnvilRestarted, false)
-			return false, nil
-		}
+	if err := p.anvilBaseline(start, st.anvil); err != nil {
+		return false, err
+	}
+	if p.mem.anvilS == start {
+		p.set(DovecotDeferred, causeAnvilRestarted, false)
+		return false, nil
 	}
 	if !st.known {
 		p.a.log().Warn("dovecot: the session state is unknown; the normal reload waits", "volume", p.v, "cause", st.cause)
@@ -880,6 +905,16 @@ func (p *apply) allowed(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 	return true, nil
+}
+
+// refreshStart journals the store's current S (the edge's goes with its
+// anvil baseline).
+func (p *apply) refreshStart(start string) error {
+	if !p.has || p.rec.Start == start {
+		return nil
+	}
+	p.rec.Start = start
+	return p.save()
 }
 
 // anvilBaseline compares anvil's pid with the one journaled under the same S
@@ -939,7 +974,10 @@ func (p *apply) probePersistent(ctx context.Context) error {
 		p.mem.persistent, p.mem.persistentS = "", ""
 		p.set(DovecotApplied, "", true)
 	}
-	if p.v != EdgeDovecot || g.Start == p.mem.probedS {
+	if p.v == StoreDovecot {
+		return p.refreshStart(g.Start)
+	}
+	if g.Start == p.mem.probedS {
 		return nil
 	}
 	p.mem.probedS = g.Start

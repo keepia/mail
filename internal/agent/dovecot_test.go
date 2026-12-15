@@ -2,6 +2,7 @@ package agent
 
 import (
 	"bytes"
+	"context"
 	"encoding/pem"
 	"errors"
 	"os"
@@ -829,4 +830,129 @@ func TestEdgeSetMaterial(t *testing.T) {
 
 func pemCertificate(der []byte) []byte {
 	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+// TestApplyStoreRestartKeepsS: a store Dovecot restart since the last
+// observation is not a new S for the next reload (second review of #71).
+// The reload decision journals the S the Reload goes under; a pass with
+// nothing to apply journals it too.
+// Counter-proof rows: no S refresh in the reload decision fails
+// refused/slow-load; none on the no-op path fails no-op.
+func TestApplyStoreRestartKeepsS(t *testing.T) {
+	t.Run("refused", func(t *testing.T) {
+		f := newApplyFixture(t, StoreDovecot)
+		f.first(storeSet(t), dovecotset.Trust{})
+		before := f.pointer()
+		f.dc.Start() // a container restart: a new S, the same pointer
+		f.dc.refuse = true
+		f.g++
+		next := storeSet(t)
+		must(t, f.run(next, dovecotset.Trust{}))
+		r := f.rec()
+		if f.status().Code != DovecotApplyFailed || r.FailedSet == 0 || r.Set != 1 || !bytes.Equal(f.pointer(), before) {
+			t.Fatalf("a refused set after a store restart: %+v %+v", r, f.status())
+		}
+		for range 3 { // pinned: no further reload
+			f.now = f.now.Add(2 * reloadSpacing)
+			must(t, f.run(next, dovecotset.Trust{}))
+		}
+		if f.dc.reloads != 1 {
+			t.Fatalf("the refused set was reloaded %d times", f.dc.reloads)
+		}
+	})
+	t.Run("slow-load", func(t *testing.T) {
+		f := newApplyFixture(t, StoreDovecot)
+		f.first(storeSet(t), dovecotset.Trust{})
+		f.dc.Start()
+		f.dc.hold = true
+		f.g++
+		next := storeSet(t)
+		must(t, f.run(next, dovecotset.Trust{}))
+		if r := f.rec(); r.FailedSet != 2 || r.Set != 1 {
+			t.Fatalf("a load slower than the bound is a refusal under the same S: %+v %+v", r, f.status())
+		}
+		f.dc.hold = false
+		f.dc.Deliver() // the delayed reload loads the refused set
+		f.now = f.now.Add(2 * reloadSpacing)
+		must(t, f.run(next, dovecotset.Trust{}))
+		if r := f.requireObserved("late acceptance"); r.Set != 2 || r.FailedSet != 0 || f.status().Code != DovecotApplied {
+			t.Fatalf("late acceptance after a store restart: %+v %+v", r, f.status())
+		}
+	})
+	t.Run("no-op", func(t *testing.T) {
+		f := newApplyFixture(t, StoreDovecot)
+		m := storeSet(t)
+		f.first(m, dovecotset.Trust{})
+		f.dc.Start()
+		must(t, f.run(m, dovecotset.Trust{}))
+		if f.rec().Start != f.dc.start {
+			t.Fatalf("a pass with nothing to apply did not journal the new S: %s, Dovecot %s", f.rec().Start, f.dc.start)
+		}
+	})
+}
+
+// TestApplyNoGreetingNoDecision: without a greeting the reload decision
+// makes none (pending), even when the API answers; after an anvil restart
+// under the same S the guard still holds once the greeting is back.
+// Counter-proof row: going on without a greeting fails this test.
+func TestApplyNoGreetingNoDecision(t *testing.T) {
+	f := newApplyFixture(t, EdgeDovecot)
+	pki := newEdgePKI(t, f.now)
+	m, tr := pki.set(t, f.now)
+	f.first(m, tr)
+	must(t, f.run(m, tr)) // journals the anvil baseline
+	if f.rec().AnvilPID == 0 {
+		t.Fatal("no anvil baseline")
+	}
+	f.dc.RestartAnvil()
+	n := 0
+	f.a.opt.Greeting = func(ctx context.Context, v Volume) (dovecotapi.Greeting, error) {
+		n++
+		if n == 1 { // the reload decision's greeting
+			return dovecotapi.Greeting{}, dovecotapi.ErrUnavailable
+		}
+		return f.dc.Greeting(ctx, v)
+	}
+	f.g++
+	f.now = f.now.Add(time.Hour)
+	m2, tr2 := pki.set(t, f.now)
+	before := f.pointer()
+	must(t, f.run(m2, tr2))
+	if f.dc.reloads != 0 || f.status().Code != DovecotPending || !bytes.Equal(f.pointer(), before) {
+		t.Fatalf("a decision without a greeting: reloads %d, status %+v", f.dc.reloads, f.status())
+	}
+	must(t, f.run(m2, tr2))
+	if f.dc.reloads != 0 || f.status().Cause != causeAnvilRestarted {
+		t.Fatalf("the anvil guard after the greeting came back: reloads %d, status %+v", f.dc.reloads, f.status())
+	}
+}
+
+// TestApplyFirstNotLoadedPinned: a first apply that was not loaded is
+// pinned like a refused set: later passes probe but never reload it; a
+// Dovecot restart that loads its pointer is observed.
+// Counter-proof row: no pin for a first apply fails this test.
+func TestApplyFirstNotLoadedPinned(t *testing.T) {
+	f := newApplyFixture(t, StoreDovecot)
+	// Dovecot runs without keepia.conf (no Keepia greeting) and refuses
+	// the first set: the first set was not loaded.
+	f.dc.Start()
+	f.dc.refuse = true
+	m := storeSet(t)
+	must(t, f.run(m, dovecotset.Trust{}))
+	if f.status().Code != DovecotApplyFailed || f.dc.reloads != 1 {
+		t.Fatalf("first apply: %+v %+v reloads %d", f.rec(), f.status(), f.dc.reloads)
+	}
+	for range 3 {
+		f.now = f.now.Add(2 * reloadSpacing)
+		must(t, f.run(m, dovecotset.Trust{}))
+	}
+	if f.dc.reloads != 1 || f.status().Code != DovecotApplyFailed {
+		t.Fatalf("a pinned first apply: reloads %d, status %+v", f.dc.reloads, f.status())
+	}
+	f.dc.refuse = false
+	f.dc.Start() // loads the pointer
+	must(t, f.run(m, dovecotset.Trust{}))
+	if r := f.requireObserved("after the restart"); r.Set != 1 || f.dc.reloads != 1 {
+		t.Fatalf("restart after a pinned first apply: %+v reloads %d", r, f.dc.reloads)
+	}
 }
