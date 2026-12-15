@@ -81,9 +81,10 @@ waits.
   cause): a session row without an IP, a name outside the address grammar, a
   `who` answer too large or malformed. The new set applies on a later pass
   once the state is known. Nothing to do unless it persists.
-- Deferred, `an old-generation session is still open`: a session from before
-  the last reload is still connected; the new set applies once it ends. With
-  this release an edge set can wait while any old session lives.
+- Status `deferred`, cause `an old-generation session is still open` (in
+  the agent's status, not logged): a session from before the last reload is
+  still connected; the new set applies once it ends. With this release an
+  edge set can wait while any old session lives.
 - ERROR `anvil restarted: restart edge Dovecot to restore kicks`: edge
   Dovecot's anvil process has a new pid under the same Dovecot start, so it
   lost its session table and kicks would miss sessions. Normal reloads wait
@@ -93,7 +94,8 @@ waits.
   agent needs, or (`the key is not loaded`) Dovecot has not loaded the
   agent's key, typically after `keepia.conf` was lost while the agent was
   down. Fix the allowlist or restart that Dovecot; the role stays unhealthy
-  until then.
+  until Dovecot's next start (a new start clears the cause until it is seen
+  again). A refused reload leaves the previous `keepia.conf` in place.
 - ERROR `the new set was refused; the previous configuration stays`: Dovecot
   did not load the new set; the agent restored `keepia.conf` byte for byte
   without a reload and retries only with a new G or after its own restart.

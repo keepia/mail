@@ -1,0 +1,39 @@
+34a35,36
+>   # Fixture delta (keepia/mail#44): the per-start token S of the marker.
+>   KEEPIA_START = %{env:KEEPIA_START}
+35a38,39
+> # Fixture delta (keepia/mail#44): sessions survive a reload.
+> shutdown_clients = no
+88,89c92,105
+< passdb lua {
+<   lua_file = /etc/dovecot/keepia.lua
+---
+> # Fixture delta (fallback passdb, scripts/dovecot-apply-test.sh): a static
+> # passdb with the Lua passdb's proxy reply (proxy, ssl = yes, host, hostip
+> # of the edge gate, port 20000, master and pass) instead of keepia-edge.
+> passdb static {
+>   passdb_static_password = @PASSWORD@
+>   fields {
+>     proxy = y
+>     ssl = yes
+>     host = s1.store.keepia.internal
+>     hostip = @EDGE_GATE@
+>     port = 20000
+>     master = master
+>     pass = @MASTER@
+>   }
+236a253,266
+> 
+> # Fixture delta (keepia/mail#44): the agent's doveadm HTTP API on its
+> # socket directory (0:2528 0750), group keepia-dovecot-api, and the edge
+> # allowlist.
+> service doveadm {
+>   process_limit = 2
+>   client_limit = 1
+>   unix_listener /run/keepia/dovecot-api/doveadm.sock {
+>     type = http
+>     mode = 0660
+>     group = keepia-dovecot-api
+>   }
+> }
+> doveadm_allowed_commands = reload who "proxy kick" "process status"

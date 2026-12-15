@@ -5,11 +5,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/netip"
@@ -24,6 +28,9 @@ import (
 	"github.com/keepia/mail/internal/desiredstate"
 	"github.com/keepia/mail/internal/dovecotapi"
 	"github.com/keepia/mail/internal/dovecotset"
+	"github.com/keepia/mail/internal/gate"
+	"github.com/keepia/mail/internal/gatebundle"
+	"github.com/keepia/mail/internal/pki"
 	"github.com/keepia/mail/internal/privatefile"
 	"github.com/keepia/mail/internal/testwait"
 )
@@ -40,6 +47,12 @@ import (
 //	KEEPIA_EDGE_IMAP, KEEPIA_STORE_IMAP  the Dovecots' plain IMAP addresses
 //	KEEPIA_APPLY_PASSWORD       the fixture users' edge password
 //	KEEPIA_APPLY_MASTER         the store master user's password
+//	KEEPIA_EDGE_GATE            the edge gate's private address (port 20000)
+//	KEEPIA_MESH                 the mesh prefix and KEEPIA_STORE_GATE_MESH the
+//	                            store gate's mesh address (the edge gate's route)
+//
+// The gates' material is written at /gate/{edge,store} and their status
+// read at /status/{edge,store}, as the agent does.
 func TestDovecotApplyNative(t *testing.T) {
 	phase := os.Getenv("KEEPIA_DOVECOT_APPLY_PHASE")
 	if phase == "" {
@@ -47,6 +60,16 @@ func TestDovecotApplyNative(t *testing.T) {
 	}
 	n := newNative(t)
 	switch phase {
+	case "gates": // the store gate's bundle 1 and the edge gate's route
+		n.storeBundle(1, nil)
+		mesh, err := netip.ParsePrefix(os.Getenv("KEEPIA_MESH"))
+		must(t, err)
+		raw := []byte(`{"version":1,"listeners":[{"port":20000,"remote":"` + os.Getenv("KEEPIA_STORE_GATE_MESH") + `:7143","store":"s1.store.keepia.internal"}]}`)
+		routes, err := gate.ValidateEgress(raw, []netip.Prefix{mesh})
+		must(t, err)
+		g, err := gatebundle.PublishWithFloor("/gate/edge", "egress.json", raw, 0, 1, func(uint64) error { return nil })
+		must(t, err)
+		n.untilGate(EdgeGate, gate.RoleEdge, g, gate.RouteDigest(routes))
 	case "migrate-write": // N9 and the first half of N1
 		n.flat()
 		for _, v := range []Volume{EdgeDovecot, StoreDovecot} {
@@ -115,10 +138,42 @@ func TestDovecotApplyNative(t *testing.T) {
 			t.Fatal("IMAP did not return the plaintext")
 		}
 		c.logout()
+	case "proxy": // N2: through the edge gate and the store gate over TLS
+		s := n.edgeSession("a@example.test")
+		n.selected(s, "a proxied session")
+		n.edgeMaterialShape()
+		must(t, n.step(EdgeDovecot, "renew")) // a renewed leaf: a normal reload
+		n.observed(EdgeDovecot, 2)
+		n.reloads(1)
+		n.selected(s, "the session after the reload")
+		// The store gate revokes the leaf of set 1: a new session can only
+		// pass with the renewed leaf the reload loaded.
+		old := n.leaf("m1")
+		n.storeBundle(2, []*x509.Certificate{old.cert})
+		// The store gate closes the session that came in with the revoked
+		// leaf; the edge proxy then ends it.
+		for {
+			if _, err := s.r.ReadString('\n'); err != nil {
+				if !errors.Is(err, io.EOF) {
+					t.Fatal("the session with the revoked leaf was not closed:", err)
+				}
+				break
+			}
+		}
+		_ = s.c.Close()
+		if err := n.gateTLS(old); err == nil {
+			t.Fatal("the store gate accepted the revoked leaf")
+		}
+		must(t, n.gateTLS(n.leaf("renew")))
+		s2 := n.edgeSession("b@example.test")
+		n.selected(s2, "a new session after the revocation")
+		n.edgeMaterialShape()
+		s2.logout()
+		n.untilNoOld()
 	case "deferral": // N4
 		s := n.edgeSession("a@example.test")
 		must(t, n.step(EdgeDovecot, "m2")) // a current session does not defer
-		n.observed(EdgeDovecot, 2)
+		n.observed(EdgeDovecot, 0)
 		n.reloads(1)
 		before := n.pointer(EdgeDovecot)
 		must(t, n.step(EdgeDovecot, "m3")) // now it is old
@@ -129,7 +184,7 @@ func TestDovecotApplyNative(t *testing.T) {
 		s.logout()
 		n.untilNoOld()
 		must(t, n.step(EdgeDovecot, "m3"))
-		n.observed(EdgeDovecot, 3)
+		n.observed(EdgeDovecot, 0)
 		n.reloads(2)
 	case "refused": // N5
 		for _, v := range []Volume{EdgeDovecot, StoreDovecot} {
@@ -165,8 +220,11 @@ func TestDovecotApplyNative(t *testing.T) {
 		key := n.pointerKey(StoreDovecot)
 		must(t, os.Remove(filepath.Join(n.dir(StoreDovecot), "keepia.conf")))
 		n.restart()
+		p := n.rec(StoreDovecot)
 		must(t, n.step(StoreDovecot, "m6"))
-		if n.pointerKey(StoreDovecot) == key || n.a.DovecotStatus(StoreDovecot).Healthy || n.rec(StoreDovecot).Phase == PhaseObserved {
+		// Dovecot refused the reload (401): keepia.conf names the previous
+		// set again, with the new key, in the same pass.
+		if r := n.rec(StoreDovecot); n.pointerKey(StoreDovecot) == key || n.a.DovecotStatus(StoreDovecot).Healthy || n.a.DovecotStatus(StoreDovecot).Code != DovecotApplyFailed || r.Set != p.Set || r.Phase != PhaseObserved {
 			t.Fatalf("lost key not loud: %+v %+v", n.rec(StoreDovecot), n.a.DovecotStatus(StoreDovecot))
 		}
 	case "key-after-restart": // N7, after the Dovecot restart
@@ -235,6 +293,7 @@ func (n *native) restart() {
 	}
 	n.j = j
 	cfg := Config{Volumes: map[Volume]string{EdgeDovecot: n.dir(EdgeDovecot), StoreDovecot: n.dir(StoreDovecot)}, DovecotIMAP: n.ips,
+		Status: map[Volume]string{EdgeGate: "/status/edge", StoreGate: "/status/store"},
 		DovecotAPI: map[Volume]string{EdgeDovecot: "/run/keepia/edge-dovecot-api/doveadm.sock", StoreDovecot: "/run/keepia/store-dovecot-api/doveadm.sock"}}
 	// The clock runs ahead by skew: a phase with two reloads skips the
 	// 60 s spacing (TestApplyReloadSpacing proves it) without waiting.
@@ -313,27 +372,134 @@ func (n *native) material(v Volume, name string) (dovecotset.Material, dovecotse
 		i := bytes.Index(raw, []byte("-----BEGIN PUBLIC KEY-----"))
 		return dovecotset.Material{Role: dovecotset.Store, CryptPrivatePEM: raw[:i], CryptPublicPEM: raw[i:]}, dovecotset.Trust{Now: now}
 	}
-	ca := func(file string) *testPair {
-		path := filepath.Join(n.state, file)
-		if raw, err := os.ReadFile(path); err == nil {
-			return parsePair(n.t, raw)
-		}
-		p := issueTest(n.t, file, nil, now)
-		must(n.t, os.WriteFile(path, pairPEM(n.t, p), 0o600))
-		return p
-	}
-	pki := edgePKI{client: ca("store-client.pem"), service: ca("service.pem")}
-	path := filepath.Join(n.state, "edge-"+name+".pem")
-	var leaf *testPair
-	if raw, err := os.ReadFile(path); err == nil {
-		leaf = parsePair(n.t, raw)
-	} else {
-		leaf = issueTest(n.t, "edge-dovecot", pki.client, now)
-		must(n.t, os.WriteFile(path, pairPEM(n.t, leaf), 0o600))
-	}
-	c := &candidate{edgeLeaf: leaf.cert, edgeKey: leaf.key, trust: []heldTrust{{Name: "service", Anchor: pki.service.cert.Raw}, {Name: "store-client", Anchor: pki.client.cert.Raw}}}
+	leaf := n.leaf(name)
+	c := &candidate{edgeLeaf: leaf.cert, edgeKey: leaf.key, trust: []heldTrust{{Name: "service", Anchor: n.anchor(pki.AnchorService).Cert.Raw}, {Name: "store-client", Anchor: n.anchor(pki.AnchorStoreClient).Cert.Raw}}}
 	must(n.t, c.buildEdgeSet(now))
 	return *c.edgeSet, c.edgeTrust
+}
+
+// anchor returns the fixture's anchor, made once (internal/pki, as the
+// control plane makes it) and kept in the state directory.
+func (n *native) anchor(name pki.AnchorName) *pki.Anchor {
+	n.t.Helper()
+	path := filepath.Join(n.state, "anchor-"+string(name)+".pem")
+	if raw, err := os.ReadFile(path); err == nil {
+		p := parsePair(n.t, raw)
+		return &pki.Anchor{Name: name, Cert: p.cert, Signer: p.key}
+	}
+	a, err := pki.NewAnchor(name, bytes.Repeat([]byte{4}, 16), time.Now())
+	must(n.t, err)
+	must(n.t, os.WriteFile(path, pairPEM(n.t, &testPair{a.Cert, a.Signer.(*ecdsa.PrivateKey)}), 0o600))
+	return a
+}
+
+// leaf returns the edge Dovecot leaf of the named step: issued once by the
+// store-client anchor with the edge-dovecot profile, kept in the state
+// directory.
+func (n *native) leaf(name string) *testPair {
+	n.t.Helper()
+	path := filepath.Join(n.state, "edge-"+name+".pem")
+	if raw, err := os.ReadFile(path); err == nil {
+		return parsePair(n.t, raw)
+	}
+	profile, err := pki.ClientLeaf(pki.PurposeEdgeDovecot, 101)
+	must(n.t, err)
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(n.t, err)
+	c, err := pki.Issue(n.anchor(pki.AnchorStoreClient), profile, k.Public(), time.Now())
+	must(n.t, err)
+	p := &testPair{c, k}
+	must(n.t, os.WriteFile(path, pairPEM(n.t, p), 0o600))
+	return p
+}
+
+// storeBundle publishes the store gate's bundle with list number number,
+// revoking the given leaves, and waits until the gate serves it.
+func (n *native) storeBundle(number int64, revoked []*x509.Certificate) {
+	n.t.Helper()
+	now := time.Now()
+	service, client := n.anchor(pki.AnchorService), n.anchor(pki.AnchorStoreClient)
+	profile, err := pki.GateLeaf("store", "s1", 1)
+	must(n.t, err)
+	k, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	must(n.t, err)
+	server, err := pki.Issue(service, profile, k.Public(), now)
+	must(n.t, err)
+	var rev []pki.Revoked
+	for _, c := range revoked {
+		rev = append(rev, pki.Revoked{Serial: c.SerialNumber, NotAfter: c.NotAfter, RevokedAt: now, Reason: pki.ReasonCessationOfOperation})
+	}
+	list, err := pki.CreateCRL(client, number, rev, now)
+	must(n.t, err)
+	svc, err := pki.CreateCRL(service, number, nil, now)
+	must(n.t, err)
+	b := &gatebundle.Bundle{Chain: []*x509.Certificate{server, service.Cert}, Key: k,
+		Anchors: map[pki.AnchorName]*x509.Certificate{pki.AnchorService: service.Cert, pki.AnchorStoreClient: client.Cert},
+		Lists:   map[pki.AnchorName][]byte{pki.AnchorService: svc, pki.AnchorStoreClient: list}}
+	g, err := gatebundle.Write("/gate/store", b)
+	must(n.t, err)
+	n.untilGate(StoreGate, gate.RoleStore, g, materialDigest(b))
+}
+
+// untilGate waits until the gate's status shows generation g with digest,
+// through the agent's own observation.
+func (n *native) untilGate(v Volume, role gate.Role, g uint64, digest string) {
+	n.t.Helper()
+	deadline := time.Now().Add(testwait.Limit(n.t))
+	for n.a.observe(context.Background(), v, role, g, digest) != nil {
+		if time.Now().After(deadline) {
+			n.t.Fatalf("%s never served generation %d", v, g)
+		}
+		// No sleep: each round is one status request.
+	}
+}
+
+// gateTLS dials the store gate through the edge gate's route with leaf, as
+// edge Dovecot does, and reads the store's greeting.
+func (n *native) gateTLS(leaf *testPair) error {
+	roots := x509.NewCertPool()
+	roots.AddCert(n.anchor(pki.AnchorService).Cert)
+	d := &net.Dialer{Timeout: testwait.Limit(n.t)}
+	c, err := tls.DialWithDialer(d, "tcp", net.JoinHostPort(os.Getenv("KEEPIA_EDGE_GATE"), "20000"), &tls.Config{
+		ServerName: "s1.store.keepia.internal", RootCAs: roots, MinVersion: tls.VersionTLS12,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{leaf.cert.Raw}, PrivateKey: leaf.key, Leaf: leaf.cert}}})
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	_ = c.SetDeadline(time.Now().Add(testwait.Limit(n.t)))
+	l, err := bufio.NewReader(c).ReadString('\n')
+	if err != nil {
+		return err
+	}
+	if !strings.HasPrefix(l, "* OK") {
+		return fmt.Errorf("greeting %q", l)
+	}
+	return nil
+}
+
+// selected: the session reaches the store (the edge has no mail storage).
+func (n *native) selected(c *imapConn, what string) {
+	n.t.Helper()
+	if r := c.cmd("SELECT INBOX"); !strings.HasPrefix(r, "a OK") {
+		n.t.Fatalf("%s: SELECT INBOX: %s", what, r)
+	}
+}
+
+// edgeMaterialShape: the loaded set's client.pem is key first and its
+// trust.pem holds the service anchor only.
+func (n *native) edgeMaterialShape() {
+	n.t.Helper()
+	dir := filepath.Join(n.dir(EdgeDovecot), "sets", strconv.FormatUint(n.rec(EdgeDovecot).Set, 10))
+	client, err := os.ReadFile(filepath.Join(dir, "client.pem"))
+	must(n.t, err)
+	trust, err := os.ReadFile(filepath.Join(dir, "trust.pem"))
+	must(n.t, err)
+	first, _ := pem.Decode(client)
+	tb, rest := pem.Decode(trust)
+	if first == nil || first.Type != "PRIVATE KEY" || tb == nil || !bytes.Equal(tb.Bytes, n.anchor(pki.AnchorService).Cert.Raw) || len(bytes.TrimSpace(rest)) != 0 {
+		n.t.Fatal("edge set material: client.pem not key first or trust.pem not the service anchor alone")
+	}
 }
 
 func pairPEM(t testing.TB, p *testPair) []byte {
