@@ -279,7 +279,14 @@ func TestDovecotLoginFlood(t *testing.T) {
 		t.Fatalf("edge Dovecot memory: %v", mem)
 	}
 	t.Logf("edge Dovecot memory with %d logins in flight: peak %.1f MiB of %d MiB; pids peak %s of %s", flood, float64(peak)/(1<<20), maximum>>20, mem["pids.peak"], mem["pids.max"])
-	if pidsPeak, err := strconv.Atoi(mem["pids.peak"]); err == nil && pidsPeak > 128*9/10 {
-		t.Errorf("edge Dovecot pids peak %d of %s (at most 90 %% of 128)", pidsPeak, mem["pids.max"])
+	pidsPeak, err1 := strconv.Atoi(mem["pids.peak"])
+	pidsMax, err2 := strconv.Atoi(mem["pids.max"])
+	switch {
+	case err2 != nil || pidsMax != 128:
+		t.Errorf("edge Dovecot pids.max %q, want 128", mem["pids.max"])
+	case err1 != nil:
+		t.Log("pids.peak unavailable (Linux before 6.1): the pids bound is not checked")
+	case pidsPeak > pidsMax*9/10:
+		t.Errorf("edge Dovecot pids peak %d of %d (at most 90 %%)", pidsPeak, pidsMax)
 	}
 }

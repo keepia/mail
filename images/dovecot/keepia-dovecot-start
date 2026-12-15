@@ -70,14 +70,24 @@ set -- $nnp
 # directory (writable, nosuid,nodev,noexec, owner checked below), Docker's
 # own /etc/hosts, /etc/hostname and /etc/resolv.conf (read-only) and
 # Docker's kernel file systems under /proc, /sys and /dev (its masks
-# included). Any other mount is
-# refused, read-only or not, but a read-only one at a new top-level path,
-# which shadows nothing of the image (the tests' probes).
+# included). Any other mount is refused, read-only or not, but a read-only
+# regular file at a new top-level path, which shadows nothing of the image
+# (the tests' probes). No mount may be a socket.
 root_ro='' run_ok='' tmp_ok='' api=''
 while read -r _ _ _ mroot point options rest; do
 	fstype=${rest#*- }
 	fstype=${fstype%% *}
 	case ,$options, in *,ro,*) ro=1 ;; *) ro='' ;; esac
+	# connect() works on a read-only mount, and a device node opens by its
+	# owner: no socket bind anywhere, and a device node only as Docker's
+	# masks (a bind of /dev's null) and the tty's /dev/console.
+	[ ! -S "$point" ] || refuse mounts "$point is a socket"
+	if [ -c "$point" ] || [ -b "$point" ]; then
+		case $fstype:$mroot:$point in
+		tmpfs:/null:/proc/* | tmpfs:/null:/sys/* | devpts:*:/dev/console) ;;
+		*) refuse mounts "$point is a device node" ;;
+		esac
+	fi
 	case $point in
 	/)
 		[ -n "$ro" ] || refuse mounts "/ is $options, want ro"
@@ -101,14 +111,25 @@ while read -r _ _ _ mroot point options rest; do
 		api=1
 		;;
 	/proc | /proc/* | /sys | /sys/* | /dev | /dev/*)
-		# Docker's kernel file systems and masks: each type only where
-		# Docker puts it; a tmpfs only as /dev or /dev/shm, read-only, or
-		# a mask (a bind of /dev's null).
+		# Docker's kernel file systems and masks, each type only where
+		# Docker puts it: cgroup2, or cgroup v1 (a read-only tmpfs at
+		# /sys/fs/cgroup holding only the controller mounts and their
+		# links); /dev/console with tty; a tmpfs only as /dev and /dev/shm
+		# (fresh), as a mask of a file (a bind of /dev's null) or as an
+		# empty read-only mask of a directory under /proc or /sys.
 		case $fstype:$point in
-		proc:/proc | proc:/proc/* | sysfs:/sys | sysfs:/sys/* | cgroup:/sys/fs/cgroup | cgroup2:/sys/fs/cgroup) ;;
-		devpts:/dev/pts | mqueue:/dev/mqueue | tmpfs:/dev | tmpfs:/dev/shm) ;;
-		tmpfs:*)
-			[ -n "$ro" ] || [ "$mroot" = /null ] || refuse mounts "$point is a writable tmpfs, want ro or Docker's mask"
+		proc:/proc | proc:/proc/* | sysfs:/sys | sysfs:/sys/* | cgroup2:/sys/fs/cgroup | cgroup2:/sys/fs/cgroup/unified | cgroup:/sys/fs/cgroup/*) ;;
+		devpts:/dev/pts | devpts:/dev/console | mqueue:/dev/mqueue) ;;
+		tmpfs:/dev | tmpfs:/dev/shm)
+			[ "$mroot" = / ] || refuse mounts "$point is a tmpfs bind, want Docker's own"
+			;;
+		tmpfs:/sys/fs/cgroup)
+			[ "$mroot" = / ] && [ -n "$ro" ] && [ -z "$(find /sys/fs/cgroup -mindepth 1 -maxdepth 1 ! -type d ! -type l -print -quit 2>&1)" ] ||
+				refuse mounts "/sys/fs/cgroup is a tmpfs, want cgroup v1's read-only one with controllers only"
+			;;
+		tmpfs:/proc/* | tmpfs:/sys/*)
+			[ "$mroot" = /null ] || { [ "$mroot" = / ] && [ -n "$ro" ] && [ -d "$point" ] && [ -z "$(find "$point" -mindepth 1 -print -quit 2>&1)" ]; } ||
+				refuse mounts "$point is a tmpfs, want Docker's mask"
 			;;
 		*) refuse mounts "$point is $fstype, want Docker's kernel file system there" ;;
 		esac
@@ -118,6 +139,7 @@ while read -r _ _ _ mroot point options rest; do
 		;;
 	*)
 		[ -n "$ro" ] || refuse mounts "unexpected writable mount $point"
+		[ -f "$point" ] || refuse mounts "unexpected mount $point, not a regular file"
 		;;
 	esac
 done </proc/self/mountinfo || refuse mounts "/proc/self/mountinfo unreadable"

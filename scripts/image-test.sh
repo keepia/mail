@@ -891,6 +891,14 @@ edge_matrix() {
 		volumes+=("$prefix-${api%%:*}")
 	done
 	edge_volume api-plain 0:2528 0750
+	# A unix socket file (its listener gone; connect() needs only the
+	# file to reach a live one) in a volume, bound by its daemon-side path.
+	edge_volume sock 0:0 0755
+	docker run --rm --pull never --network none --user 0:0 --cap-drop ALL --security-opt no-new-privileges:true \
+		-v "$prefix-sock:/v" --entrypoint perl "$ref" -MIO::Socket::UNIX \
+		-e 'IO::Socket::UNIX->new(Type => SOCK_STREAM(), Local => "/v/s.sock", Listen => 1) or die "socket: $!\n"'
+	local sock
+	sock=$(docker volume inspect -f '{{.Mountpoint}}' "$prefix-sock")/s.sock
 	# Another container's pid namespace with tini as its pid 1.
 	created+=("$prefix-tini")
 	docker run -d --pull never --name "$prefix-tini" --network none --cap-drop ALL --security-opt no-new-privileges:true \
@@ -928,12 +936,17 @@ edge_matrix() {
 	edge_case 'a read-only volume at /var' refuse 'mounts: unexpected mount /var' "extra=-v $prefix-api-plain:/var:ro,nocopy"
 	edge_case 'a read-only volume at /usr/lib/dovecot' refuse 'mounts: unexpected mount /usr/lib/dovecot' "extra=-v $prefix-api-plain:/usr/lib/dovecot:ro,nocopy"
 	edge_case 'a writable volume at a new top-level path' refuse 'mounts: unexpected writable mount /scratch' "extra=-v $prefix-api-plain:/scratch:nocopy"
-	edge_case 'a read-only volume at a new top-level path' start '' "extra=-v $prefix-api-plain:/scratch:ro,nocopy"
+	edge_case 'a read-only volume at a new top-level path' refuse 'mounts: unexpected mount /scratch, not a regular file' "extra=-v $prefix-api-plain:/scratch:ro,nocopy"
+	edge_case 'a read-only file at a new top-level path' start '' "extra=--mount type=bind,src=$edge_fixture/stray,dst=/scratch,readonly"
+	edge_case 'a read-only socket bind at a new top-level path' refuse 'mounts: /scratch is a socket' "extra=--mount type=bind,src=$sock,dst=/scratch,readonly"
+	edge_case 'a read-only socket bind under /dev' refuse 'mounts: /dev/x is a socket' "extra=--mount type=bind,src=$sock,dst=/dev/x,readonly"
+	edge_case 'a device node at a new top-level path' refuse 'mounts: /scratch is a device node' "extra=--mount type=bind,src=/dev/null,dst=/scratch,readonly"
+	edge_case 'tty: true (devpts at /dev/console)' start '' extra=-t
 	edge_case 'the doveadm socket directory 0:2528 0750' start '' "extra=-v $prefix-api:/run/keepia/dovecot-api:nocopy"
 	edge_case 'the doveadm socket directory 0:2528 0770' refuse 'mounts: /run/keepia/dovecot-api is 0:2528 770' "extra=-v $prefix-api-wide:/run/keepia/dovecot-api:nocopy"
 	edge_case 'the doveadm socket directory without nosuid' refuse 'mounts: /run/keepia/dovecot-api is ' "extra=-v $prefix-api-plain:/run/keepia/dovecot-api:nocopy"
 	# Under /proc, /sys and /dev only Docker's own kernel file systems.
-	edge_case "a writable tmpfs volume under /dev" refuse 'mounts: /dev/hostshm is a writable tmpfs' "extra=-v $prefix-api:/dev/hostshm:nocopy"
+	edge_case "a writable tmpfs volume under /dev" refuse "mounts: /dev/hostshm is tmpfs, want Docker's kernel file system there" "extra=-v $prefix-api:/dev/hostshm:nocopy"
 	edge_case "a disk volume under /dev" refuse "want Docker's kernel file system there" "extra=-v $prefix-api-plain:/dev/x:ro,nocopy"
 	edge_case '/tmp not tmpfs' refuse 'mounts: /tmp is not a tmpfs mount' tmp=none
 	edge_case '/run/dovecot a volume' refuse 'mounts: /run/dovecot is ' run=none "extra=-v $prefix-api-plain:/run/dovecot:nocopy"

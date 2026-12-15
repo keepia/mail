@@ -465,11 +465,16 @@ the template's mounts read-only, keepia/mail#44's doveadm socket directory
 `/run/keepia/dovecot-api` only as 0:2528 0750 and `nosuid,nodev,noexec`
 (a tmpfs volume), Docker's own `/etc/hosts`, `/etc/hostname` and
 `/etc/resolv.conf` read-only, Docker's kernel file systems under `/proc`,
-`/sys` and `/dev`, each only where Docker puts it, and a tmpfs there only
-as `/dev`, `/dev/shm`, read-only or as Docker's mask; any other mount is refused, read-only
-or not, so a bind over the start check or a volume at `/var/lib/keepia`
-is too, but a read-only one at a new top-level path, which shadows
-nothing of the image, such as the tests' probes); pid 1 other than tini or
+`/sys` and `/dev`, each only where Docker puts it (cgroup v2, or v1's
+read-only tmpfs with its controller mounts; `/dev/console` with `tty:
+true`), and a tmpfs there only as Docker's own `/dev` and `/dev/shm` or
+as its masks (a bind of `/dev/null`, or an empty read-only directory
+mask); any other mount is refused, read-only or not, so a bind over the
+start check or a volume at `/var/lib/keepia` is too, but a read-only
+regular file at a new top-level path, which shadows nothing of the
+image, such as the tests' probes; no mount may be a socket, because
+`connect()` works on a read-only mount, and no device node but Docker's
+masks and `/dev/console`); pid 1 other than tini or
 a parent other than pid 1, so a pid namespace not the container's own,
 where KILL would reach other processes (`pid-namespace`);
 `edge-vmail` not 1000:1000 without group or
